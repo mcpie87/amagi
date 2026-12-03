@@ -30,6 +30,7 @@ export type StallWatcherOptions = {
   /** Doom-loop guard thresholds; omitted to disable the guard. */
   doom?: DoomGuardOptions
   exec?: Exec
+  workflowHoldsClaim?: (id: string) => boolean
 }
 
 export type StallWatcher = {
@@ -102,6 +103,7 @@ export function startStallWatcher({
   intervalMs = DEFAULT_INTERVAL_MS,
   doom,
   exec = defaultExec,
+  workflowHoldsClaim,
 }: StallWatcherOptions): StallWatcher {
   /** Cumulative across ticks, so the dashboard counters keep rising. */
   let recovered = 0
@@ -232,7 +234,6 @@ export function startStallWatcher({
     const signal = detectDoom(recent, nowMs, {
       toolWindowMs: doom.toolWindowMs,
       toolRepeat: doom.toolRepeat,
-      checkRounds: doom.checkRounds,
     })
     if (signal !== null) return signal
     return diffStaleSignal(task, nowMs)
@@ -400,7 +401,9 @@ export function startStallWatcher({
 
       if (tracker.reclaimExpiredClaims !== undefined) {
         try {
-          await tracker.reclaimExpiredClaims((id) => store.task(id) !== null)
+          await tracker.reclaimExpiredClaims(
+            (id) => store.task(id) !== null || workflowHoldsClaim?.(id) === true,
+          )
         } catch (err) {
           const message = `tracker lease reclaim failed: ${errMsg(err)}`
           failures++

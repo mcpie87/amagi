@@ -54,7 +54,6 @@ const RUNNER = {
   running: ['am-1'],
   startedAt: { 'am-1': 1_700_000_000_000 },
   resources: { 'am-1': { processes: 3, rssBytes: 123_456, cpuMs: 5_000 } },
-  autoQueue: true,
   workers: [
     {
       repo: 'repo1',
@@ -87,7 +86,6 @@ const READY: ReadyTask[] = [
     priority: 2,
     type: 'task',
     url: null,
-    claimSkip: { state: 'waiting', reason: 'every implement seat is busy' },
   },
 ]
 
@@ -159,12 +157,12 @@ describe('App', () => {
     try {
       await waitFor(() => (instance.lastFrame() ?? '').includes('1/2 seats'))
       const frame = instance.lastFrame() ?? ''
-      expect(frame).toContain('1/2 seats')
-      expect(frame).toContain('auto-queue on')
+      expect(frame).toContain('available · 1/2 seats')
+      expect(frame).not.toContain('auto-queue')
       expect(frame).toContain('mention-watcher')
       expect(frame).toContain('Fix the thing')
-      expect(frame).toContain('Claimable chore')
-      expect(frame).toContain('waiting: every implement seat is busy')
+      expect(frame).toContain('claimable (1)')
+      expect(frame).toContain('am-9 Claimable chore')
       expect(frame).toContain('mergeable')
       expect(frame).toContain('Stuck task')
       expect(frame).toContain('needs_human')

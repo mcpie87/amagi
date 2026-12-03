@@ -352,7 +352,6 @@ test('a stalled task whose release fails is parked, not reclaimed', async () => 
 const doomOptions = {
   toolWindowMs: 600_000,
   toolRepeat: 3,
-  checkRounds: 3,
   diffWindowMs: 1,
 }
 

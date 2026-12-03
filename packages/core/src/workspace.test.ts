@@ -14,10 +14,7 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }))
 test('live forge exposes the configured driver file upload API', () => {
   const repo = join(dir, 'repo')
   mkdirSync(join(repo, '.amagi'), { recursive: true })
-  writeFileSync(
-    join(repo, '.amagi', 'config.toml'),
-    '[forge]\nkind = "gitlab"\n\n[checks]\ncommands = []\n',
-  )
+  writeFileSync(join(repo, '.amagi', 'config.toml'), '[forge]\nkind = "gitlab"\n')
   const registry = join(dir, 'registry.json')
   writeFileSync(
     registry,

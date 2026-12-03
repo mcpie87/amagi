@@ -343,7 +343,10 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
 
     case 'task.state':
       if (current) {
-        if (!canTransition(current.state, event.to)) {
+        // Issue-action workflows can publish an existing branch without a worktree or commit step.
+        const publishedFromClaim =
+          current.state === 'claimed' && event.to === 'pr_open' && current.prNumber !== null
+        if (!publishedFromClaim && !canTransition(current.state, event.to)) {
           throw new InvalidTransitionError(event.taskId, current.state, event.to)
         }
         writeTasks()[event.taskId] = {

@@ -1,10 +1,9 @@
 import {
   BeadsTracker,
-  type Config,
   dropLiveRun,
   fmtDuration,
+  HarnessKind,
   isTerminal,
-  listModelsCached,
   loadConfig,
   makeHarness,
   makeTracker,
@@ -13,79 +12,68 @@ import {
   recordLiveRun,
   repoName,
   repoRoot,
+  resolveHarnessKind,
   type Tracker,
   updateLiveRun,
-  type WorkerConfig,
 } from '@amagi/core'
+import {
+  TaskWorkflow,
+  usesIssueWorkflowFeatures,
+  WORKFLOW_PLAN_QUESTION_PREFIX,
+  workflowDemoStep,
+} from '@amagi/core/workflow'
 import { defineCommand } from 'citty'
 import { bold, dim, green, printBlock, red, yellow } from '../format.ts'
 import { interactive, picker } from '../picker.ts'
 import { currentRepo } from '../repo.ts'
-import { pickRunSelection, pickWorkerSelection, usageCounts } from '../select-run.ts'
 
-const listModelsFor = (cfg: Parameters<typeof makeHarness>[0]) => {
-  const harness = makeHarness(cfg)
-  return listModelsCached(harness.kind, () => harness.listModels())
-}
+export const workflowRunArgs = {
+  harness: {
+    type: 'string',
+    description: 'Harness kind to use (claude/codex/opencode/omp)',
+    required: true,
+  },
+  model: { type: 'string', description: 'Model to pass to the harness', required: true },
+  effort: { type: 'string', description: 'Reasoning effort to pass to the harness' },
+  workflow: { type: 'string', description: 'Path to a task workflow JSON file', required: true },
+} as const
 
-/**
- * Drives one task to its milestone: claims the next ready task (or the named
- * one for `continue`), runs it with the picked harness/model, and prints the
- * live event feed. Shared by `amagi run` and `amagi continue`.
- */
-export async function workOneTask(opts: {
-  root: string
-  taskId?: string
-  useFleet?: boolean
-  flags: { worker?: string; harness?: string; model?: string; effort?: string }
+/** Run one named task and print the live event feed. */
+export async function workOneTask(flags: {
+  task: string
+  harness: string
+  model: string
+  effort?: string
+  workflow: string
 }): Promise<void> {
-  const { root, taskId } = opts
+  const taskId = flags.task.trim()
+  const harness = HarnessKind.parse(flags.harness)
+  const model = flags.model.trim()
+  const effort = flags.effort?.trim()
+  if (taskId === '') throw new Error('A task id is required')
+  if (model === '') throw new Error('--model must not be empty')
+  if (!interactive() || process.stdout.isTTY !== true) {
+    throw new Error('Plan approval requires an interactive terminal')
+  }
+  const workflow = TaskWorkflow.parse(await Bun.file(flags.workflow).json())
+  if (usesIssueWorkflowFeatures(workflow)) {
+    throw new Error('Start workflows with inputs or issue actions from Tasks')
+  }
+  if (workflowDemoStep(workflow.graph)) {
+    throw new Error('Start demo workflows from Workflows')
+  }
+  if (workflow.graph.customOnly) {
+    throw new Error('Choose a workflow with a task runner pipeline')
+  }
+  const root = repoRoot()
   const { config } = loadConfig(root)
+  const base = resolveHarnessKind(config, harness)
+  const implement = { ...base, model, effort: effort ?? base.effort }
+  const bin = [implement.bin ?? implement.kind].flat()[0] ?? implement.kind
+  if (Bun.which(bin) === null) throw new Error(`${bin} is not on PATH`)
   const { key, name, store } = currentRepo()
-  let implement: Config['harness']['implement']
-  let worker: WorkerConfig | undefined
-  let selectedWorker: WorkerConfig | undefined
-  let selectionInteractive: boolean
-  if (opts.useFleet) {
-    const selection = await pickWorkerSelection(config, opts.flags, interactive() ? picker : null)
-    implement = selection.harness
-    selectedWorker = selection.worker
-    worker = selection.worker
-    selectionInteractive = selection.interactive
-  } else {
-    const selection = await pickRunSelection(
-      config,
-      opts.flags,
-      interactive() ? picker : null,
-      listModelsFor,
-      usageCounts(store.events()),
-    )
-    implement = selection.harness
-    const picked = implement
-    const matchingWorkers = config.worker.filter((candidate) => {
-      const fallback =
-        candidate.kind === config.harness.implement.kind ? config.harness.implement : null
-      return (
-        candidate.kind === picked.kind &&
-        (candidate.model ?? fallback?.model ?? null) === (picked.model ?? null) &&
-        (candidate.effort ?? fallback?.effort ?? null) === (picked.effort ?? null) &&
-        (candidate.seat ?? candidate.kind) === (picked.seat ?? picked.kind)
-      )
-    })
-    worker = matchingWorkers.length === 1 ? matchingWorkers[0] : undefined
-    selectionInteractive = selection.interactive
-  }
-  if (selectionInteractive) {
-    const bits = [
-      implement.model ? `model ${implement.model}` : null,
-      implement.effort ? `effort ${implement.effort}` : null,
-    ].filter(Boolean)
-    console.log(
-      dim(
-        `${selectedWorker ? `worker: ${selectedWorker.name} (${selectedWorker.id}), ` : ''}harness: ${implement.kind}${bits.length > 0 ? ` (${bits.join(', ')})` : ''}`,
-      ),
-    )
-  }
+  const effortLabel = implement.effort ? `, effort ${implement.effort}` : ''
+  console.log(dim(`harness: ${harness} (model ${model}${effortLabel})`))
 
   const tracker = makeTracker(config, root)
   const runner = new Runner({
@@ -95,12 +83,18 @@ export async function workOneTask(opts: {
     config: { ...config, harness: { ...config.harness, implement } },
     repoRoot: root,
     repoName: repoName(root),
-    worker,
+    workflow,
+    approvePlan: async (proposal, signal) => {
+      printBlock(proposal)
+      const answer = await picker.input(
+        'Type Approve to proceed. Any other answer rejects the plan.',
+        signal,
+      )
+      return answer === 'Approve'
+    },
   })
 
-  // The task is claimed inside runner.runOnce, so the worker's identity is only
-  // known once the claim event lands. Record it then so the dashboard Workers
-  // section shows this foreground run; drop it in the finally below.
+  // Record the claim so the dashboard shows this foreground run.
   let liveTaskId: string | null = null
   const recordLive = (claimedTaskId: string, title: string) => {
     liveTaskId = claimedTaskId
@@ -111,11 +105,11 @@ export async function workOneTask(opts: {
       taskId: claimedTaskId,
       title,
       harness: implement.kind,
-      model: implement.model ?? null,
+      model,
       effort: implement.effort ?? null,
-      workerId: worker?.id ?? null,
-      workerName: worker?.name ?? null,
-      seat: worker?.seat ?? implement.seat ?? implement.kind,
+      workerId: null,
+      workerName: null,
+      seat: implement.seat ?? implement.kind,
       waitingOnSeat: false,
       startedAt: Date.now(),
     })
@@ -178,15 +172,19 @@ export async function workOneTask(opts: {
         }
         if (event.event.kind === 'error') console.log(red(`  ${event.event.message}`))
         break
+      case 'checks.output':
+        printBlock(event.text.trimEnd())
+        break
       case 'checks.finished':
         for (const check of event.results) {
           console.log(`${check.exitCode === 0 ? green('  pass') : red('  fail')}  ${check.command}`)
           if (check.exitCode !== 0 && check.output.trim()) printBlock(check.output)
         }
-        if (event.results.length === 0) console.log(dim('  checks: none configured'))
+        if (event.results.length === 0) console.log(dim('  worktree safety: passed'))
         break
       case 'question.asked': {
         console.log(`\n${bold(red('  AWAITING YOUR ANSWER'))}`)
+        if (event.questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)) break
         printBlock(yellow(event.question))
         if (event.options.length > 0) printBlock(dim(`options: ${event.options.join(' | ')}`))
         break
@@ -201,13 +199,16 @@ export async function workOneTask(opts: {
   })
 
   try {
-    if (taskId === undefined) console.log(dim(`claiming next ready task in ${key}...`))
+    if (store.task(taskId)?.prNumber != null) {
+      throw new Error(`task ${taskId} already has a pull request`)
+    }
+    if (!(await tracker.ready(0)).some((task) => task.id === taskId)) {
+      console.log(dim(`task ${taskId} is not ready to run`))
+      process.exitCode = 1
+      return
+    }
     const result = await runner.runOnce(taskId)
     if (result === null) {
-      if (taskId === undefined) {
-        console.log(dim('nothing ready to work on'))
-        return
-      }
       console.log(dim(await unclaimableReason(tracker, taskId)))
       process.exitCode = 1
       return
@@ -226,23 +227,13 @@ export async function workOneTask(opts: {
 }
 
 export const runCommand = defineCommand({
-  meta: { name: 'run', description: 'Claim the next ready task and work it in its own worktree' },
+  meta: { name: 'run', description: 'Start a workflow for a named task in its own worktree' },
   args: {
-    once: { type: 'boolean', description: 'Work a single task and exit', default: true },
-    worker: { type: 'string', description: 'Worker id from the global fleet' },
-    harness: {
-      type: 'string',
-      description: 'Harness kind to use (claude/codex/opencode/omp)',
-    },
-    model: { type: 'string', description: 'Model to pass to the harness' },
-    effort: { type: 'string', description: 'Reasoning effort to pass to the harness' },
+    task: { type: 'positional', description: 'Task id to run', required: true },
+    ...workflowRunArgs,
   },
   async run({ args }) {
-    await workOneTask({
-      root: repoRoot(),
-      useFleet: true,
-      flags: { worker: args.worker, harness: args.harness, model: args.model, effort: args.effort },
-    })
+    await workOneTask(args)
   },
 })
 

@@ -73,6 +73,9 @@ describe('process tree', () => {
       expect(pidAlive(leaf)).toBe(true)
       killDescendantsSync(proc.pid)
       expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe('stopped')
+      // The shell can exit before the kernel schedules the signalled leaf to stop.
+      const deadline = Date.now() + 1000
+      while (pidAlive(leaf) && Date.now() < deadline) await Bun.sleep(10)
       expect(pidAlive(leaf)).toBe(false)
       expect(pidAlive(proc.pid)).toBe(true)
     } finally {

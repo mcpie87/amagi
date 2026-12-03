@@ -289,6 +289,7 @@ export function WatcherDetailDialog({
                                   <Link
                                     to="/tasks/$id"
                                     params={{ id: action.targetId }}
+                                    search={{ repo: run.repo }}
                                     className="text-blue-ink hover:underline"
                                   >
                                     task {action.targetId}

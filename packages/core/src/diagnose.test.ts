@@ -32,10 +32,6 @@ beforeEach(() => {
   mkdirSync(repo, { recursive: true })
   Bun.spawnSync(['git', 'init', '-q'], { cwd: repo })
   mkdirSync(join(repo, '.amagi'), { recursive: true })
-  writeFileSync(
-    join(repo, '.amagi', 'config.toml'),
-    '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n',
-  )
   process.env.XDG_STATE_HOME = dir
   process.env.XDG_CONFIG_HOME = join(dir, 'config')
 })
@@ -64,7 +60,7 @@ const entry = (): RegistryEntry => ({
 })
 
 describe('diagnoseRepo', () => {
-  test('reports a healthy repo with declared checks', async () => {
+  test('reports repository readiness without project checks configured', async () => {
     const checks = await diagnoseRepo(entry())
     const d = (name: string) => checks.find((c) => c.name === name)
     expect(d('git root')?.ok).toBe(true)
@@ -72,23 +68,36 @@ describe('diagnoseRepo', () => {
     expect(d('tracker beads')).toBeDefined()
     expect(d('forge github token')).toBeDefined()
     expect(d('worktree root')?.ok).toBe(true)
-    expect(d('checks')?.ok).toBe(true)
+    expect(d('checks')).toBeUndefined()
   })
 
-  test('reports missing project checks as a config error', async () => {
-    writeFileSync(join(repo, '.amagi', 'config.toml'), '[repo]\nbaseBranch = "main"\n')
-    const config = (await diagnoseRepo(entry())).find((check) => check.name === 'config')
-    expect(config?.ok).toBe(false)
-    expect(config?.detail).toContain('must declare commands')
+  test('reports a missing Beads database as a repository warning', async () => {
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    writeFileSync(
+      join(bin, 'bd'),
+      "#!/bin/sh\nprintf '%s\\n' 'Error: no beads database found' >&2\nexit 1\n",
+      { mode: 0o755 },
+    )
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin}:${savedPath ?? ''}`
+    try {
+      expect(await diagnoseRepo(entry())).toContainEqual({
+        name: 'Beads database',
+        ok: false,
+        advisory: true,
+        detail: expect.stringContaining('bd where'),
+      })
+    } finally {
+      process.env.PATH = savedPath
+    }
   })
 
   test('flags a forge remote that points at another forge', async () => {
     Bun.spawnSync(['git', 'remote', 'add', 'origin', 'git@github.com:me/app.git'], { cwd: repo })
-    mkdirSync(join(repo, '.amagi'), { recursive: true })
     writeFileSync(
       join(repo, '.amagi', 'config.toml'),
-      '[forge]\nkind = "gitlab"\nremote = "origin"\n\n' +
-        '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n',
+      '[forge]\nkind = "gitlab"\nremote = "origin"\n',
     )
     const remote = (await diagnoseRepo(entry())).find((c) => c.name === 'forge remote')
     expect(remote).toMatchObject({
@@ -104,26 +113,17 @@ describe('diagnoseRepo', () => {
     expect(checks[0]).toMatchObject({ name: 'git root', ok: false })
   })
 
-  test('reflects configured checks and a custom worktree root', async () => {
-    writeFileSync(join(repo, 'config.toml'), '')
-    mkdirSync(join(repo, '.amagi'), { recursive: true })
-    writeFileSync(
-      join(repo, '.amagi', 'config.toml'),
-      '[checks]\nformat = "just fmt"\nlint = "just lint"\ntest = "just test"\n' +
-        'commands = ["just check"]\n\n[repo]\nworktreeRoot = "~/amagi-wt"\n',
-    )
+  test('reflects a custom worktree root', async () => {
+    writeFileSync(join(repo, '.amagi', 'config.toml'), '[repo]\nworktreeRoot = "~/amagi-wt"\n')
     const checks = await diagnoseRepo(entry())
     const d = (name: string) => checks.find((c) => c.name === name)
-    expect(d('checks')?.ok).toBe(true)
     expect(d('worktree root')?.detail).toContain('amagi-wt')
   })
 
   test('flags a harness bin amagi cannot spawn, once per binary', async () => {
-    mkdirSync(join(repo, '.amagi'), { recursive: true })
     writeFileSync(
       join(repo, '.amagi', 'config.toml'),
-      '[harness.implement]\nkind = "claude"\nbin = "amagi-no-such-harness"\n\n' +
-        '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n',
+      '[harness.implement]\nkind = "claude"\nbin = "amagi-no-such-harness"\n',
     )
     const harness = (await diagnoseRepo(entry())).filter((c) => c.name.startsWith('harness '))
     expect(harness).toEqual([
@@ -135,24 +135,6 @@ describe('diagnoseRepo', () => {
         advisory: true,
       },
     ])
-  })
-
-  test('a missing harness an implement worker runs on blocks claims', async () => {
-    mkdirSync(join(dir, 'config', 'amagi'), { recursive: true })
-    writeFileSync(
-      join(dir, 'config', 'amagi', 'config.toml'),
-      '[[worker]]\nid = "w-1"\nname = "W"\nkind = "claude"\nenabled = true\n',
-    )
-    writeFileSync(
-      join(repo, '.amagi', 'config.toml'),
-      '[harness.implement]\nkind = "claude"\nbin = "amagi-no-such-harness"\n\n' +
-        '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n',
-    )
-    const check = (await diagnoseRepo(entry())).find(
-      (c) => c.name === 'harness amagi-no-such-harness',
-    )
-    expect(check?.ok).toBe(false)
-    expect(check?.advisory).toBeUndefined()
   })
 
   test.if(process.platform === 'linux')(
@@ -178,22 +160,18 @@ describe('diagnoseRepo', () => {
     const wrapper = join(dir, 'claude-wrapper')
     writeFileSync(wrapper, '#!/bin/sh\nexec claude "$@"\n')
     chmodSync(wrapper, 0o755)
-    mkdirSync(join(repo, '.amagi'), { recursive: true })
     writeFileSync(
       join(repo, '.amagi', 'config.toml'),
-      `[harness.implement]\nkind = "claude"\nbin = "${wrapper}"\n\n` +
-        '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n',
+      `[harness.implement]\nkind = "claude"\nbin = "${wrapper}"\n`,
     )
     const check = (await diagnoseRepo(entry())).find((c) => c.name === `harness ${wrapper}`)
     expect(check).toEqual({ name: `harness ${wrapper}`, ok: true, detail: wrapper })
   })
 
   test('resolves the first element of a harness bin argv prefix', async () => {
-    mkdirSync(join(repo, '.amagi'), { recursive: true })
     writeFileSync(
       join(repo, '.amagi', 'config.toml'),
-      '[harness.implement]\nkind = "claude"\nbin = ["amagi-no-such-wrapper", "--flag", "claude"]\n\n' +
-        '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n',
+      '[harness.implement]\nkind = "claude"\nbin = ["amagi-no-such-wrapper", "--flag", "claude"]\n',
     )
     const names = (await diagnoseRepo(entry()))
       .filter((c) => c.name.startsWith('harness '))
@@ -203,14 +181,13 @@ describe('diagnoseRepo', () => {
 })
 
 describe('forge token probe', () => {
-  const CHECKS = '[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n'
   const forgejoRepo = () => {
     Bun.spawnSync(['git', 'remote', 'add', 'origin', 'git@git.example.com:me/app.git'], {
       cwd: repo,
     })
     writeFileSync(
       join(repo, '.amagi', 'config.toml'),
-      `[forge]\nkind = "forgejo"\nremote = "origin"\n\n${CHECKS}`,
+      '[forge]\nkind = "forgejo"\nremote = "origin"\n',
     )
   }
   const check = (checks: Diagnostic[], name: string) => checks.find((c) => c.name === name)
@@ -266,7 +243,7 @@ describe('forge token probe', () => {
   test('probes a github tracker over the api instead of the gh binary', async () => {
     process.env.GH_TOKEN = 'ghp_tracker'
     Bun.spawnSync(['git', 'remote', 'add', 'origin', 'git@github.com:me/app.git'], { cwd: repo })
-    writeFileSync(join(repo, '.amagi', 'config.toml'), `[tracker]\nkind = "github"\n\n${CHECKS}`)
+    writeFileSync(join(repo, '.amagi', 'config.toml'), '[tracker]\nkind = "github"\n')
     const tracker = check(await diagnoseRepo(entry()), 'tracker github')
     expect(tracker).toEqual({ name: 'tracker github', ok: true, detail: 'https://github.com' })
     expect(apiRequests).toEqual(['https://api.github.com/user'])

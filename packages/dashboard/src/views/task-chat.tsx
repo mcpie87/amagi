@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { type FormEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
 import { gitCommitRoute, taskRoute } from '../routes.tsx'
-import { useDashboard } from '../store.tsx'
+import { useRepoState } from '../store.tsx'
 
 /**
  * Operator/worker chat on a parked no_pr task. Each message resumes the task's
@@ -14,7 +14,7 @@ import { useDashboard } from '../store.tsx'
  * chattable no_pr run with a session and worktree to resume.
  */
 export function ChatPanel({ repo, taskId }: { repo: string; taskId: string }) {
-  const { state } = useDashboard()
+  const state = useRepoState(repo)
   const [text, setText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
@@ -144,7 +144,7 @@ function ChatReply({
       const task = Object.hasOwn(tasks, part) ? tasks[part] : undefined
       if (task !== undefined) {
         // biome-ignore lint/suspicious/noArrayIndexKey: the same reference can repeat within one text.
-        return <TaskReference key={`${part}-${index}`} task={task} />
+        return <TaskReference key={`${part}-${index}`} task={task} repo={repo} />
       }
       if (new RegExp(`^${COMMIT_HASH}$`, 'i').test(part)) {
         // biome-ignore lint/suspicious/noArrayIndexKey: the same reference can repeat within one text.
@@ -225,10 +225,16 @@ function ReferencePopover({
   )
 }
 
-export function TaskReference({ task }: { task: ProjectedTask }) {
+export function TaskReference({ task, repo }: { task: ProjectedTask; repo: string | null }) {
+  const search = repo === null ? {} : { repo }
   return (
     <span className="inline-flex items-center gap-1">
-      <Link to={taskRoute.to} params={{ id: task.id }} className="text-sky-ink underline">
+      <Link
+        to={taskRoute.to}
+        params={{ id: task.id }}
+        search={search}
+        className="text-sky-ink underline"
+      >
         {task.id}
       </Link>
       <ReferencePopover label={`task ${task.id}`}>
@@ -237,6 +243,7 @@ export function TaskReference({ task }: { task: ProjectedTask }) {
         <Link
           to={taskRoute.to}
           params={{ id: task.id }}
+          search={search}
           className="mt-2 inline-block text-sm text-sky-ink hover:underline"
         >
           Open task
@@ -247,6 +254,7 @@ export function TaskReference({ task }: { task: ProjectedTask }) {
 }
 
 function CommitReference({ hash, repo }: { hash: string; repo: string | null }) {
+  const search = repo === null ? {} : { repo }
   const [subject, setSubject] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -280,7 +288,12 @@ function CommitReference({ hash, repo }: { hash: string; repo: string | null }) 
 
   return (
     <span className="inline-flex items-center gap-1">
-      <Link to={gitCommitRoute.to} params={{ hash }} className="text-sky-ink underline">
+      <Link
+        to={gitCommitRoute.to}
+        params={{ hash }}
+        search={search}
+        className="text-sky-ink underline"
+      >
         {hash}
       </Link>
       <ReferencePopover label={`commit ${hash}`} onOpen={load}>
@@ -297,6 +310,7 @@ function CommitReference({ hash, repo }: { hash: string; repo: string | null }) 
         <Link
           to={gitCommitRoute.to}
           params={{ hash }}
+          search={search}
           className="mt-2 inline-block text-sm text-sky-ink hover:underline"
         >
           Open commit

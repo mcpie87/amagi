@@ -173,16 +173,6 @@ describe('implementSystemPrompt', () => {
     expect(prompt).toContain('writes the sections')
   })
 
-  test('names the gate commands so the agent need not discover them', () => {
-    const prompt = implementSystemPrompt({
-      task: task('Add a flag'),
-      worktree: '/wt',
-      branch: 'b',
-      checks: ['just fmt', 'just lint', 'just check'],
-    })
-    expect(prompt).toContain('`just fmt`, `just lint`, `just check`')
-  })
-
   test('a clean tree is not a valid outcome for investigation-style tasks', () => {
     const prompt = implementSystemPrompt({ task: task('Add a flag'), worktree: '/wt', branch: 'b' })
     expect(prompt).toContain('investigation-style tasks')
@@ -207,11 +197,15 @@ describe('implementSystemPrompt', () => {
   })
 })
 
-test('fixChecksPrompt tells the agent to restore check tooling', () => {
-  const prompt = fixChecksPrompt([{ command: 'just check', exitCode: 1, output: 'failed' }])
-  expect(prompt).toContain('Do not edit check tooling to make checks pass')
-  expect(prompt).toContain('Restore changes to justfiles')
-  expect(prompt).toContain('package scripts')
+test('fixChecksPrompt names the protected tooling that blocked publication', () => {
+  const prompt = fixChecksPrompt([
+    {
+      command: 'amagi check-tooling guard',
+      exitCode: 1,
+      output: 'tooling changed:\nscripts/example',
+    },
+  ])
+  expect(prompt).toContain('tooling changed:\nscripts/example')
 })
 
 test('fixChecksPrompt asks for the whole-task final message again, not the fix delta', () => {

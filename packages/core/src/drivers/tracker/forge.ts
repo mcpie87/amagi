@@ -116,7 +116,7 @@ export abstract class ForgeTracker implements Tracker {
     const ready = (await this.listOpen()).filter(
       (i) => !isClaimed(i) && !i.labels.some((label) => label.name === 'proposed'),
     )
-    return ready.slice(0, limit).map(toTask)
+    return (limit === 0 ? ready : ready.slice(0, limit)).map(toTask)
   }
 
   async claim(id?: string): Promise<TrackerTask | null> {

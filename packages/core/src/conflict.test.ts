@@ -14,8 +14,6 @@ import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
 
 type Call = readonly string[]
-const shellCommand = (cmd: Call): string | undefined =>
-  cmd.at(-3) === 'sh' && cmd.at(-2) === '-c' ? cmd.at(-1) : undefined
 
 function fake(routes: (cmd: Call) => ExecResult | undefined): {
   exec: Exec
@@ -165,7 +163,6 @@ function fakeHarness(
 const config = () =>
   Config.parse({
     repo: { baseBranch: 'main', worktreeRoot: '/wt' },
-    checks: { commands: ['just check', 'just fresh-check'], format: null, lint: null },
   })
 
 beforeEach(() => {
@@ -217,40 +214,35 @@ describe('resolveConflict', () => {
     ).toBe(true)
   })
 
-  test('repairs failed checks after a clean merge before pushing', async () => {
-    let checks = 0
-    let launches = 0
-    const cfg = config()
-    cfg.checks = {
-      format: 'format-code',
-      lint: 'lint-code',
-      test: 'test-code',
-      commands: [],
-      before: null,
-      timeoutSec: 1800,
-    }
+  test('repairs tooling changes relative to the prepared base before pushing', async () => {
+    const prompts: string[] = []
     const { exec, calls } = fake((c) => {
       if (c.includes('rev-parse')) return fail('')
       if (c.includes('merge')) return ok('Already up to date')
-      if (shellCommand(c) === 'lint-code' && checks++ === 0) return fail('lint failed')
+      if (c[1] === 'diff' && c[2] === '--name-only' && c[3] === 'base-oid') {
+        return ok(prompts.length === 0 ? 'justfile\n' : '')
+      }
       return undefined
     })
     const result = await resolveConflict({
       repoRoot: '/repo',
       repoName: 'amagi',
       pr: pr(),
-      config: cfg,
+      config: config(),
       driver: fakeDriver(),
       exec,
-      makeHarnessFn: () => {
-        launches++
-        return fakeHarness()
-      },
+      makeHarnessFn: () => fakeHarness({}, ({ prompt }) => prompts.push(prompt)),
     })
     expect(result.ok).toBe(true)
-    expect(launches).toBe(1)
-    const commands = calls.map(shellCommand).filter((c) => c !== undefined)
-    expect(commands).toEqual(['format-code', 'lint-code', 'format-code', 'lint-code', 'test-code'])
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toContain('check tooling files changed:\njustfile')
+    const guardDiffs = calls.filter(
+      (c) => c[1] === 'diff' && c[2] === '--name-only' && c[3] !== '--diff-filter=U',
+    )
+    expect(guardDiffs).toEqual([
+      ['git', 'diff', '--name-only', 'base-oid'],
+      ['git', 'diff', '--name-only', 'base-oid'],
+    ])
     expect(calls.some((c) => c[1] === 'push')).toBe(true)
   })
 
@@ -511,7 +503,7 @@ describe('resolveConflict', () => {
     expect(calls.some((c) => c.includes('push'))).toBe(false)
   })
 
-  test('parks with failed check details when a conflict repair agent fails', async () => {
+  test('parks with tooling guard details when a conflict repair agent fails', async () => {
     const store = new Store(openDatabase(':memory:'))
     store.append('am-1', { type: 'task.claimed', title: 'x', tracker: 'beads' })
     for (const to of [
@@ -524,7 +516,9 @@ describe('resolveConflict', () => {
       store.append('am-1', { type: 'task.state', from: null, to })
     }
     const { exec, calls } = fake((command) => {
-      if (shellCommand(command) !== undefined) return fail('check failed')
+      if (command[1] === 'diff' && command[2] === '--name-only' && command[3] === 'base-oid') {
+        return ok('justfile\n')
+      }
       return conflicted(command)
     })
     let launches = 0
@@ -543,8 +537,8 @@ describe('resolveConflict', () => {
     })
 
     expect(result.ok).toBe(false)
-    expect(result.message).toContain('just check')
-    expect(result.message).toContain('check failed')
+    expect(result.message).toContain('amagi check-tooling guard')
+    expect(result.message).toContain('check tooling files changed:\njustfile')
     expect(result.message).toContain('repair failed')
     expect(result.message).toContain('parked the task at needs_human')
     expect(store.task('am-1')?.state).toBe('needs_human')

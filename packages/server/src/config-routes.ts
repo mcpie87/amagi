@@ -120,8 +120,7 @@ export function createConfigRoutes({ workspaces, runnerFor }: ConfigRouteDeps) {
           node[last] = value
         })
         try {
-          if (ws.root !== null)
-            loadConfig(ws.root, { allowIncompleteChecks: true, repoPatch, globalPatch })
+          if (ws.root !== null) loadConfig(ws.root, { repoPatch, globalPatch })
           else loadGlobalConfig(globalPatch)
         } catch (error) {
           return c.json({ error: errMsg(error) }, 400)

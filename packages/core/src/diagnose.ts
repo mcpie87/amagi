@@ -1,18 +1,12 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import {
-  type Config,
-  loadConfig,
-  resolveWorkerHarness,
-  reviewerHarnessConfig,
-  reviewerWorkerConfig,
-  watcherHarnessConfig,
-} from './config.ts'
+import { type Config, loadConfig, watcherHarnessConfig } from './config.ts'
 import { forgeJson, resolveForge } from './drivers/forge-api.ts'
 import { forgeHostname, gitRemoteUrls, remoteHostname } from './drivers/forge-cred.ts'
 import { makePrDriver } from './drivers/pr.ts'
+import { isMissingBeadsDatabase } from './drivers/tracker/beads.ts'
 import { errMsg } from './errors.ts'
-import { configuredCheckCommands } from './mandatory-checks.ts'
+import { exec, execOk } from './exec.ts'
 import { expandTilde } from './paths.ts'
 import { isRepoRoot, type RegistryEntry } from './registry.ts'
 
@@ -53,7 +47,7 @@ function forgeRemoteCheck(root: string, kind: Config['forge']['kind'], remote: s
  * Authenticated `GET user` against the forge the repo resolves to, so a token
  * passes only when the forge accepts it. A missing token or remote fails with
  * the resolver's error. Successes are cached per API root and token, since
- * /api/repos re-runs the diagnosis on every request; failures are not, so a
+ * the dashboard refreshes readiness periodically; failures are not, so a
  * fixed token shows up at the next check.
  */
 async function forgeAuthCheck(
@@ -76,49 +70,26 @@ async function forgeAuthCheck(
   }
 }
 
-/**
- * One check per distinct harness binary this repo can spawn: harness.implement,
- * every enabled fleet worker, the enabled agent watchers and the reviewer. A
- * binary no implement worker or reviewer runs on is advisory: a claimed task
- * never spawns it, so its absence must not stop claims.
- * Resolution mirrors the spawn: Bun.spawn with no shell, so an alias or shell
- * function the operator's shell knows about is not a harness amagi can run.
- */
+/** Manual launches validate their selected binary. The repository inventory is advisory. */
 function harnessChecks(config: Config): Diagnostic[] {
-  const uses: { user: string; harness: Config['harness']['implement']; runs: boolean }[] = [
-    { user: 'harness.implement', harness: config.harness.implement, runs: false },
-    ...config.worker
-      .filter((worker) => worker.enabled)
-      .map((worker) => ({
-        user: `worker ${worker.name}`,
-        harness: resolveWorkerHarness(config, worker),
-        runs:
-          worker.roles.includes('implement') ||
-          (config.review.enabled && worker.roles.includes('review')),
-      })),
+  const uses = [
+    { user: 'harness.implement', harness: config.harness.implement },
     ...(['mention', 'prConflict'] as const)
       .filter((watcher) => config.watchers[watcher].enabled)
       .map((watcher) => ({
         user: `${watcher} watcher`,
         harness: watcherHarnessConfig(config, watcher),
-        runs: false,
       })),
   ]
-  if (config.review.enabled && reviewerWorkerConfig(config) === undefined) {
-    try {
-      uses.push({ user: 'review', harness: reviewerHarnessConfig(config), runs: true })
-    } catch {
-      // the config schema already rejects review.enabled with no reviewer harness
-    }
-  }
 
-  const byBin = new Map<string, { users: string[]; runs: boolean }>()
-  for (const { user, harness, runs } of uses) {
+  const byBin = new Map<string, string[]>()
+  for (const { user, harness } of uses) {
     const bin = [harness.bin ?? harness.kind].flat()[0] ?? harness.kind
-    const seen = byBin.get(bin)
-    byBin.set(bin, { users: [...(seen?.users ?? []), user], runs: runs || (seen?.runs ?? false) })
+    const users = byBin.get(bin) ?? []
+    users.push(user)
+    byBin.set(bin, users)
   }
-  return [...byBin].map(([bin, { users, runs }]) => {
+  return [...byBin].map(([bin, users]) => {
     const name = `harness ${bin}`
     const found = Bun.which(bin)
     if (found !== null) return { name, ok: true, detail: found }
@@ -126,15 +97,15 @@ function harnessChecks(config: Config): Diagnostic[] {
       name,
       ok: false,
       detail: `${bin} not on PATH (used by ${users.join(', ')}); shell aliases and functions are not visible, point bin at an executable or an argv list starting with one`,
-      ...(runs ? {} : { advisory: true as const }),
+      advisory: true,
     }
   })
 }
 
 /**
- * Static readiness checks for a registered repo: git root resolves, config
- * parses, the beads CLI is on PATH or the forge accepts its token, the forge
- * driver is implemented, every harness binary resolves, the Linux sandbox
+ * Readiness checks for a registered repo: git root resolves, config parses,
+ * the Beads CLI and database are available or the forge accepts its token,
+ * the forge driver is implemented, every harness binary resolves, the Linux sandbox
  * tools are on PATH, and the worktree root can be created. Everything here
  * runs without constructing the workspace, so onboarding never needs a server
  * restart.
@@ -149,16 +120,11 @@ export async function diagnoseRepo(entry: RegistryEntry): Promise<Diagnostic[]> 
   }
   checks.push({ name: 'git root', ok: true })
 
-  let config: Awaited<ReturnType<typeof loadConfig>>['config']
+  let config: Config
   try {
-    const loaded = loadConfig(entry.path, { allowIncompleteChecks: true })
+    const loaded = loadConfig(entry.path)
     config = loaded.config
-    try {
-      loadConfig(entry.path)
-      checks.push({ name: 'config', ok: true, detail: loaded.sources.join(', ') || 'defaults' })
-    } catch (err) {
-      checks.push({ name: 'config', ok: false, detail: errMsg(err) })
-    }
+    checks.push({ name: 'config', ok: true, detail: loaded.sources.join(', ') || 'defaults' })
   } catch (err) {
     return [...checks, { name: 'config', ok: false, detail: errMsg(err) }]
   }
@@ -170,6 +136,24 @@ export async function diagnoseRepo(entry: RegistryEntry): Promise<Diagnostic[]> 
       ok: found,
       ...(found ? {} : { detail: 'bd not on PATH' }),
     })
+    if (found) {
+      try {
+        await execOk(
+          exec,
+          ['bd', '--readonly', 'list', '--all', '--brief', '--limit', '1', '--json'],
+          { cwd: entry.path, timeoutMs: 3000 },
+        )
+      } catch (err) {
+        if (isMissingBeadsDatabase(err)) {
+          checks.push({
+            name: 'Beads database',
+            ok: false,
+            advisory: true,
+            detail: 'No Beads database found. Run bd where in this repository to check its setup.',
+          })
+        }
+      }
+    }
   } else {
     checks.push(
       await forgeAuthCheck(
@@ -212,7 +196,7 @@ export async function diagnoseRepo(entry: RegistryEntry): Promise<Diagnostic[]> 
       ...(missing.length === 0
         ? {}
         : {
-            detail: `${missing.join(', ')} not on the server's PATH; agents need bwrap, setup and checks need pasta (from passt)`,
+            detail: `${missing.join(', ')} not on the server's PATH; agents need bwrap, setup and workflow Terminal steps need pasta (from passt)`,
           }),
     })
   }
@@ -228,15 +212,6 @@ export async function diagnoseRepo(entry: RegistryEntry): Promise<Diagnostic[]> 
       detail: `${worktreeRoot}: ${errMsg(err)}`,
     })
   }
-
-  checks.push({
-    name: 'checks',
-    ok: checks.find((check) => check.name === 'config')?.ok === true,
-    detail:
-      configuredCheckCommands(config.checks).length === 0
-        ? 'No project checks configured'
-        : `${configuredCheckCommands(config.checks).length} step(s)`,
-  })
 
   return checks
 }

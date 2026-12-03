@@ -23,7 +23,7 @@ function onCancel(): never {
   process.exit(130)
 }
 
-/** Select/text prompts backed by @clack/prompts; cancelling aborts the run. */
+/** Select/text prompts backed by @clack/prompts. */
 export const picker: Picker = {
   async select<T>(title: string, options: readonly SelectOption<T>[]): Promise<T | null> {
     const ordered = orderOptions(title, options)
@@ -36,9 +36,9 @@ export const picker: Picker = {
     if (chosen) recordPick(title, chosen.label)
     return value
   },
-  async input(prompt: string): Promise<string | null> {
-    const value = await textPrompt({ message: prompt })
-    if (isCancel(value)) onCancel()
+  async input(prompt: string, signal?: AbortSignal): Promise<string | null> {
+    const value = await textPrompt({ message: prompt, ...(signal === undefined ? {} : { signal }) })
+    if (isCancel(value)) return signal === undefined ? onCancel() : null
     return value
   },
 }

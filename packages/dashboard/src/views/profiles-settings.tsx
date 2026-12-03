@@ -1,6 +1,7 @@
 import type { ProfileConfig } from '@amagi/core/config'
 import { useEffect, useId, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
+import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { secondary, send } from './settings-ui.tsx'
 
 type ProfileOptions = {
@@ -206,6 +207,7 @@ function ProfileForm({
 }
 
 export function ProfilesSettings() {
+  const { confirm } = useAlertDialog()
   const [profiles, setProfiles] = useState<ProfileConfig[] | null>(null)
   const [options, setOptions] = useState<ProfileOptions | null>(null)
   const [editing, setEditing] = useState<ProfileConfig | 'new' | null>(null)
@@ -323,7 +325,16 @@ export function ProfilesSettings() {
                         disabled={busy}
                         aria-label={`Delete ${profile.profile_name}`}
                         onClick={async () => {
-                          if (!window.confirm(`Delete profile ${profile.profile_name}?`)) return
+                          if (
+                            !(await confirm({
+                              title: `Delete profile ${profile.profile_name}?`,
+                              description:
+                                'This removes the saved harness, model and effort preset.',
+                              action: 'Delete profile',
+                              destructive: true,
+                            }))
+                          )
+                            return
                           const result = await persist(
                             profiles.filter((entry) => entry !== profile),
                           )

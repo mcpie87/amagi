@@ -3,7 +3,7 @@ import { fmtDuration, fmtTokens } from '@amagi/core/format'
 import { type SessionView, sessionsFromEvents } from '@amagi/core/sessions'
 import { type ScorecardRow, scorecard } from '@amagi/core/view'
 import { useMemo, useState } from 'react'
-import { useDashboard } from './store.tsx'
+import { type RepoInfo, useDashboard, useRepoSnapshots, useRepoState } from './store.tsx'
 import { Time } from './ui.tsx'
 
 type Group = {
@@ -64,8 +64,8 @@ function fmtUsd(row: ScorecardRow, usd: number): string {
   return row.costSeen ? `$${usd.toFixed(2)}` : '-'
 }
 
-function Scorecard() {
-  const { state } = useDashboard()
+function Scorecard({ repo, showRepo }: { repo: RepoInfo; showRepo: boolean }) {
+  const state = useRepoState(repo.key)
   const [span, setSpan] = useState<(typeof WINDOWS)[number]['label']>('30d')
   const ms = WINDOWS.find((w) => w.label === span)?.ms ?? null
   const rows = useMemo(() => scorecard(state, ms === null ? 0 : Date.now() - ms), [state, ms])
@@ -75,6 +75,7 @@ function Scorecard() {
       <div className="mb-2 flex items-center justify-between">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-fg-muted">
           Outcomes by model + harness
+          {showRepo && ` · ${repo.name}`}
         </h2>
         <fieldset className="flex gap-1.5">
           <legend className="sr-only">Scorecard window</legend>
@@ -162,13 +163,22 @@ function Scorecard() {
 }
 
 export function SessionsView() {
-  const { state } = useDashboard()
+  const { scopedRepos, selected } = useDashboard()
+  const snapshots = useRepoSnapshots()
   const [enabledRoles, setEnabledRoles] = useState<Set<(typeof AgentRole.options)[number]>>(
     () => new Set(AgentRole.options),
   )
   const sessions = useMemo(
-    () => sessionsFromEvents(state.events).filter((s) => enabledRoles.has(s.role)),
-    [state.events, enabledRoles],
+    () =>
+      scopedRepos.flatMap((repo) => {
+        const events = snapshots.get(repo.key)?.state.events
+        return events === undefined
+          ? []
+          : sessionsFromEvents(events)
+              .filter((s) => enabledRoles.has(s.role))
+              .map((s) => ({ ...s, repo }))
+      }),
+    [scopedRepos, snapshots, enabledRoles],
   )
   const running = sessions.filter((s) => s.endedAt === null).length
   const completed = sessions.filter((s) => s.durationMs !== null)
@@ -227,7 +237,9 @@ export function SessionsView() {
         <StatCard label="Tokens cached" value={fmtTokens(cachedTokens)} />
       </div>
 
-      <Scorecard />
+      {scopedRepos.map((repo) => (
+        <Scorecard key={repo.key} repo={repo} showRepo={selected === null} />
+      ))}
 
       <div className="mt-6">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-fg-muted">
@@ -277,7 +289,7 @@ export function SessionsView() {
         <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
           {recent.map((s) => (
             <li
-              key={`${s.watcherRunId ?? s.taskId ?? 'session'}/${s.startedAt}`}
+              key={`${s.repo.key}/${s.watcherRunId ?? s.taskId ?? 'session'}/${s.startedAt}`}
               className="flex items-center gap-3 px-4 py-2.5"
             >
               <span className="shrink-0 text-xs tabular-nums text-fg-muted">
@@ -286,6 +298,7 @@ export function SessionsView() {
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-mono text-xs text-fg-muted">
                   {s.watcherSource ?? s.taskId}
+                  {selected === null && ` · ${s.repo.name}`}
                 </span>
                 <span className="block truncate text-sm font-medium">
                   {s.model ?? 'unknown'} · {s.harness} · {s.role}

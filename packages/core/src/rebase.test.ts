@@ -33,15 +33,12 @@ function fixture(
     calls.push(cmd)
     const result: ExecResult = { exitCode: 0, stdout: '', stderr: '' }
     if (cmd[1] === 'rev-parse') result.stdout = 'head\n'
-    if (cmd[1] === 'merge-base' || cmd[1] === 'diff') result.exitCode = 1
+    if (cmd[2] === '--is-ancestor' || cmd[2] === '--quiet') result.exitCode = 1
     if (cmd.includes('get-url')) result.stdout = 'https://example.test/owner/repo.git\n'
     if (cmd.includes('--symref')) result.stdout = 'ref: refs/heads/main\tHEAD\n'
     return { ...result, ...over(cmd) }
   }
-  const config = Config.parse({
-    repo: { setupCmd: 'setup' },
-    checks: { format: 'format', lint: 'lint', test: 'unit', commands: ['test'] },
-  })
+  const config = Config.parse({ repo: { setupCmd: 'setup' } })
   const run = (idle = () => true) =>
     rebasePr({ root: '/repo', pr, baseOid: 'base', config, exec, idle })
   return { calls, config, run }
@@ -52,13 +49,8 @@ for (const kind of ['github', 'gitlab', 'forgejo'] as const) {
     const f = fixture()
     f.config.forge.kind = kind
     expect(await f.run()).toBe('rebased')
-    expect(f.calls.map(shellCommand).filter((command) => command !== undefined)).toEqual([
-      'setup',
-      'format',
-      'lint',
-      'unit',
-      'test',
-    ])
+    expect(f.calls.map(shellCommand).filter((command) => command !== undefined)).toEqual(['setup'])
+    expect(f.calls).toContainEqual(['git', 'diff', '--name-only', 'base'])
     const push = f.calls.find((cmd) => cmd[1] === 'push')
     expect(push).toEqual([
       'git',
@@ -82,25 +74,23 @@ test('up-to-date and concurrently changed heads never create a worktree', async 
   }
 })
 
-test('conflicts, failed checks and dirty check output never push and clean up', async () => {
-  for (const over of [
-    (cmd: readonly string[]) =>
-      cmd[1] === 'rebase' && cmd[2] !== '--abort' ? { exitCode: 1, stderr: 'conflict' } : undefined,
-    (cmd: readonly string[]) =>
-      shellCommand(cmd) === 'test' ? { exitCode: 1, stderr: 'test failed' } : undefined,
-    (cmd: readonly string[]) => (cmd[1] === 'status' ? { stdout: ' M file.ts' } : undefined),
-  ]) {
-    const f = fixture(over)
-    await expect(f.run()).rejects.toThrow()
+test('conflicts, tooling changes and a dirty worktree never push and clean up', async () => {
+  for (const [command, result, detail] of [
+    ['rebase', { exitCode: 1, stderr: 'conflict' }, 'rebase failed: conflict'],
+    ['--name-only', { stdout: 'justfile\n' }, 'check tooling files changed:\njustfile'],
+    ['status', { stdout: ' M file.ts' }, 'rebased worktree is dirty'],
+  ] as const) {
+    const f = fixture((cmd) => (cmd[1] === command || cmd[2] === command ? result : undefined))
+    await expect(f.run()).rejects.toThrow(detail)
     expect(f.calls.some((cmd) => cmd[1] === 'push')).toBe(false)
     expect(f.calls.at(-1)?.slice(0, 4)).toEqual(['git', 'worktree', 'remove', '--force'])
   }
 })
 
-test('a worker starting during checks prevents the push', async () => {
+test('a worker starting during tooling inspection prevents the push', async () => {
   let idle = true
   const f = fixture((cmd) => {
-    if (shellCommand(cmd) !== undefined) idle = false
+    if (cmd[1] === 'ls-tree') idle = false
     return undefined
   })
   expect(await f.run(() => idle)).toBe('busy')

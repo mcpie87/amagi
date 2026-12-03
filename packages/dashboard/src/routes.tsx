@@ -12,6 +12,7 @@ import { SeatsView } from './views/seats.tsx'
 import { SettingsView } from './views/settings.tsx'
 import { TaskDetailView } from './views/task-detail.tsx'
 import { TasksView } from './views/tasks.tsx'
+import { validateWorkflowSearch, WorkflowsView } from './views/workflows.tsx'
 
 const rootRoute = createRootRoute({ component: RootLayout })
 const indexRoute = createRoute({
@@ -53,10 +54,23 @@ export const tasksRoute = createRoute({
   path: '/tasks',
   validateSearch: (
     search: Record<string, unknown>,
-  ): { issue?: string; repo?: string; epic?: string } => ({
+  ): {
+    issue?: string
+    taskRepo?: string
+    repo?: string
+    epic?: string
+    tab?: 'new' | 'manual'
+    draft?: string
+    taskWorkflow?: string
+  } => ({
     ...(typeof search.issue === 'string' ? { issue: search.issue } : {}),
+    ...(typeof search.taskRepo === 'string' ? { taskRepo: search.taskRepo } : {}),
     ...(typeof search.repo === 'string' ? { repo: search.repo } : {}),
     ...(typeof search.epic === 'string' ? { epic: search.epic } : {}),
+    ...(search.tab === 'new' || search.tab === 'manual' ? { tab: search.tab } : {}),
+    ...(typeof search.draftRepo === 'string' ? { draftRepo: search.draftRepo } : {}),
+    ...(typeof search.draft === 'string' ? { draft: search.draft } : {}),
+    ...(typeof search.taskWorkflow === 'string' ? { taskWorkflow: search.taskWorkflow } : {}),
   }),
   component: TasksView,
 })
@@ -64,6 +78,12 @@ const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/inbox',
   component: InboxView,
+})
+const workflowsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/workflows',
+  validateSearch: validateWorkflowSearch,
+  component: WorkflowsView,
 })
 const activityRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -120,6 +140,8 @@ const seatsRoute = createRoute({
 export const taskRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/tasks/$id',
+  validateSearch: (search: Record<string, unknown>): { repo?: string } =>
+    typeof search.repo === 'string' ? { repo: search.repo } : {},
   component: TaskDetailView,
 })
 export const gitRoute = createRoute({
@@ -130,6 +152,8 @@ export const gitRoute = createRoute({
 export const gitCommitRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/git/commits/$hash',
+  validateSearch: (search: Record<string, unknown>): { repo?: string } =>
+    typeof search.repo === 'string' ? { repo: search.repo } : {},
   component: CommitDetailView,
 })
 
@@ -139,6 +163,7 @@ const routeTree = rootRoute.addChildren([
   boardRoute,
   issuesRoute,
   tasksRoute,
+  workflowsRoute,
   inboxRoute,
   activityRoute,
   sessionsRoute,

@@ -124,7 +124,7 @@ describe('GithubTracker', () => {
     const { value: tasks, requests } = await withFetch(
       (req) =>
         req.path === `${REPO}/issues` ? collection(req, [GH_ISSUE, GH_CLAIMED, GH_PR]) : undefined,
-      () => github().ready(),
+      () => github().ready(0),
     )
 
     expect(requests[0]?.query.get('state')).toBe('open')

@@ -567,6 +567,9 @@ export function statusLog(
       case 'task.state':
         push(event, 'state', event.to, event.reason)
         break
+      case 'pr.closed':
+        push(event, 'state', 'needs_human', event.reason)
+        break
       case 'task.reset':
         push(event, 'reset', 'claimed', event.reason)
         break

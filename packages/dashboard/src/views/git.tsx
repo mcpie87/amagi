@@ -1,11 +1,11 @@
-import { Link, useParams } from '@tanstack/react-router'
+import { Link, useParams, useSearch } from '@tanstack/react-router'
 import hljs from 'highlight.js/lib/core'
 import { useEffect, useState } from 'react'
 import { apiBase } from '../api.ts'
 import { fmtDateTime } from '../format.ts'
 import { useLanguage } from '../markdown.tsx'
 import { gitCommitRoute, gitRoute } from '../routes.tsx'
-import { useDashboard } from '../store.tsx'
+import { type RepoInfo, useDashboard } from '../store.tsx'
 
 type CommitSummary = { hash: string; title: string; timestamp: number }
 type CommitDetail = CommitSummary & { author: string; message: string; patch: string }
@@ -45,7 +45,6 @@ function useGitData<T>(path: string | null) {
 }
 
 function GitPageFrame({ children }: { children: React.ReactNode }) {
-  const { selected } = useDashboard()
   return (
     <main className="mx-auto max-w-5xl p-6">
       <div className="mb-5 flex items-center justify-between gap-3">
@@ -57,22 +56,29 @@ function GitPageFrame({ children }: { children: React.ReactNode }) {
           History
         </Link>
       </div>
-      {selected === null ? (
-        <p className="text-sm text-fg-muted">Select a repository first.</p>
-      ) : (
-        children
-      )}
+      {children}
     </main>
   )
 }
 
 export function GitHistoryView() {
-  const { selected } = useDashboard()
-  const { data, error } = useGitData<{ commits: CommitSummary[] }>(
-    selected === null ? null : `/api/repos/${encodeURIComponent(selected)}/git/log`,
-  )
+  const { scopedRepos, selected } = useDashboard()
   return (
     <GitPageFrame>
+      {scopedRepos.map((repo) => (
+        <RepositoryHistory key={repo.key} repo={repo} showRepo={selected === null} />
+      ))}
+    </GitPageFrame>
+  )
+}
+
+function RepositoryHistory({ repo, showRepo }: { repo: RepoInfo; showRepo: boolean }) {
+  const { data, error } = useGitData<{ commits: CommitSummary[] }>(
+    `/api/repos/${encodeURIComponent(repo.key)}/git/log`,
+  )
+  return (
+    <section className="mb-6">
+      {showRepo && <h2 className="mb-2 text-base font-semibold">{repo.name}</h2>}
       {error !== null ? <p className="text-sm text-red-ink">{error}</p> : null}
       {data === null && error === null ? (
         <p className="text-sm text-fg-muted">Loading history…</p>
@@ -86,6 +92,7 @@ export function GitHistoryView() {
             <Link
               to={gitCommitRoute.to}
               params={{ hash: commit.hash }}
+              search={{ repo: repo.key }}
               className="min-w-0 flex-1 truncate text-sm font-medium text-sky-ink hover:underline"
             >
               {commit.title || '(no commit title)'}
@@ -100,7 +107,7 @@ export function GitHistoryView() {
           </li>
         ))}
       </ol>
-    </GitPageFrame>
+    </section>
   )
 }
 
@@ -243,10 +250,11 @@ function diffTotals(files: ReturnType<typeof splitFiles>) {
 export function CommitDetailView() {
   const { hash } = useParams({ from: gitCommitRoute.id })
   const { selected } = useDashboard()
+  const { repo = selected } = useSearch({ from: gitCommitRoute.id })
   const { data, error } = useGitData<CommitDetail>(
-    selected === null
+    repo === null
       ? null
-      : `/api/repos/${encodeURIComponent(selected)}/git/commits/${encodeURIComponent(hash)}`,
+      : `/api/repos/${encodeURIComponent(repo)}/git/commits/${encodeURIComponent(hash)}`,
   )
   const files = data === null ? [] : splitFiles(data.patch)
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(new Set())
@@ -262,8 +270,9 @@ export function CommitDetailView() {
     })
   return (
     <GitPageFrame>
+      {repo === null && <p className="text-sm text-fg-muted">Select a repository first.</p>}
       {error !== null ? <p className="text-sm text-red-ink">{error}</p> : null}
-      {data === null && error === null ? (
+      {repo !== null && data === null && error === null ? (
         <p className="text-sm text-fg-muted">Loading commit…</p>
       ) : null}
       {data !== null && (

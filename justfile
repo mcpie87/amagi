@@ -58,21 +58,24 @@ status:
 serve:
     if command -v nix >/dev/null 2>&1; then exec nix develop -c bun serve; else exec bun serve; fi
 
+# Build and run the isolated workflow lab (Linux with bubblewrap)
+workflow-lab:
+    exec bun --no-env-file run packages/server/src/workflow-lab.ts
+
 # Terminal view of the queue, task detail, and pending questions
 tui:
     bun run packages/cli/src/index.ts tui
 
-# Run the bot. Pin the harness/model/effort to skip the interactive picker:
-# `just run -- --harness claude --model <model>` or `just run --harness claude`.
+# Start a named task with a workflow JSON file. Plan approval needs a terminal.
+# `just run TASK --harness claude --model MODEL --workflow workflow.json`
 [arg('model', long='model', help='model to pass to the harness')]
 [arg('effort', long='effort', help='reasoning effort to pass to the harness')]
-[arg('harness', long='harness', help='harness kind (claude/codex/opencode)')]
-run harness='' model='' effort='' *extra:
-    bun run packages/cli/src/index.ts run \
-        {{ if harness != '' { '--harness ' + harness } else { '' } }} \
-        {{ if model != '' { '--model ' + model } else { '' } }} \
-        {{ if effort != '' { '--effort ' + effort } else { '' } }} \
-        {{ extra }}
+[arg('harness', long='harness', help='harness kind (claude/codex/opencode/omp)')]
+[arg('workflow', long='workflow', help='path to a task workflow JSON file')]
+run $task $harness $model $workflow $effort='':
+    set -- "$task" --harness "$harness" --model "$model" --workflow "$workflow"; \
+    if [ -n "$effort" ]; then set -- "$@" --effort "$effort"; fi; \
+    exec bun run packages/cli/src/index.ts run "$@"
 
 # Reply to mentions directed at the bot
 respond-to-mentions:
@@ -86,6 +89,6 @@ check-prs:
 mergeable-prs:
     bun run packages/cli/src/index.ts mergeable-prs
 
-# Interactively draft a task with the picked agent, create it, then run it
+# Interactively draft and create a task without starting implementation
 new:
     bun run packages/cli/src/index.ts new

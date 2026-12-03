@@ -127,6 +127,13 @@ describe('Store', () => {
     expect(store.events({ taskId: 'bd-1' })).toHaveLength(1)
   })
 
+  test('an issue workflow can move directly to PR open after publishing an existing branch', () => {
+    claim()
+    store.append('bd-1', { type: 'pr.created', url: 'https://example.test/pull/42', number: 42 })
+    store.append('bd-1', { type: 'task.state', from: 'claimed', to: 'pr_open' })
+    expect(store.task('bd-1')).toMatchObject({ state: 'pr_open', prNumber: 42, worktree: null })
+  })
+
   test('tasks touched in the same millisecond keep a stable order', () => {
     claim('bd-1')
     claim('bd-2')

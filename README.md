@@ -4,13 +4,13 @@
 
 # amagi
 
-Orchestrates AI coding agents over an issue tracker. Amagi claims ready issues, works each one in its own git worktree, runs project checks, and loops back with fixes until the work passes, then hands it off as a pull request.
+Runs operator-defined workflows against tracker issues. You can start one named task or enable a saved workflow for ready Beads issues with a required label. For coding workflows, Amagi isolates the work in a git worktree, waits for plan approval, reviews the change, and opens a pull request.
 
 ## How it works
 
-- **Tracker** (`beads`, `github`, `forgejo`): issues come from an issue tracker. Amagi claims the next ready task and keeps the lease alive for the whole run.
-- **Harness** (`claude`, `codex`, `opencode`, `omp`): the agent that implements and reviews. Runs in a dedicated worktree, so a repo stays clean while work is in flight.
-- **Loop**: implement -> project checks -> commit -> pull request, with fix-up rounds when checks fail.
+- **Tracker** (`beads`, `github`, `forgejo`): Manual starts work with every supported tracker. Ready Beads issues can start automatically when a repository has an enabled trigger.
+- **Harness** (`claude`, `codex`, `opencode`, `omp`): Choose the harness and model for a manual task. A trigger uses the repository's configured implementation harness and model when the workflow needs an agent.
+- **Workflow**: The saved graph defines the steps. Coding workflows close the tracker issue after merge. Issue workflows can explicitly close it earlier.
 - **Server**: an HTTP + SSE event feed (`amagi serve`) so tools and humans can watch and steer runs, backed by a dashboard.
 
 ## Install
@@ -32,17 +32,21 @@ to the API at `http://127.0.0.1:7777`. Open the single-use login link printed by
 
 The dashboard is the shared control room for the connected server. A persistent sidebar navigates between the pages; the header shows the live connection status (streaming, reconnecting, or connecting), the runner status indicator (how many capacity slots are busy), and a **Search** command palette (`Ctrl/Cmd+K`) that jumps to any page or task. On narrow screens the sidebar collapses behind a menu button, and the page content is inert while it is open. The repo selector and the button to register another repository live at the bottom of the sidebar. Six pages, plus a per-task detail:
 
+Choose **All repositories** in the bottom-left selector to see tasks, runs, inbox items, activity, sessions, seat usage, and Git history across the workspace. Rows and actions keep their own repository. Choose a repository to start a chat.
+
 The **Chat** page's harness and model controls open with curated, configured and cached choices immediately, without waiting for harness CLIs. Only the selected harness's model catalog refreshes in the background; cached choices and custom model IDs remain usable while it loads. The model picker includes fuzzy search, so typing part of a model name filters the available models.
 
-- **Overview** opens with metric cards (active runs, workers busy, needs attention, open questions), a Workers panel (runner capacity, per-slot resource usage RSS/CPU/process count, running background workers like `respond-to-mentions` and `check-prs`), a Needs attention group for tasks stuck in attention states (each with its reason and close actions), and the live run list with a search box and a **Run next** button. An **Auto queue** toggle turns automatic dispatch on or off (when on, free slots are filled as tasks become claimable).
-- **Tasks** browses the tracker's issues in board or list view (the choice is remembered), with a search box, a status filter, and create/edit modals. Clicking an issue opens its detail: description, acceptance criteria, and tracker fields, with an edit button.
-- **Inbox** collects everything that needs a human: every open question (with one-tap options and a free-text answer) and the tasks needing attention.
+- **Overview** shows active runs, seat usage, needs-attention tasks, open questions and background watcher activity.
+- **Tasks** loads issues for the repository selected in the sidebar by default. Use the Tasks repository filter to browse another repository or choose **All repositories**. Tasks are grouped by stage, with search, stage filters, and create/edit modals. Clicking an issue opens its description, acceptance criteria, and tracker fields.
+- **Inbox** shows readiness blockers, open questions, tasks needing attention, and human-only issues. The page opens without waiting for readiness checks; blockers appear when those checks finish. Its sidebar badge counts blockers, open questions, and tasks needing attention in the current repository scope.
 - **Activity** is a feed of everything that happened across runs - claims, state changes, checks, commits, PRs, questions, retries, and errors - newest first, linked to the task.
 - **Sessions** accounts for agent usage: total sessions, average duration, tokens used and cached, a breakdown by model and harness, and the recent sessions.
-- **Settings** reports that capacity comes from the configured worker fleet and warns when a stale `loop.maxParallel` key is present.
-- **Task detail** (linked from Overview, Tasks, Inbox, and Activity) shows the task's state and summary, its live agent log, token usage, worktree, branch, and PR, and any open questions, answerable in place, with Log/Checks tabs. Its actions cover reclaim, retry, stop, and instant close.
+- **Seats** shows the selected repository's seat activity alongside shared fleet capacity. Use **Show all repositories** to see who is using or waiting for seats across the fleet.
+- **Workflows** shares a workflow library across repositories.
+- **Settings** manages repository configuration, agent profiles, seats and watchers.
+- **Task detail** shows the issue, worktree, live workflow steps, logs, review and PR. Start a ready task with a saved workflow. Approve or reject the reviewed plan on the task page or in the Inbox.
 
-Starting and stopping runs, editing tracker tasks, and registering repositories are all live from the dashboard; the event stream is scoped to the selected repo.
+The dashboard streams events for a single repository and polls the board in **All repositories** mode. An open task detail still receives live events.
 
 ## Usage
 
@@ -52,10 +56,12 @@ bun run packages/cli/src/index.ts <command>
 
 | Command | Description |
 | --- | --- |
-| `run` | Claim the next ready task and work it in its own worktree. `--harness <name>`, `--model <name>` and `--effort <level>` pin the harness, model and reasoning effort; without them, a TTY run prompts for all three (see [Harness and model selection](#harness-and-model-selection)) |
-| `triage` | Pick an unclaimed task the runner skips (epics, milestones, blocked, orphaned) and decide what to do with it: implement, decompose, close, ask the operator, or skip with a recorded reason. `--harness`, `--model` and `--effort` pin the decision harness (defaults to `harness.triage`) |
-| `continue <task-id>` | Resume a task in its recorded worktree. `--harness`/`--model` restart it with a different harness or model |
+| `run <task-id>` | Start a named task with `--harness`, `--model` and `--workflow <file>`. Optionally set `--effort`. See [Workflows](#workflows). |
+| `continue <task-id>` | Start the named task in its recorded worktree with the same required flags as `run`. |
+| `new` | Draft a Beads issue with an agent. Review it before filing it, filing and queueing it, or canceling. |
+| `triage` | Inspect an unclaimed task and recommend what to do. Does not start implementation. |
 | `stop <task-id>` | Interrupt a running task: park it in `cancelled` so its agent process is killed, then `continue` it (see [Interrupting and restarting a task](#interrupting-and-restarting-a-task)) |
+| `attach <task-id> [paths...]` | Snapshot files or directories as task attachments; no paths lists them, `--remove <name>` drops one. Run inside the repo checkout (see [Task attachments](#task-attachments)) |
 | `status` | Show the run queue and any open questions |
 | `ask` | Ask the human a question and block for the answer |
 | `answer <id> "<text>"` | Answer a waiting question shown by `status` |
@@ -79,8 +85,8 @@ name unless you pass `--key`). `amagi repos` shows every registered repo and its
 drops one.
 
 `amagi serve` hosts the dashboard and API for every registered repo. The dashboard's
-workspace selector streams one repo at a time; tasks, tokens, logs, SSE subscriptions and
-run actions are scoped per repo, so identical issue ids in different repos never collide.
+tasks, tokens, logs and run actions are scoped per repo, so identical issue ids
+in different repos never collide.
 Adding a repo while the server runs takes effect immediately, without a restart: the
 server re-reads the registry on demand.
 
@@ -102,40 +108,33 @@ Every task moves through a fixed set of states (`packages/core/src/events.ts`), 
 | --- | --- | --- |
 | `claimed` | Task taken from the tracker; lease heartbeat started | `worktree_ready` |
 | `worktree_ready` | Git worktree and branch created (and `repo.setupCmd` run, if set) | `implementing` |
-| `implementing` | The implement harness is running | `awaiting_answer`, `checks` |
-| `awaiting_answer` | The agent called `amagi ask` and is parked on a human answer | `implementing` |
-| `checks` | Running `checks.commands` against the worktree | `implementing` (checks failed, retrying), `reviewing` (checks passed with review enabled), `committed` (checks passed with review disabled) |
-| `reviewing` | The read-only reviewer inspects the current change | `fixing` (blocking findings), `checks` (review ends acceptable); an unresolved review parks in `needs_human` |
+| `implementing` | The runner is drafting a plan or implementing approved work | `awaiting_answer`, `checks` |
+| `awaiting_answer` | The runner is waiting for plan approval or an answer to an agent question | `implementing` |
+| `checks` | Verifying that the worktree did not change protected tooling | `reviewing`, `committed` |
+| `reviewing` | A read-only agent reviews the current change | `fixing` (blocking findings), `checks` (review acceptable) |
 | `fixing` | The implementer answers findings and updates the change | `checks` |
 | `committed` | Changes committed to the branch | `pr_open` |
 | `pr_open` | Pull request opened against `repo.baseBranch` | `pr_flagged` |
 | `pr_flagged` | The PR's diff against base is empty; flagged with `amagi/needs-closing` and parked for the operator to close. Non-terminal: the watcher clears it back to `pr_open` if real commits arrive | `pr_open` |
 | `done` | Terminal: task complete | — |
 | `no_pr` | Terminal: the agent produced no changes, so the task looks already done or needs no PR. The reason is the agent's own explanation (asked of it when it left none), so the operator knows why. Surfaced to the user and **not closed until a human verifies and closes it explicitly** | — |
-| `needs_human` | Terminal: stuck, needs manual attention (failed checks past the retry budget, review ended unresolved, PR creation failed, agent crash, etc.) | - |
-| `abandoned` | Terminal: task withdrawn, either by the operator's close action or by a PR closing without a merge and without an outcome label | — |
+| `needs_human` | Terminal: stuck, needs manual attention (failed workflow step, unresolved review, PR creation failure, agent crash, etc.) | - |
+| `abandoned` | Terminal: the operator explicitly withdrew the task | - |
 | `cancelled` | Terminal: the operator interrupted the run (`amagi stop` or the dashboard's stop action); the agent process was killed, the tracker lease released, and the worktree preserved for the reclaim path (`amagi continue`) | — |
 
-**Current status:** the runner (`packages/core/src/runner.ts`) drives `claimed` through `pr_open`, looping `implementing` <-> `checks` up to `loop.maxCheckRounds` times. When `[review].enabled`, checks must pass before each review; blocking findings get a bounded implementer fix round followed by checks and another review, all before the single commit. Acceptable reviews proceed to `pr_open`; a review that ends any other way (round, token, progress or cost budget exhausted, reviewer failure, invalid fix replies) parks the task in `needs_human` with nothing committed and no PR, naming the stop reason and the unresolved finding ids. The runner parks on `awaiting_answer` whenever the agent asks a question. A task that reaches `pr_open` stops there rather than continuing to `done`, unless the server is running: `amagi serve` polls open task PRs and settles a task to `done` when its PR merges or `abandoned` when it closes without a merge.
-
-A human closing a PR unmerged can say how the task ended with one of two labels, created on the forge alongside every amagi PR: `amagi/done` settles the task to `done` and closes its tracker issue as if the PR had merged; `amagi/rework` drops the worktree and branch, comments the PR link on the tracker issue and releases it, so a worker claims it again as a fresh attempt. A PR carrying neither or both is `abandoned`.
+The runner stops before publishing when a required workflow step fails, protected tooling changes, or blocking review findings remain unresolved. It leaves the tracker task open if a run produces no change or if its PR closes unmerged. An unmerged PR normally leaves the worktree intact for manual rework. Apply `amagi/rework` before closing the PR to discard the worktree and branch and return the task to the ready queue.
 
 ## The runner service
 
-`amagi serve` also hosts an operator-facing runner service. It reports
-availability and capacity (`GET /api/repos/:repo/runner`), launches a specific
-ready task or the next ready one (`POST /api/repos/:repo/runs`, with an optional
-`{ "taskId": ... }` body), and stops a run it owns
-(`POST /api/repos/:repo/runs/:id/stop`). Stop is graceful:
-the owned agent process is killed, the tracker lease is released, and the task
-is parked in the terminal `cancelled` state with its worktree untouched, so the
-existing Reclaim action (or a fresh launch) resumes it where it left off. The
-server dispatches through the enabled workers configured for the repository,
-manually or, while the global `loop.autoQueue` is on, automatically whenever an
-enabled worker has a free seat. Workers sharing a seat serialize their runs, and
-the fleet's seats are shared by every registered repository, so loading more
-repositories does not start more agents. The dashboard surfaces runner status from the task board
-and task detail pages.
+`amagi serve` reports runner availability (`GET /api/repos/:repo/runner`). To start a task, send `POST /api/repos/:repo/runs` with `taskId`, `harness`, `model`, and either a saved `workflowId` or an inline `workflow`. `effort` is optional. For a saved issue-action workflow or one with declared inputs, send `taskId`, `workflowId`, and `inputs` instead. Only an enabled ready-issue trigger starts tasks without this request.
+
+`POST /api/repos/:repo/runs/:id/stop` stops a run owned by the server, kills its agent, releases the claim, and keeps the worktree. Start the task explicitly to reuse the worktree. The server checks PR and MR status even when optional watchers are disabled.
+
+If GitHub or another forge rejects its credentials, Amagi logs one warning
+per retry and backs off for that repository and remote, up to 15 minutes.
+Other remotes keep polling. After updating the token under **Settings >
+Repositories > Forge tokens**, use **Check PR status now** on the task to check it
+without waiting for the background retry.
 
 The repo-scoped runner endpoint also carries per-task resource usage, summed
 over each running task's whole agent process tree from `/proc` on Linux: resident
@@ -157,18 +156,12 @@ run`) relies on the tracker's atomic claim to avoid double-claiming.
 
 ## The triage worker
 
-The runner only claims the next ready task, so everything not directly
-claimable is invisible to it: epics and milestones, blocked tasks, and
-orphaned tasks need separate handling. The **triage worker**
-(`packages/core/src/triage.ts`, `amagi triage`) is a separate decision
-role that picks one unclaimed task a worker is not currently holding and asks a
-harness to decide what to do with it:
+The runner only claims the named ready task. The triage role (`amagi triage`) can inspect issues that are not ready, including blocked tasks, epics and orphans:
 
-- **implement**: the task is concrete ready work: claim it and hand it to the
-  implementation runner (the triage role never writes code itself).
+- **implement**: recommend an explicit workflow launch without claiming or starting the task.
 - **decompose**: the task is a container (epic/milestone) with no concrete
   children: break it into implementable subtasks under it.
-- **close**: all children are done, or the work is already satisfied.
+- **close**: recommend closure when all children are done or the work is already satisfied. The operator confirms it.
 - **ask**: genuinely ambiguous: post a question on the task (surfaced in the
   dashboard inbox) and park it; once the operator answers, the next pass acts
   on that answer.
@@ -184,28 +177,14 @@ While `amagi serve` runs, a per-repo epic-close sweep closes beads epics that
 `bd epic close-eligible` reports eligible, using the reason `All children
 completed`. The dashboard's Eligible epics panel remains available to preview
 and manually close epics. Set `watchers.epicClose.enabled = false` to restore
-operator-only closure for a repo; triage can still close epics for other
-reasons, such as work that is already satisfied.
+operator-only closure for a repo.
 
 A per-repo **stall watcher** (`loop.stallWatchIntervalSec`, default 5 minutes)
-runs inside `amagi serve`. Every worker process records a liveness heartbeat
-in the store while it drives a task; a worker that dies or hangs leaves its
-task in an in-progress state with no fresh heartbeat. Once a task has been
-silent for `loop.stallTimeoutSec` (default 1h) the watcher recovers it: it
-releases the tracker claim (the issue reads ready again, and any surviving
-runner of that task detects the lost lease and stops itself) and parks the
-task back to `claimed` with its recorded worktree kept, so the next worker
-resumes where the dead one left off. Only in-progress states are watched;
-`pr_open` is excluded, since there the PR is out for human review and no
-worker runs the task.
+runs inside `amagi serve`. If a runner stops reporting liveness, the watcher releases its tracker claim after `loop.stallTimeoutSec` (default 1h). The user can start it again in the recorded worktree. `pr_open` tasks are not stalled runs.
 
 Server shutdown (`SIGINT` or `SIGTERM`, including development watch reloads)
 terminates child processes synchronously, so an agent cannot outlive its runner
-and keep a seat occupied. At startup, interrupted tasks are released back to the
-queue with their recorded worktree preserved. If implementation completed before
-checks were interrupted, recovery reruns checks without launching implementation
-again. Failed checks or a newer unfinished agent run require implementation work
-instead; a preserved worktree alone is not proof that implementation finished.
+and keep a seat occupied. At startup, interrupted runs are reclaimed with their recorded worktree preserved for a manual restart. Restarting a workflow requires a new plan approval.
 
 A per-repo **PR conflict watcher** (`loop.prCheckIntervalSec`, default 5
 minutes) is the same idea as the mention watcher but for the `check-prs` flow:
@@ -221,8 +200,7 @@ one. A **doom-loop guard** (`loop.doomEnabled`, default on) runs on the same
 tick and scans the agent event stream of every task with a live worker for
 signs of busy-but-not-progressing work: repeated near-identical tool calls
 (same command or file within `loop.doomToolWindowSec`, e.g. re-running the
-same failing test forever), consecutive check rounds with the same failure
-signature (`loop.doomCheckRounds`), or a worktree diff that has not changed
+same failing test forever) or a worktree diff that has not changed
 for `loop.doomDiffWindowSec` despite a live worker. When one trips, the guard
 releases the tracker claim (stopping the run) and parks the task in the
 terminal `needs_human` state with the reason, so a human looks instead of the
@@ -273,17 +251,7 @@ count = 2
 enabled = true
 ```
 
-A worker is either enabled or not: `enabled` defaults to `false`, persists
-across server restarts, and can also be flipped from the dashboard. Only
-enabled workers take runs, manual or automatic. Whether runs are dispatched
-automatically is the global **Auto queue** setting (`loop.autoQueue`), not a
-per-worker one.
-
-A seat names the credential an agent uses. Amagi guarantees that at most one
-worker or watcher agent is live on a seat at a time. A worker without an
-explicit seat uses its harness kind as the seat name. Enabled worker replicas
-can run up to their assigned seat's slot capacity; workers assigned to the same
-slot take turns. Chat replies ignore seats.
+Manual workflow launches do not select a fleet worker. The selected harness uses its configured seat, or its harness kind when none is set. Amagi serializes agent processes that share a seat. Chat replies ignore seats.
 
 Separately, `harness.maxProcesses` caps how many agent processes run at once
 across every amagi on the host, chats included; a launch past the cap waits for
@@ -298,7 +266,7 @@ can override their harness kind, model, effort, and seat. The
 registered-repository registry separately controls whether the server starts
 watchers for each repo.
 
-Every key except the repository's three project checks is optional; the table
+Every key below is optional; the table
 below gives the schema and defaults.
 
 | Key | Type | Default | Notes |
@@ -311,7 +279,7 @@ below gives the schema and defaults.
 | `worker[].effort` | string | *(harness default)* | Reasoning effort passed to the harness. |
 | `worker[].seat` | string | `worker[].kind` | Named credential seat used by the worker; replicas and workers share its configured slots. |
 | `worker[].count` | integer | `1` | Number of independently schedulable instances created from this profile. Instance IDs append `-1`, `-2`, and so on. |
-| `worker[].enabled` | boolean | `false` | Whether the worker takes runs, manual or automatic. Persisted, and editable from the dashboard. |
+| `worker[].enabled` | boolean | `false` | Saved fleet profile status. It does not control manual workflow starts. |
 | `seats[]` | table array | `[]` | Named credential seats, configured with `[[seats]]`; existing string entries remain one-slot seats. |
 | `seats[].name` | string | required | Stable seat identifier referenced by `worker[].seat`. |
 | `seats[].count` | integer | `1` | Number of concurrent slots provided by the credential seat. |
@@ -347,7 +315,6 @@ below gives the schema and defaults.
 | `harness.triage.effort` | string | *(harness default)* | Same shape as `harness.implement.effort`. |
 | `harness.triage.permissions` | `"workspace-write"` \| `"bypass"` | `"workspace-write"` | Same shape as `harness.implement.permissions`. |
 | `harness.triage.extraArgs` | string[] | `[]` | Same shape as `harness.implement.extraArgs`. |
-| `loop.maxCheckRounds` | integer >= 0 | `2` | Extra implement attempts handed back when `checks.commands` fail, before escalating to `needs_human`. |
 | `loop.prCheckIntervalSec` | integer >= 1 | `300` | How often the PR conflict watcher scans open PRs and dispatches a resolution agent per one conflicting with `repo.baseBranch`. Each PR is only attempted once per head SHA, so the default 5 minutes stays inside GitHub REST rate limits. |
 | `loop.stallWatchIntervalSec` | integer >= 1 | `300` | How often the stall watcher scans in-progress tasks for a worker that stopped heartbeating. Only reads the local store, so the default 5 minutes is cheap. |
 | `loop.epicCloseIntervalSec` | integer >= 1 | `300` | How often `amagi serve` closes beads epics eligible under `bd epic close-eligible`. |
@@ -355,7 +322,6 @@ below gives the schema and defaults.
 | `loop.doomEnabled` | boolean | `true` | Doom-loop guard: the stall watcher also scans tasks with a live worker for busy-but-not-progressing agents and stops the run. Set false to disable. |
 | `loop.doomToolWindowSec` | integer >= 1 | `600` | Repeated near-identical tool calls (same command or file) within this many seconds trip the guard. |
 | `loop.doomToolRepeat` | integer >= 2 | `20` | How many near-identical tool calls within the window trip the guard. |
-| `loop.doomCheckRounds` | integer >= 2 | `3` | Consecutive check rounds sharing one failure signature that trip the guard. |
 | `loop.doomDiffWindowSec` | integer >= 60 | `1800` | A live worker whose worktree diff has not changed for this many seconds trips the guard. |
 | `loop.questionTimeoutSec` | integer >= 10 | `540` | How long `amagi ask` itself blocks for an answer before returning control to the agent. Kept under the 600s Bash timeout harnesses impose on tool calls. |
 | `loop.questionParkTimeoutSec` | integer >= 1 | `3600` | How long the runner waits, with the agent parked, for a human to answer via the dashboard or CLI before escalating to `needs_human`. |
@@ -364,32 +330,30 @@ below gives the schema and defaults.
 | `loop.contextMaxRestarts` | integer >= 0 | `1` | How many fresh-context restarts a task gets after a run trips `loop.contextMaxTokens`, before escalating to `needs_human`. Each restart reuses the worktree and claim and hands the new session a synthesized handoff of what was done. `0` keeps the hard-kill behavior. |
 | `loop.contextOverrides.<harness>.warnTokens` | integer >= 0 | *(falls back to `loop.contextWarnTokens`)* | Per-harness soft limit, keyed by harness kind (`claude`/`codex`/`opencode`/`omp`), for harnesses whose context window differs. |
 | `loop.contextOverrides.<harness>.maxTokens` | integer >= 0 | *(falls back to `loop.contextMaxTokens`)* | Per-harness hard limit, keyed by harness kind, for harnesses whose context window differs. |
-| `loop.autoQueue` | boolean | `false` | Automatic dispatch: while on, the runner polls for the next ready task and launches it whenever a slot is free. Toggleable from the dashboard Workers section; off means dispatch is manual (Run next). |
-| `loop.autoQueueIdleSec` | integer >= 1 | `60` | How long the auto-queue waits between polls when nothing is claimable, so an empty queue does not hammer the tracker. |
-| `checks.commands` | string[] | must be declared per repo | After checks: ordered shell commands run after agent work and each fix. A failure triggers a fix round; passing gates the commit. Set `[]` to explicitly choose no checks. |
-| `checks.before` | string[] | *(same as `checks.commands`)* | Before checks: ordered shell commands run on the untouched worktree before agent work. A failure parks the task. Set `[]` to skip them. |
-| `services.start` | string \| null | `null` | Shell command that starts the containers setup and checks need (database, queue). Runs on the host from the repository checkout before each setup and check command, so it must be idempotent (`compose up -d --wait`). Linux only. |
+| `services.start` | string \| null | `null` | Shell command that starts containers for worktree setup and Terminal steps (database, queue). Runs on the host from the repository checkout, so it must be idempotent (`compose up -d --wait`). Linux only. |
 | `services.stop` | string \| null | `null` | Shell command that removes them again (`compose down -v`), run when the worktree is removed. Required with `services.start`. |
-| `services.ports` | integer[] | `[]` | Ports setup and checks reach on `127.0.0.1`. Each is forwarded to the host port in `AMAGI_PORT_<port>`, where `services.start` must publish it. |
-| `checks.timeoutSec` | integer 1-86400 | `1800` | How long one check command may run before its process tree is killed and the check fails; covers task checks and the conflict, mention, rebase and commit checks. |
-| `notify.idle` | boolean | `true` | Send one notification when automatic dispatch drains the queue and no run is active. |
+| `services.ports` | integer[] | `[]` | Ports available to setup and worktree Terminal steps on `127.0.0.1`. Each is forwarded to the host port in `AMAGI_PORT_<port>`, where `services.start` must publish it. |
 | `notify.desktop` | boolean | `true` | Send desktop notifications via `notify-send` (best effort; a missing binary is silently ignored). |
 | `notify.ntfyTopic` | string \| null | `null` | [ntfy](https://ntfy.sh) topic to publish task events to. Unset disables ntfy notifications. |
 | `notify.ntfyServer` | string | `"https://ntfy.sh"` | ntfy server base URL, for self-hosted instances. |
 | `server.host` | string | `"127.0.0.1"` | Bind address for `amagi serve` and the address the CLI (`amagi ask`) talks to. |
 | `server.port` | integer | `7777` | Port for `amagi serve`. |
 
-Declare `[checks]` in each repository's `.amagi/config.toml`. A global
-`[checks]` table is rejected. No formatter, linter, test runner, or task-runner
-recipe is assumed. Legacy `format`, `lint`, and `test` keys remain readable;
-saving checks in the dashboard migrates them and any extra commands into one
-ordered list, retaining their existing execution order.
+Repository setup does not require check commands. Existing `[checks]` tables
+are ignored. To keep running a command, add a Terminal step in each workflow
+that needs it. See [Workflows](#workflows) for where to connect it.
 
 In the dashboard, choose **Add repository**, enter an existing server checkout,
-and follow Connection, Tracker, Checks, then Activation. Setup remains editable
-before checks are configured. Readiness errors link to the relevant settings;
-project commands themselves run in task worktrees. Repository settings share a
-single selection; Global, Credentials, Workers, and Profiles apply across repos.
+and follow Connection, Tracker, then Activation. Readiness errors link to the
+relevant settings. Repository settings share a single selection; Global,
+Credentials, Workers, and Profiles apply across repos.
+
+**Warnings** below **Live** shows failed readiness checks for the current
+repository scope and links to repository settings. A missing Beads database
+appears here instead of as a load error in Tasks or Inbox.
+**Hide banner** remembers the choice in this browser without dismissing the
+warnings or unblocking work. Open **Warnings** and choose **Show banner** to
+restore it.
 
 The server's registered-repository list is stored in
 `$XDG_STATE_HOME/amagi/registry.json` (or `~/.local/state/amagi/registry.json`).
@@ -422,14 +386,11 @@ kind = "beads"
 [forge]
 kind = "github"
 remote = "origin"
-
-[checks]
-commands = ["just check"]
 ```
 
 ### Services
 
-On Linux, setup and checks run in their own network namespace: they have
+On Linux, setup and Terminal steps in coding workflows run in their own network namespace: they have
 outbound internet access, but no host loopback port is reachable from inside,
 so parallel tasks cannot share or collide on a database. Agents stay on the
 host network. A repository that needs containers declares how to start them;
@@ -475,32 +436,145 @@ permissions = "bypass"
 
 `bin` also takes an argv prefix, so a wrapper that would otherwise live in a shell alias needs no script: `bin = ["bwrap", "--ro-bind", "/", "/", "claude"]`. Amagi spawns it without a shell and appends the harness arguments.
 
-### Harness and model selection
+### Workflows
 
-`amagi run` can pick the harness, model and reasoning effort at dispatch time, either from flags or an interactive picker. When neither `--harness`, `--model` nor `--effort` is given and stdin is a terminal, amagi prompts for a harness kind (`claude`, `codex`, `opencode`, or `omp`), then a model, then an effort. Model and effort options for claude and codex are curated in `packages/core/src/models.json`, loaded once at startup, so a new model ships as a data change rather than a CLI scrape. `opencode` keeps listing its own models, cached under `$XDG_CACHE_HOME/amagi/models/` for 24h. `omp` lists models from its own model catalog. Non-interactive runs (no terminal) fall back to `harness.implement` with any `--model`/`--effort` override.
+Open **Workflows** to see saved workflows in the **All workflows** tab. Select a name or click **Edit** in its row to open it in **Workflow editor**. Click **New workflow** to start with just Start. Saving or reopening a workflow preserves its steps and connections without running it.
+
+The table counts nodes by type, excluding Start. Node totals include disconnected nodes. **Max steps** is the longest path from Start that does not visit a node twice.
+
+See [ADR 0001](docs/adr/0001-workflow-editor-has-three-step-types.md) for the workflow composition rule.
+
+Copy the editor URL to reopen a saved workflow directly or share it with another dashboard user. Use **Delete** in a row to remove one workflow, or select checkboxes and use **Remove selected** to remove several. Workflows with active triggers remain in the table until you disable their triggers.
+
+Drag empty canvas to pan, use the zoom controls or **Fit** to see all visible steps, and drag a step to move it. Arrow keys move a focused step. Select a step to edit its title and instructions.
+
+Step instructions fill the remaining inspector height. Scroll the inspector on short screens to reach the controls below.
+
+Use **+ Add step** to create a node with no outgoing connections. It appears to the right of the selected node on the same row when space allows. Choose **Terminal**, **Human**, or **Agent** in the inspector.
+
+**Add connection** adds a name field. The node previews the name as you type. Double-click a connection label or click the pencil on its right to edit the name in the inspector. Click **Save** beside **Remove**, or press **Enter** in the field, to apply that name. Click an output and then its destination, or drag an output to the destination's input. Wires determine execution order.
+
+Select a wire and click **Delete connection** or press **Delete** to disconnect it without removing either step. Use **Undo** or **Ctrl+Z** (**Cmd+Z** on macOS) to undo edits in the current draft. Reconnect any required built-in outcomes before saving or running the workflow.
+
+New steps default to `Agent #1`, `Human #1`, or `Terminal #1`, using the lowest number whose title is not already in the workflow. You can rename a step in the inspector.
+
+Select an outcome and use **Insert workflow** to copy a compatible saved workflow into that connection. Copied steps keep their internal branches, and successful exits resume the original destination. On a canvas with only Start, insert at Start to replace the graph with a copy of a saved workflow. Copies do not change when the source is edited.
+
+Start, plan review, either plan approval outcome, implementation, review fixes, and PR preparation can lead to custom steps. A connected custom path must return to the next required built-in step or park the task. Routes cannot bypass approval, worktree safety, or review on the way to publishing.
+
+Output from steps between **Approve** and **Implement** gives the implementer context without changing the approved plan.
+
+To run tests or lint, add a **Terminal** step after **Implement**, with its successful output connected to **Worktree safety**. Connect **Fix findings** to the same step to run it after review fixes. Connect Start to a Terminal step that leads to **Draft plan** for a baseline command. A nonzero exit follows the step's failure connection or parks the task when it is unwired. A Terminal step reached from Start can also end a standalone workflow by leaving its completed outcome unwired.
+
+To print an input, declare `XYZ` on Start, connect Start to a Terminal step, and set its command to `printf '%s\n' "$XYZ"`. Leave the Terminal step's outputs unwired and save. **Run workflow** lets you supply the values for a standalone terminal workflow and displays its output. Amagi passes values as environment variables without inserting them into the command text. Each run is limited to 30 seconds and 64 KiB of combined output.
+
+Saving preserves step instructions, positions and connections. You can keep editing while a workflow runs. Switching workflows or leaving with unsaved edits asks whether to discard them.
+
+Workflows are shared across repositories. Open **Start task** on a ready task and pick a saved workflow or customize one. Coding workflows require a harness and model, and still stop for plan approval. Saved workflows with inputs or issue actions run without an agent; supply any declared inputs before starting. Their Terminal steps run in the repository checkout, not a coding worktree.
+
+The task's **Run** tab follows the steps actually taken, including repeated visits after review fixes. Select a visit to read its own output while the run continues. Step outcomes and logs remain available after the run ends or the page reloads.
+
+#### Plan and file a new issue
+
+1. Open **Tasks → New task**. If a saved planning workflow is available, choose it and the destination repository, then click **Start draft**.
+2. Pick a harness and model, then describe the task. The conversation stays in Tasks. Reload its URL to resume the draft. The agent can inspect the repository and ask questions, but it does not edit the repository or file the issue.
+3. Click **Review issue draft**, edit the draft, then click **File issue**. Tasks opens the new issue without queueing implementation. For an issue you want to write yourself, choose **Write manually** on the workflow picker.
+
+#### Run on ready Beads issues
+
+To enable a trigger, send `PUT /api/workflows/triggers/{repo}` with `{"workflowId":"<saved workflow ID>","label":"amagi:implement"}` for a Beads repository with workers enabled. Get repository keys from `GET /api/workflows/triggers` and workflow IDs from `GET /api/workflows`. Only ready issues with the exact label can start, including matching issues already in the backlog. An older trigger without a label stays paused. Send `DELETE /api/workflows/triggers/{repo}` to stop new claims without interrupting work already started.
+
+Use a routing label only if everyone who can apply it is trusted to queue work for that repository.
+
+Use **Tasks → New task → Write manually** to file and queue a Beads issue. Choose **File issue** to leave the issue unqueued or **File and queue** to apply the trigger label in the same Beads create. The worker starts the saved workflow once Beads marks the issue ready. Coding workflows still wait for plan approval before implementation.
+
+If the workflow declares inputs on Start, **File and queue** asks for their values. **File issue** does not require or save them. Amagi stores the values as Beads metadata in the same create call as the routing label. Do not put secrets in workflow inputs.
+
+To queue an issue outside Amagi, include the required label and `workflowInputs` metadata:
 
 ```bash
-amagi run                      # interactive picker
-amagi run --harness opencode   # pin the harness, pick the model and effort
-amagi run --harness codex --model gpt-5.6-sol --effort high
+bd create "Print a greeting" --labels amagi:implement --metadata '{"workflowInputs":{"XYZ":"hello"}}'
 ```
+
+If a required input is missing or invalid, `GET /api/workflows/triggers` reports the issue ID and input name. The issue stays unclaimed while other queued issues can run. Correct its `workflowInputs` with `bd update <id> --metadata <json>` (include any other existing metadata keys). The worker picks it up on a later poll.
+
+For an existing workflow with **Open merge request**, declare `BRANCH` on Start and set it to the name of a prepared local branch. The action requires changes against the repository's configured base and publishes without force-pushing. If the workflow also has **Close issue**, wire it after **Open merge request** to close the Beads issue once the MR opens and record its URL. If the run opens no MR and does not close the issue, the worker releases its claim. The worker does not replay a recorded issue automatically.
+
+Live standalone commands run in the Amagi server's working directory. Issue-triggered terminal commands run in the registered checkout. Run only trusted commands.
+
+#### Try workflows locally
+
+Run this from the Amagi checkout on Linux with bubblewrap (`bwrap`) and user namespaces:
+
+```bash
+just workflow-lab
+```
+
+Open the login URL it prints. The lab starts on a separate loopback port with a temporary Git repository, mock issues, and mock merge requests. It uses no registered repositories, tracker credentials, or agents. Terminal steps run inside the mock repository without network access or the host home directory.
+
+1. Save a workflow and enable a trigger through the API using `workflow-lab` as the repository key. For API requests, send the operator key printed by the lab in the `X-Amagi-Secret` header.
+2. Send `POST /api/workflows/triggers/workflow-lab/test` with `{"title":"Test run","label":"amagi:implement","inputs":{}}`, using your trigger label and any required inputs. Find the result in `runs` from `GET /api/workflows/triggers`.
+3. For an MR workflow, use `demo/change` to open a mock MR with a real Git diff, or `main` to test the empty-diff failure. Click the mock MR link to inspect the diff.
+
+Ctrl+C stops the lab and deletes its repository, saved workflows, and run history.
+
+#### Run from the CLI
+
+The CLI still accepts a prompt-only JSON file. Prompt-only files and older saved workflows get the same default layout and routes: an approved plan goes to implementation, retryable findings go to the fixer, and a clean review goes to the demo. To use edited routes on the CLI, pass the saved workflow object's `workflow` value, including its `graph`, in the JSON file.
+
+```bash
+amagi run bd-1234 --harness codex --model MODEL --workflow workflow.json
+```
+
+```json
+{
+  "plan": "Read the task and propose a plan with acceptance checks.",
+  "planReview": "Review the plan against the task and repository. Return a revised plan if needed.",
+  "implement": "Implement the approved plan. Keep existing behavior outside its scope.",
+  "review": "Check the change against the approved plan and report blocking findings.",
+  "maxReviewRounds": 3,
+  "demo": "Record a short demo of the acceptance checks.",
+  "pullRequest": "Describe what changed and how to verify it."
+}
+```
+
+Planning and plan review are read-only. Read the proposal and select **Approve** or **Reject** before implementation starts. For a standalone CLI run, approve at the terminal prompt. For a server run, approve in the dashboard or use `amagi answer` with the question ID shown by `amagi status`.
+
+The runner follows the workflow's outcomes and enforces approval, worktree safety, and review limits. A workflow may park an approved plan, park a clean review or retryable findings, or skip the demo after a clean review. If the demo runs, Amagi includes demo notes and links any clips the forge accepts. A failed demo parks the task without discarding its work. Amagi owns the commit, push and PR or MR creation. It does not merge the request.
 
 ### Interrupting and restarting a task
 
-A task that hangs (the harness process stops producing output, the machine
-froze, the runner died) is not stranded: interrupt it, then start it again in
-the same worktree, optionally with a different harness or model.
+On a running dashboard workflow, select **Pause step** while the agent is active. Wait for **Paused**, then enter guidance and select **Resume step**. Amagi stops the agent before accepting guidance, keeps the worktree and completed steps, and resumes the same step in the existing session when available. It starts a fresh session in that worktree if the prior session is unavailable. The paused run retains its slot. Pause is for a live server run; it does not survive a server restart.
+
+Stop and start again to reuse the task's worktree. The new start requires an explicit harness, model and workflow:
 
 ```bash
-amagi stop bd-1234        # park the run in `cancelled`; a live runner kills its agent process
-amagi continue bd-1234    # resume in the recorded worktree with the configured harness
-amagi continue bd-1234 --harness opencode --model local/...   # same worktree, different harness/model
+amagi stop bd-1234
+amagi continue bd-1234 --harness codex --model MODEL --workflow workflow.json
 ```
 
-`amagi continue` re-claims the task and drives it in the worktree and branch
-already recorded for it, so no work is lost. The same stop/restart flow is
-available over the API (`POST /api/repos/:repo/tasks/:id/stop` and
-`POST /api/repos/:repo/tasks/:id/reclaim`) for the dashboard.
+In the dashboard, Reclaim releases the task for a new manual start, while Reset also discards its worktree. Both ask for confirmation before changing the task. Closing a task or its PR requires a reason. No restart skips plan approval.
+
+### Task attachments
+
+Attachments are operator reference files (an HTML mockup, a sample payload) that must stay out of the target repo. The agent's sandbox only sees the worktree, so amagi snapshots them into its own store, `$XDG_STATE_HOME/amagi/attachments/<repo-hash>/<task-id>/` (default `~/.local/state`; the hash is the first 16 hex of the sha256 of the main checkout's real path), and copies them into the worktree for the run.
+
+Three ways to attach:
+
+- **CLI**: `amagi attach bd-1234 mock.html assets/` copies files or directories as they are at that moment; `amagi attach bd-1234` lists; `amagi attach bd-1234 --remove mock.html` removes. Run it from inside the repo checkout.
+- **Dashboard**: the task page's Spec tab has an Attachments section to upload ("Attach files"), download (always as a download, never rendered inline) and remove (×). It also lists paths declared in issue metadata. Over the API: `GET`/`POST /api/repos/:repo/tasks/:id/attachments` (list returns `{attachments: [{name, bytes, directory}], declared}`; POST is multipart, repeatable field `file`, operator session required) and `GET`/`DELETE /api/repos/:repo/tasks/:id/attachments/:name`.
+- **Beads metadata**: an `attachments` key with paths relative to the main checkout, as a JSON array, a JSON-array string, or a comma/newline list:
+
+  ```bash
+  bd update bd-1234 --metadata '{"attachments":["docs/mock.html"]}'
+  bd update bd-1234 --set-metadata attachments=docs/a.html,docs/b
+  ```
+
+  Declared paths are re-copied into the store at every run start, so edits are picked up on retries. A missing path, a path resolving outside the checkout (symlinks included), a path inside `.git`, or two paths with the same basename fail the run before any agent starts.
+
+In the worktree, attachments live under `.amagi-attachments/<name>`, read-only (0444), excluded from git through the repo-local `info/exclude` (like `.amagi-tmp`), and never committed.
+
+The implement, viability-check, review, and mention fix-PR prompts point the agent at them, including when the task names a same-named file elsewhere (e.g. `../docs/x.html`). Conflict resolution, pointless-PR, demo and redo-PR flows do not get attachments.
 
 ## Packages
 

@@ -34,13 +34,12 @@ export type PromptContext = {
   /** Set once the server channel exists, so the agent is told how to checkpoint. */
   gitRequestCommand?: string | null
   baseBranch?: string
-  /** The gate the orchestrator runs after the agent, in order. */
-  checks?: readonly string[]
+  /** Worktree paths of the task's attachments, listed so the agent reads them. */
+  attachments?: readonly string[]
 }
 
 export function implementSystemPrompt(ctx: PromptContext): string {
   const base = ctx.baseBranch ?? '<base>'
-  const checks = ctx.checks ?? []
   const lines = [
     'You are working inside a dedicated git worktree on a single tracked task.',
     `Worktree: ${ctx.worktree}`,
@@ -53,13 +52,6 @@ export function implementSystemPrompt(ctx: PromptContext): string {
     '- Follow the conventions already present in the code you are changing.',
     '- Do not edit check tooling to make checks pass: justfiles, package scripts,',
     '  lint or typecheck config, and check scripts. Dependency changes are allowed.',
-    ...(checks.length > 0
-      ? [
-          '- When you finish, the orchestrator runs these checks in order as a mandatory',
-          `  gate and sends any failure back to you: ${checks.map((c) => `\`${c}\``).join(', ')}.`,
-          '  Use the configured commands to verify your changes; do not invent checks.',
-        ]
-      : ['- The operator explicitly configured no project checks. Do not invent check commands.']),
     '- While iterating, run the narrowest test that covers your change, not the whole suite.',
     '- Never pipe check or lint output through head/tail: it aborts the tool',
     '  (SIGABRT on BrokenPipe) and truncates the report. Redirect to a file instead.',
@@ -138,7 +130,26 @@ export function implementSystemPrompt(ctx: PromptContext): string {
     )
   }
 
+  lines.push(...attachmentsBlock(ctx.attachments))
   return lines.join('\n')
+}
+
+/**
+ * The operator's reference files copied into the worktree. Task text often
+ * points at them by their path on the operator's machine, which the sandboxed
+ * agent cannot reach.
+ */
+export function attachmentsBlock(attachments: readonly string[] | undefined): string[] {
+  if (attachments === undefined || attachments.length === 0) return []
+  return [
+    '',
+    'Attachments: the operator attached these reference files to the task. They are',
+    'read-only copies kept out of git; never edit, move or commit them, and never',
+    'reference them from code:',
+    ...attachments.map((path) => `- \`${path}\``),
+    'When the task points at a file with one of these names somewhere else, such as a',
+    'path outside this worktree, read the copy here instead.',
+  ]
 }
 
 /** Notes and comments the tracker carries, so the agent never needs bd to see them. */
@@ -258,9 +269,8 @@ export function fixChecksPrompt(results: readonly CheckResult[]): string {
   const failed = results.filter((r) => r.exitCode !== 0)
   const blocks = failed.map((r) => `$ ${r.command}\nexit ${r.exitCode}\n${r.output.trim()}`)
   return [
-    'The project checks failed on your changes. Fix them, then stop.',
-    'Do not edit check tooling to make checks pass. Restore changes to justfiles,',
-    'package scripts, lint or typecheck config, and check scripts.',
+    'Worktree safety failed. Restore changes to justfiles, package scripts,',
+    'lint or typecheck config, and check scripts. Then stop.',
     ...WHOLE_TASK_FINAL_MESSAGE,
     '',
     ...blocks,
@@ -272,8 +282,6 @@ export type TaskChatPromptContext = {
   worktree: string
   branch: string
   baseBranch: string
-  /** The operator's project check commands, in order. */
-  checks: readonly string[]
   prUrl: string | null
 }
 
@@ -307,7 +315,7 @@ export function taskChatSystemPrompt(ctx: TaskChatPromptContext): string {
     '   split it, close it as done or obsolete, or ask the operator. Say which and why.',
     '2. Implement: make the change in this worktree, following the conventions of the',
     '   surrounding code.',
-    `3. Check: run ${ctx.checks.length > 0 ? ctx.checks.map((c) => `\`${c}\``).join(', ') : 'no project checks (explicitly disabled by the operator)'} and fix every failure.`,
+    '3. Verify: run the relevant tests and fix any failures introduced by this change.',
     '   Never pipe check output through head/tail; redirect it to a file and grep it.',
     '4. Review: read your own `git diff` as a strict reviewer would, for correctness,',
     '   missed cases and needless code, and fix what you find. Report the findings.',
@@ -411,7 +419,6 @@ export type ConflictPromptContext = {
   worktree: string
   branch: string
   baseBranch: string
-  checks: readonly string[]
   /** Paths still unmerged; the re-dispatch list when an earlier pass left conflicts. */
   conflictFiles?: readonly string[]
   checkResults?: readonly CheckResult[]
@@ -430,7 +437,9 @@ export function resolveConflictSystemPrompt(ctx: ConflictPromptContext): string 
     '- Stay inside this worktree. Do not touch other checkouts of this repository.',
     '- Resolve conflicts by preserving the intent of both branches where possible. Inspect whether base already contains the PR work; do not reinstate a duplicate or fight the base version when it does.',
     "- The PR is another agent's completed task; do not rework its non-conflicting changes.",
-    '- Resolve the conflicted files and stop; the runner commits the merge.',
+    ctx.checkResults === undefined
+      ? '- Resolve the conflicted files and stop; the runner commits the merge.'
+      : '- Restore the protected tooling listed in the failure. The runner commits the merge.',
   ]
   if (ctx.outPath !== undefined) {
     lines.splice(
@@ -444,14 +453,14 @@ export function resolveConflictSystemPrompt(ctx: ConflictPromptContext): string 
 
 export function resolveConflictPrompt(ctx: ConflictPromptContext): string {
   const parts = [
-    `Resolve the merge conflict in PR #${ctx.pr.number} "${ctx.pr.title}" against ${ctx.baseBranch}.`,
-    '',
-    'A merge of the base branch is in progress and currently conflicts. Resolve all conflicted files.',
+    ctx.checkResults === undefined
+      ? `Resolve the merge conflict in PR #${ctx.pr.number} "${ctx.pr.title}" against ${ctx.baseBranch}.`
+      : `Repair the prepared merge for PR #${ctx.pr.number} "${ctx.pr.title}" against ${ctx.baseBranch}.`,
     '',
     'Check whether base already contains the PR work. If it does, preserve base and do not reintroduce a duplicate or fight base’s version just to make the merge look like the PR.',
-    ...(ctx.conflictFiles === undefined
-      ? []
-      : ['', `Currently unresolved: ${ctx.conflictFiles.join(', ')}`]),
+    ...(ctx.conflictFiles?.length
+      ? ['', `Currently unresolved: ${ctx.conflictFiles.join(', ')}`]
+      : []),
   ]
   if (ctx.outPath !== undefined) {
     parts.push(
@@ -468,16 +477,8 @@ export function resolveConflictPrompt(ctx: ConflictPromptContext): string {
       '',
     )
   }
-  parts.push(
-    '',
-    'Run the project checks and make sure they pass before stopping:',
-    ...ctx.checks.map((c) => `- ${c}`),
-  )
   if (ctx.checkResults !== undefined) parts.push('', fixChecksPrompt(ctx.checkResults))
-  parts.push(
-    '',
-    'The runner stages and commits the resolved merge. Stop when the conflicts are resolved.',
-  )
+  parts.push('', 'The runner stages and commits the resolved merge.')
   return parts.join('\n')
 }
 
@@ -487,10 +488,11 @@ export type MentionPromptContext = {
   worktree: string
   branch: string
   baseBranch: string
-  checks: readonly string[]
   outPath: string
   /** True when the base branch does not merge cleanly into the PR head. */
   conflicted: boolean
+  /** Worktree paths of the task's attachments, when the PR's task has any. */
+  attachments?: readonly string[]
 }
 
 export type FlagMentionContext = {
@@ -520,6 +522,7 @@ export function respondToMentionSystemPrompt(ctx: MentionPromptContext): string 
       '- The base branch does not merge cleanly into this PR. Resolve the conflicts before making your change.',
     )
   }
+  lines.push(...attachmentsBlock(ctx.attachments))
   return lines.join('\n')
 }
 
@@ -536,11 +539,6 @@ export function respondToMentionPrompt(ctx: MentionPromptContext): string {
       'Resolve the merge conflicts first, then address the feedback.',
     )
   }
-  parts.push(
-    '',
-    'Run the project checks and make sure they pass before stopping:',
-    ...ctx.checks.map((c) => `- ${c}`),
-  )
   parts.push(
     '',
     'Address the feedback with the smallest change that satisfies it, then stop. The dispatcher will commit and push your changes.',
@@ -912,6 +910,7 @@ export function verifyViabilityPrompt(ctx: PromptContext): string {
     'task is still viable.',
   ]
   if (ctx.task.description.trim() !== '') parts.push('', ctx.task.description.trim())
+  parts.push(...attachmentsBlock(ctx.attachments))
   parts.push('', 'Reply with the JSON object only.')
   return parts.join('\n')
 }
@@ -983,12 +982,13 @@ export function triagePrompt(ctx: TriagePromptContext): string {
     '',
     'Choose exactly one action:',
     '- implement: concrete, ready work with no blockers that nothing else already covers.',
-    '  Claim it and run the implementation agent.',
+    '  Recommend it for a manual implementation workflow.',
     '- decompose: a container (epic/milestone) with no concrete child issues yet; break it',
     '  into concrete, implementable subtasks. Never decompose a container that already has',
     '  open children.',
     '- close: all children are done, or the work is already satisfied (shipped, duplicated,',
-    '  superseded).',
+    '  superseded). Closing a task requires operator confirmation unless it is an epic',
+    '  with at least one child and every child is closed.',
     '- ask: genuinely ambiguous, and guessing wrong would waste the task. Give a focused',
     '  question with concrete answer options.',
     '- skip: not for amagi to do (human-only work, infra, out of scope, parked). Record a',

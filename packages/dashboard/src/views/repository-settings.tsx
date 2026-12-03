@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
+import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { type RepoInfo, useDashboard } from '../store.tsx'
 import { ConfigSettings } from './config-settings.tsx'
 import { card, secondary, send, Toggle } from './settings-ui.tsx'
@@ -103,7 +104,7 @@ export function RepositoryParticipation({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const set = async (patch: { workers?: boolean; watchers?: boolean }) => {
+  const set = async (patch: { watchers: boolean }) => {
     setBusy(true)
     setError(null)
     const err = await send('PATCH', `/api/repos/${repo.key}/participation`, patch)
@@ -121,16 +122,9 @@ export function RepositoryParticipation({
           <div className="flex flex-wrap items-center gap-2">
             {error !== null && <span className="text-sm text-red-ink">{error}</span>}
             <Toggle
-              on={repo.workers}
-              label="Workers"
-              title="Whether the auto-queue claims ready tasks from this repository."
-              disabled={busy}
-              onClick={() => void set({ workers: !repo.workers })}
-            />
-            <Toggle
               on={repo.watchers}
               label="Watchers"
-              title="Whether pollers and watchers run against this repository."
+              title="Run optional background watchers. Merge tracking is always on."
               disabled={busy}
               onClick={() => void set({ watchers: !repo.watchers })}
             />
@@ -317,240 +311,6 @@ function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
       {reviewResult !== null && (
         <p role="status" className="mt-2 text-sm text-fg-faint">
           {reviewResult}
-        </p>
-      )}
-    </div>
-  )
-}
-
-type ProjectChecks = {
-  before: string[]
-  commands: string[]
-  timeoutSec: number
-  configured: boolean
-}
-type CommandRow = { id: string; command: string }
-type CheckDraft = Omit<ProjectChecks, 'before' | 'commands'> & {
-  before: CommandRow[]
-  commands: CommandRow[]
-}
-const commandRows = (commands: string[]): CommandRow[] =>
-  commands.map((command) => ({ id: crypto.randomUUID(), command }))
-const checkDraft = (checks: ProjectChecks): CheckDraft => ({
-  ...checks,
-  before: commandRows(checks.before),
-  commands: commandRows(checks.commands),
-})
-
-function CheckCommandList({
-  title,
-  help,
-  rows,
-  onChange,
-}: {
-  title: string
-  help: string
-  rows: CommandRow[]
-  onChange: (rows: CommandRow[]) => void
-}) {
-  const move = (index: number, offset: number) => {
-    const next = [...rows]
-    const current = next[index]
-    const other = next[index + offset]
-    if (current === undefined || other === undefined) return
-    next[index] = other
-    next[index + offset] = current
-    onChange(next)
-  }
-  return (
-    <fieldset className="space-y-2">
-      <legend className="font-medium text-fg-strong text-sm">{title}</legend>
-      <p className="text-xs text-fg-faint">{help}</p>
-      {rows.length === 0 && <p className="text-sm text-fg-dim">No commands.</p>}
-      {rows.map((row, index) => (
-        <div key={row.id} className="flex flex-wrap items-center gap-2">
-          <label className="min-w-48 flex-1">
-            <span className="sr-only">
-              {title} command {index + 1}
-            </span>
-            <input
-              required
-              value={row.command}
-              onChange={(event) =>
-                onChange(
-                  rows.map((value, i) =>
-                    i === index ? { ...value, command: event.currentTarget.value } : value,
-                  ),
-                )
-              }
-              className="w-full rounded border border-line-strong bg-app px-3 py-2 font-mono text-sm"
-            />
-          </label>
-          <button
-            type="button"
-            className={secondary}
-            aria-label={`Move ${title.toLowerCase()} command ${index + 1} up`}
-            disabled={index === 0}
-            onClick={() => move(index, -1)}
-          >
-            ↑
-          </button>
-          <button
-            type="button"
-            className={secondary}
-            aria-label={`Move ${title.toLowerCase()} command ${index + 1} down`}
-            disabled={index === rows.length - 1}
-            onClick={() => move(index, 1)}
-          >
-            ↓
-          </button>
-          <button
-            type="button"
-            className={secondary}
-            aria-label={`Remove ${title.toLowerCase()} command ${index + 1}`}
-            onClick={() => onChange(rows.filter((_, i) => i !== index))}
-          >
-            Remove
-          </button>
-        </div>
-      ))}
-      <button
-        type="button"
-        className={secondary}
-        onClick={() => onChange([...rows, { id: crypto.randomUUID(), command: '' }])}
-      >
-        Add command
-      </button>
-    </fieldset>
-  )
-}
-
-export function RepositoryChecks({
-  repo,
-  onChanged,
-}: {
-  repo: Pick<Repo, 'key'>
-  onChanged: () => void
-}) {
-  const [checks, setChecks] = useState<CheckDraft | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [saved, setSaved] = useState(false)
-  useEffect(() => {
-    let active = true
-    fetch(`${apiBase}/api/repos/${repo.key}/checks`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error(await responseError(response))
-        return (await response.json()) as ProjectChecks
-      })
-      .then((body) => {
-        if (active) setChecks(checkDraft(body))
-      })
-      .catch((err: unknown) => {
-        if (active) setError(String(err))
-      })
-    return () => {
-      active = false
-    }
-  }, [repo.key])
-  const edit = (patch: Partial<CheckDraft>) => {
-    setChecks((current) => (current === null ? null : { ...current, ...patch }))
-    setSaved(false)
-  }
-  const save = async () => {
-    if (checks === null) return
-    setBusy(true)
-    setSaved(false)
-    setError(null)
-    try {
-      const response = await fetch(`${apiBase}/api/repos/${repo.key}/checks`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          before: checks.before.map(({ command }) => command),
-          commands: checks.commands.map(({ command }) => command),
-          timeoutSec: checks.timeoutSec,
-        }),
-      })
-      if (!response.ok) throw new Error(await responseError(response))
-      setChecks(checkDraft((await response.json()) as ProjectChecks))
-      setSaved(true)
-      onChanged()
-    } catch (err) {
-      setError(String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <div className={card}>
-      <h3 className="mb-1 font-medium text-fg-strong">Project checks</h3>
-      <p className="mb-3 text-sm text-fg-faint">
-        Your commands, in your order, run from the worktree root. Either list may be empty. Amagi
-        supplies no commands.
-      </p>
-      {checks === null && error === null && <p>Loading…</p>}
-      {checks !== null && (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            void save()
-          }}
-        >
-          <fieldset disabled={busy} className="space-y-4">
-            <legend className="sr-only">Project checks</legend>
-            {!checks.configured && (
-              <p className="text-sm text-amber-ink">
-                Save the checks to finish setup; leave both lists empty to run no checks.
-              </p>
-            )}
-            <CheckCommandList
-              title="Before checks"
-              help="Run on the untouched worktree before agent work. A failure parks the task."
-              rows={checks.before}
-              onChange={(before) => edit({ before })}
-            />
-            <CheckCommandList
-              title="After checks"
-              help="Run after agent work and each fix. A failure starts a fix round; passing gates the commit."
-              rows={checks.commands}
-              onChange={(commands) => edit({ commands })}
-            />
-            <label className="block text-sm">
-              Timeout per command, seconds
-              <input
-                type="number"
-                min={1}
-                max={86400}
-                required
-                value={checks.timeoutSec}
-                onChange={(event) => edit({ timeoutSec: event.currentTarget.valueAsNumber })}
-                className="ml-3 w-28 rounded border border-line-strong bg-app px-3 py-2"
-              />
-            </label>
-            <p className="text-xs text-fg-faint">
-              Saved in this repository's .amagi/config.toml. A failing check stops the sequence.
-            </p>
-            <button
-              type="submit"
-              className={secondary}
-              disabled={[...checks.before, ...checks.commands].some(
-                ({ command }) => command.trim() === '',
-              )}
-            >
-              {busy ? 'Saving…' : 'Save checks'}
-            </button>
-          </fieldset>
-        </form>
-      )}
-      {error !== null && (
-        <p role="alert" className="mt-2 text-sm text-red-ink">
-          {error}
-        </p>
-      )}
-      {saved && (
-        <p role="status" className="mt-2 text-sm text-emerald-ink">
-          Saved
         </p>
       )}
     </div>
@@ -979,6 +739,7 @@ function CredentialRow({
   credential: ForgeCredential
   onChanged: () => void
 }) {
+  const { confirm } = useAlertDialog()
   const forge = FORGES.find((item) => item.kind === credential.kind)
   const urlPlaceholder = FORGES.find((f) => f.kind === credential.kind)?.urlPlaceholder ?? null
   const [token, setToken] = useState('')
@@ -1007,10 +768,17 @@ function CredentialRow({
     return true
   }
 
-  const remove = () => {
-    if (window.confirm(`Delete token ${credential.name}?`)) {
-      void run('DELETE').then((deleted) => deleted && setEditing(false))
-    }
+  const remove = async () => {
+    if (
+      !(await confirm({
+        title: `Delete token ${credential.name}?`,
+        description: 'This removes the saved credential from Amagi.',
+        action: 'Delete token',
+        destructive: true,
+      }))
+    )
+      return
+    if (await run('DELETE')) setEditing(false)
   }
 
   return (
@@ -1368,14 +1136,12 @@ export function RepositoryForge({
 const SETUP_SECTIONS = [
   ['connection', '1. Connection'],
   ['tracker', '2. Tracker'],
-  ['checks', '3. Checks'],
-  ['activation', '4. Activation'],
+  ['activation', '3. Activation'],
   ['automation', 'Automation'],
   ['advanced', 'Advanced'],
 ] as const
 
-function readinessSection(name: string, detail = ''): string {
-  if (name === 'checks' || (name === 'config' && detail.includes('[checks]'))) return 'checks'
+function readinessSection(name: string): string {
   if (name.startsWith('tracker')) return 'tracker'
   if (name.startsWith('harness') || name.startsWith('worker') || name.startsWith('watcher'))
     return 'automation'
@@ -1395,6 +1161,7 @@ export function RepositorySettingsCard({
   onCredentialsChanged: () => void
   children?: ReactNode
 }) {
+  const { readinessFailed } = useDashboard()
   const [ready, setReady] = useState(repo.ready)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -1416,14 +1183,13 @@ export function RepositorySettingsCard({
   const changed = () => {
     void refresh()
   }
-  const blockers = ready.filter((check) => !check.ok && !check.advisory)
+  const blockers = ready?.filter((check) => !check.ok && !check.advisory) ?? []
   const sectionProblems = (section: string) =>
-    ready.filter((check) => !check.ok && readinessSection(check.name, check.detail) === section)
+    ready?.filter((check) => !check.ok && readinessSection(check.name) === section) ?? []
   const activate = async () => {
     setBusy(true)
     setError(null)
     const error = await send('PATCH', `/api/repos/${repo.key}/participation`, {
-      workers: true,
       watchers: true,
     })
     setBusy(false)
@@ -1451,13 +1217,17 @@ export function RepositorySettingsCard({
         <h2 className="text-lg font-semibold">{repo.name}</h2>
         <p className="mt-1 break-all font-mono text-sm text-fg-muted">{repo.path}</p>
         <p className="mt-3 text-sm">
-          {blockers.length > 0 ? `${blockers.length} setup problem(s)` : 'Configuration ready'} ·{' '}
-          {repo.workers || repo.watchers ? 'Participating' : 'Paused'}
+          {ready === null
+            ? readinessFailed
+              ? 'Could not check readiness. Retrying…'
+              : 'Checking readiness…'
+            : blockers.length > 0
+              ? `${blockers.length} setup problem(s)`
+              : 'Configuration ready'}
+          {' · '}
+          {repo.watchers ? 'Watchers on' : 'Watchers off'}
         </p>
-        <p className="mt-1 text-xs text-fg-faint">
-          Readiness checks configuration and available tools. Project commands run in task
-          worktrees.
-        </p>
+        <p className="mt-1 text-xs text-fg-faint">Verifies configuration and available tools.</p>
         <nav aria-label="Repository setup" className="mt-4 flex flex-wrap gap-3 text-sm">
           {SETUP_SECTIONS.map(([id, label]) => (
             <a key={id} href={`#repository-${id}`} className="underline">
@@ -1503,13 +1273,8 @@ export function RepositorySettingsCard({
         <ConfigSettings repo={repo.key} groups={['Tracker']} onChanged={changed} />,
       )}
       {section(
-        'checks',
-        '3. Define project checks',
-        <RepositoryChecks key={`checks:${repo.key}`} repo={repo} onChanged={changed} />,
-      )}
-      {section(
         'activation',
-        '4. Activate when ready',
+        '3. Activate when ready',
         <div className={card}>
           <p className="mb-3 text-sm text-fg-muted">
             New repositories stay paused while you configure them. Activation allows workers to
@@ -1519,24 +1284,21 @@ export function RepositorySettingsCard({
             <ul className="mb-3 space-y-2 text-sm text-amber-ink">
               {blockers.map((check) => (
                 <li key={check.name}>
-                  <a
-                    className="underline"
-                    href={`#repository-${readinessSection(check.name, check.detail)}`}
-                  >
+                  <a className="underline" href={`#repository-${readinessSection(check.name)}`}>
                     {check.name}: {check.detail ?? 'Needs attention'}
                   </a>
                 </li>
               ))}
             </ul>
           )}
-          {(!repo.workers || !repo.watchers) && (
+          {!repo.watchers && (
             <button
               type="button"
               className={secondary}
-              disabled={busy || blockers.length > 0}
+              disabled={busy || ready === null || blockers.length > 0}
               onClick={() => void activate()}
             >
-              Activate repository
+              Enable watchers
             </button>
           )}
           <RepositoryParticipation repo={repo} onChanged={changed} />
@@ -1577,7 +1339,7 @@ export function RepositorySettingsCard({
           <ConfigSettings
             repo={repo.key}
             groups={[
-              'Checks and run limits',
+              'Run limits',
               'Watcher intervals',
               'Stall and doom-loop guard',
               'Questions and retries',
@@ -1606,8 +1368,8 @@ export function AddRepository({
     <details open={open} className={`${card} mt-6`}>
       <summary className="cursor-pointer font-medium text-fg-strong">Add repository</summary>
       <p className="my-3 text-sm text-fg-muted">
-        Choose an existing checkout on the Amagi server. You will configure its connection, tracker,
-        and checks before activation.
+        Choose an existing checkout on the Amagi server. Configure its connection and tracker before
+        activation.
       </p>
       <form
         onSubmit={(event) => {

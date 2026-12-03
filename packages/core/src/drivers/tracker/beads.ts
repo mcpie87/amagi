@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { parseDeclaredAttachments } from '../../attachments.ts'
 import { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from '../../beads-labels.ts'
 import { CommandError, exec as defaultExec, type Exec, execOk } from '../../exec.ts'
 import type {
@@ -12,6 +16,14 @@ import type {
 } from '../types.ts'
 
 export { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from '../../beads-labels.ts'
+
+export function isMissingBeadsDatabase(err: unknown): boolean {
+  return (
+    err instanceof CommandError &&
+    err.cmd[0] === 'bd' &&
+    /^(?:Error: )?no beads database found\s*$/m.test(err.result.stderr || err.result.stdout)
+  )
+}
 
 type BdIssue = {
   id: string
@@ -32,7 +44,8 @@ type BdIssue = {
   comments?: Array<{ text: string }>
   dependent_count?: number
   created_at?: string
-  metadata?: Record<string, string>
+  /** Mostly strings; `attachments` may be a JSON array when set with `--metadata`. */
+  metadata?: Record<string, unknown>
 }
 
 /** A blocker behind a BeadsIssue, with the labels the dashboard needs to tell
@@ -98,6 +111,16 @@ const STATUS_MAP: Record<string, TrackerStatus> = {
 
 function toTask(issue: BdIssue): TrackerTask {
   const difficulty = issue.metadata?.difficulty
+  const attachments = parseDeclaredAttachments(issue.metadata?.attachments)
+  const rawInputs = issue.metadata?.workflowInputs
+  const workflowInputs =
+    rawInputs !== null && typeof rawInputs === 'object' && !Array.isArray(rawInputs)
+      ? Object.fromEntries(
+          Object.entries(rawInputs).filter(
+            (entry): entry is [string, string] => typeof entry[1] === 'string',
+          ),
+        )
+      : undefined
   const created = issue.created_at === undefined ? null : Date.parse(issue.created_at)
   const task: TrackerTask = {
     id: issue.id,
@@ -110,6 +133,8 @@ function toTask(issue: BdIssue): TrackerTask {
     url: null,
     ...(issue.external_ref ? { externalRef: issue.external_ref } : {}),
     ...(typeof difficulty === 'string' && difficulty !== '' ? { difficulty } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(workflowInputs === undefined ? {} : { workflowInputs }),
     ...(created !== null && !Number.isNaN(created) ? { createdAt: created } : {}),
   }
   const notes = issue.notes?.trim()
@@ -172,8 +197,11 @@ export class BeadsTracker implements Tracker {
     return this.actor ? ['bd', '--actor', this.actor, ...rest] : ['bd', ...rest]
   }
 
-  private async bd(rest: string[]): Promise<string> {
-    return execOk(this.exec, this.args(rest), { cwd: this.cwd })
+  private async bd(rest: string[], stdin?: string): Promise<string> {
+    return execOk(this.exec, this.args(rest), {
+      cwd: this.cwd,
+      ...(stdin === undefined ? {} : { stdin }),
+    })
   }
 
   async ready(limit = 20): Promise<TrackerTask[]> {
@@ -313,17 +341,38 @@ export class BeadsTracker implements Tracker {
       '--title',
       input.title,
       '--json',
-      ...(input.description === '' ? [] : ['--description', input.description]),
+      ...(input.description === '' ? [] : ['--stdin', '--allow-empty-description']),
       ...(input.acceptanceCriteria === null ? [] : ['--acceptance', input.acceptanceCriteria]),
       ...(input.priority === null ? [] : ['--priority', `P${input.priority}`]),
       ...(input.labels.length === 0 ? [] : ['--labels', input.labels.join(',')]),
       ...(input.dependencies.length === 0 ? [] : ['--deps', input.dependencies.join(',')]),
       ...(input.parent === null ? [] : ['--parent', input.parent]),
-      ...(input.difficulty === undefined || input.difficulty === null
-        ? []
-        : ['--metadata', JSON.stringify({ difficulty: input.difficulty })]),
+      ...(input.workflowInputs === undefined && input.difficulty != null
+        ? ['--metadata', JSON.stringify({ difficulty: input.difficulty })]
+        : []),
     ]
-    const issues = parseIssues(await this.bd(args))
+    let stdout: string
+    if (input.workflowInputs === undefined) {
+      stdout = await this.bd(args, input.description || undefined)
+    } else {
+      // The serialized input values can exceed the OS limit for a single argv entry.
+      const dir = await mkdtemp(join(tmpdir(), 'amagi-beads-metadata-'))
+      try {
+        const file = join(dir, 'metadata.json')
+        await writeFile(
+          file,
+          JSON.stringify({
+            ...(input.difficulty == null ? {} : { difficulty: input.difficulty }),
+            workflowInputs: input.workflowInputs,
+          }),
+          { mode: 0o600 },
+        )
+        stdout = await this.bd([...args, '--metadata', `@${file}`], input.description || undefined)
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
+    const issues = parseIssues(stdout)
     const created = issues[0]
     if (created === undefined) throw new Error('bd create returned no issue')
     return toTask(created)

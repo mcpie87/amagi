@@ -9,7 +9,7 @@ import { Badge } from '../badges.tsx'
 import { useDateFormatPref } from '../date-format.ts'
 import { fmtAgo, fmtDateTime, fmtRetryIn } from '../format.ts'
 import { pollOk, usePoll } from '../hub-client.ts'
-import { useDashboard, useReadyQueue, useRunner } from '../store.tsx'
+import { type RepoInfo, useDashboard, useRepoSnapshots, useRunner, useSeats } from '../store.tsx'
 import { EmptyState, Icon } from '../ui.tsx'
 import { CloseButtons } from './task-actions.tsx'
 import { WorkersPanel } from './workers.tsx'
@@ -52,7 +52,15 @@ function Metric({
   )
 }
 
-function ReadyQueueDialog({ tasks, onClose }: { tasks: ReadyTask[]; onClose: () => void }) {
+function ReadyQueueDialog({
+  tasks,
+  showRepo,
+  onClose,
+}: {
+  tasks: { task: ReadyTask; repo: RepoInfo }[]
+  showRepo: boolean
+  onClose: () => void
+}) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const dialog = dialogRef.current
@@ -87,8 +95,8 @@ function ReadyQueueDialog({ tasks, onClose }: { tasks: ReadyTask[]; onClose: () 
         <p className="px-4 py-6 text-sm text-fg-faint">nothing in the ready queue</p>
       ) : (
         <ul className="max-h-[60vh] divide-y divide-line overflow-y-auto">
-          {tasks.map((task) => (
-            <li key={task.id} className="px-4 py-2.5 text-sm">
+          {tasks.map(({ task, repo }) => (
+            <li key={`${repo.key}/${task.id}`} className="px-4 py-2.5 text-sm">
               {task.url === null ? (
                 <span className="block truncate font-medium text-fg">{task.title}</span>
               ) : (
@@ -103,6 +111,7 @@ function ReadyQueueDialog({ tasks, onClose }: { tasks: ReadyTask[]; onClose: () 
               )}
               <span className="block truncate text-xs text-fg-faint">
                 {task.id}
+                {showRepo && ` · ${repo.name}`}
                 {task.priority !== null && ` · P${task.priority}`}
                 {task.type !== null && ` · ${task.type}`}
               </span>
@@ -128,25 +137,15 @@ const lastMergeablePrs = new Map<string, PrInfo[]>()
  * asynchronously and it changes slowly, so a slow refresh is enough and each
  * poll is one forge call, not one per PR.
  */
-function MergeablePrsPanel() {
-  const { selected, repos } = useDashboard()
-  const watchersOff = repos?.find((r) => r.key === selected)?.watchers === false
+function MergeablePrsPanel({ repo, showRepo }: { repo: RepoInfo; showRepo: boolean }) {
+  const selected = repo.key
   const dateFormat = useDateFormatPref()
-  const [prs, setPrs] = useState<PrInfo[] | null>(() =>
-    selected === null ? null : (lastMergeablePrs.get(selected) ?? null),
-  )
+  const [prs, setPrs] = useState<PrInfo[] | null>(() => lastMergeablePrs.get(selected) ?? null)
 
-  const result = usePoll(
-    selected === null ? null : `${apiBase}/api/repos/${selected}/mergeable-prs`,
-    10_000,
-  )
+  const result = usePoll(`${apiBase}/api/repos/${selected}/mergeable-prs`, 10_000)
 
   useEffect(() => {
-    if (selected !== null) setPrs(lastMergeablePrs.get(selected) ?? null)
-  }, [selected])
-
-  useEffect(() => {
-    if (selected === null || result === undefined) return
+    if (result === undefined) return
     // A repo without a forge driver simply has no mergeable PRs to show.
     if (result?.status === 501) {
       lastMergeablePrs.set(selected, [])
@@ -159,22 +158,16 @@ function MergeablePrsPanel() {
     // A transient failure keeps the last good list, not a spinner.
   }, [result, selected])
 
-  if (selected === null || prs === null) return null
+  if (prs === null || (showRepo && prs.length === 0)) return null
 
   return (
     <section className="mb-6">
       <div className="mb-2 flex items-center justify-between">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-fg-muted">
-          Mergeable PRs ({prs.length})
+          Mergeable PRs ({prs.length}){showRepo ? ` · ${repo.name}` : ''}
         </h2>
         <span className="text-xs text-fg-faint">from the forge, refreshed every 10s</span>
       </div>
-      {watchersOff && (
-        <p className="mb-2 text-xs text-orange-ink">
-          Watchers are off for this repository, so PRs merged or closed on the forge are not
-          tracked: their tasks stay open here and in the tracker until watchers are turned on.
-        </p>
-      )}
       {prs.length === 0 ? (
         <p className="rounded-lg border border-line bg-surface px-4 py-3 text-sm text-fg-faint">
           No open PRs are mergeable right now.
@@ -209,84 +202,6 @@ function MergeablePrsPanel() {
         </ul>
       )}
     </section>
-  )
-}
-
-type ResolveAllResult = { queued: number; skipped: number; failures: string[] }
-
-/**
- * Queues every open PR of the repository on the PR conflict watcher, the same
- * path the per-task Queue conflict resolution button takes.
- */
-function ResolveAllConflictsButton({ repo }: { repo: string }) {
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<
-    { kind: 'ok'; body: ResolveAllResult } | { kind: 'error'; text: string } | null
-  >(null)
-
-  const queue = async () => {
-    if (
-      !window.confirm(
-        `Queue conflict resolution for every open PR in ${repo}? Each one gets the base branch merged in and pushed.`,
-      )
-    ) {
-      return
-    }
-    setBusy(true)
-    setResult(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/resolve-conflicts`, { method: 'POST' })
-      if (!res.ok) {
-        setResult({ kind: 'error', text: (await res.json())?.error ?? `HTTP ${res.status}` })
-      } else {
-        setResult({ kind: 'ok', body: (await res.json()) as ResolveAllResult })
-      }
-    } catch {
-      setResult({ kind: 'error', text: 'could not reach the amagi server' })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="relative">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void queue()}
-        title="Queue conflict resolution for every run in this repository with an open PR"
-        className="rounded border border-red-edge bg-red-soft px-3 py-1.5 text-sm text-red-ink hover:bg-red-soft-hover disabled:opacity-50"
-      >
-        {busy ? 'Queuing…' : 'Resolve conflicts on all PRs'}
-      </button>
-      {result !== null && (
-        <div className="absolute right-0 z-10 mt-1 w-72 rounded border border-line bg-surface px-3 py-2 text-sm shadow">
-          {result.kind === 'error' ? (
-            <p className="text-red-ink">{result.text}</p>
-          ) : (
-            <>
-              <p className="text-emerald-ink">
-                {result.body.queued} queued, {result.body.skipped} skipped
-              </p>
-              {result.body.failures.length > 0 && (
-                <ul className="mt-1 list-disc pl-4 text-red-ink">
-                  {result.body.failures.map((failure) => (
-                    <li key={failure}>{failure}</li>
-                  ))}
-                </ul>
-              )}
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => setResult(null)}
-            className="mt-1 text-xs text-fg-faint hover:underline"
-          >
-            dismiss
-          </button>
-        </div>
-      )}
-    </div>
   )
 }
 
@@ -348,22 +263,45 @@ function SeatUsagePanel() {
 }
 
 export function OverviewView() {
-  const { state, selected } = useDashboard()
+  const { scopedRepos, selected } = useDashboard()
+  const snapshots = useRepoSnapshots()
   const { status } = useRunner()
-  const readyQueue = useReadyQueue()
+  const seats = useSeats()
   const [search, setSearch] = useState('')
   const [readyQueueOpen, setReadyQueueOpen] = useState(false)
-  const queue = activeTasks(state)
-  const attention = tasksNeedingAttention(state)
-  const openQuestions = Object.values(state.questions).filter((q) => q.resolvedAt === null).length
+  const sources = scopedRepos.flatMap((repo) => {
+    const snapshot = snapshots.get(repo.key)
+    return snapshot === undefined ? [] : [{ repo, ...snapshot }]
+  })
+  const queue = sources
+    .flatMap(({ repo, state }) => activeTasks(state).map((task) => ({ task, repo })))
+    .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
+  const attention = sources
+    .flatMap(({ repo, state }) => tasksNeedingAttention(state).map((task) => ({ task, repo })))
+    .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
+  const readyQueue = sources.flatMap(({ repo, readyQueue }) =>
+    readyQueue.map((task) => ({ task, repo })),
+  )
+  const openQuestions = sources.reduce(
+    (count, { state }) =>
+      count + Object.values(state.questions).filter((q) => q.resolvedAt === null).length,
+    0,
+  )
 
   const q = search.trim().toLowerCase()
   const visible =
     q === ''
       ? queue
-      : queue.filter((t) => t.title.toLowerCase().includes(q) || t.id.toLowerCase().includes(q))
+      : queue.filter(
+          ({ task }) => task.title.toLowerCase().includes(q) || task.id.toLowerCase().includes(q),
+        )
 
-  const workers = status === null ? '-' : `${status.busySeats}/${status.totalSeats}`
+  const workers =
+    selected === null && seats !== null
+      ? `${seats.filter((seat) => seat.state === 'held').length}/${seats.length}`
+      : status === null
+        ? '-'
+        : `${status.busySeats}/${status.totalSeats}`
 
   return (
     <section>
@@ -380,7 +318,6 @@ export function OverviewView() {
             placeholder="Search runs…"
             className="w-52 rounded border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg-strong placeholder:text-fg-faint focus:border-accent"
           />
-          {selected !== null && <ResolveAllConflictsButton key={selected} repo={selected} />}
         </div>
       </div>
 
@@ -404,7 +341,9 @@ export function OverviewView() {
         />
       </div>
 
-      <MergeablePrsPanel />
+      {scopedRepos.map((repo) => (
+        <MergeablePrsPanel key={repo.key} repo={repo} showRepo={selected === null} />
+      ))}
 
       <SeatUsagePanel />
 
@@ -419,13 +358,10 @@ export function OverviewView() {
             tasks={attention}
             showReason
             rowClass="attention-row"
-            {...(selected === null
-              ? {}
-              : {
-                  action: (task: ProjectedTask) => (
-                    <CloseButtons repo={selected} taskId={task.id} state={task.state} />
-                  ),
-                })}
+            showRepo={selected === null}
+            action={(task, repo) => (
+              <CloseButtons repo={repo.key} taskId={task.id} state={task.state} />
+            )}
           />
         </section>
       )}
@@ -441,15 +377,19 @@ export function OverviewView() {
       {visible.length === 0 ? (
         <EmptyState icon="runs" title={q === '' ? 'No active runs' : 'No matching runs'}>
           {q === ''
-            ? 'Claim the next ready issue with Run next, and it will show up here.'
+            ? 'Open a ready task and start its workflow.'
             : `Nothing in the queue matches "${search}".`}
         </EmptyState>
       ) : (
-        <RunList tasks={visible} showReason={false} />
+        <RunList tasks={visible} showReason={false} showRepo={selected === null} />
       )}
 
       {readyQueueOpen && (
-        <ReadyQueueDialog tasks={readyQueue} onClose={() => setReadyQueueOpen(false)} />
+        <ReadyQueueDialog
+          tasks={readyQueue}
+          showRepo={selected === null}
+          onClose={() => setReadyQueueOpen(false)}
+        />
       )}
     </section>
   )
@@ -458,27 +398,33 @@ export function OverviewView() {
 export function RunList({
   tasks,
   showReason,
+  showRepo = false,
   action,
   rowClass = 'run-row',
 }: {
-  tasks: ProjectedTask[]
+  tasks: { task: ProjectedTask; repo: RepoInfo }[]
   showReason: boolean
-  action?: (task: ProjectedTask) => ReactNode
+  showRepo?: boolean
+  action?: (task: ProjectedTask, repo: RepoInfo) => ReactNode
   rowClass?: string
 }) {
   return (
     <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
-      {tasks.map((task) => (
-        <li key={task.id} className={`${rowClass} flex items-center`}>
+      {tasks.map(({ task, repo }) => (
+        <li key={`${repo.key}/${task.id}`} className={`${rowClass} flex items-center`}>
           <Link
             to="/tasks/$id"
             params={{ id: task.id }}
+            search={{ repo: repo.key }}
             className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 hover:bg-raised"
           >
             <Badge state={task.state} />
             <span className="min-w-0 flex-1">
               <span className="block truncate font-medium">{task.title}</span>
-              <span className="block truncate text-xs text-fg-faint">{task.id}</span>
+              <span className="block truncate text-xs text-fg-faint">
+                {task.id}
+                {showRepo && ` · ${repo.name}`}
+              </span>
               {showReason && task.statusReason !== null && (
                 <span className="block truncate text-xs text-fg-muted">{task.statusReason}</span>
               )}
@@ -490,7 +436,7 @@ export function RunList({
               )}
             </span>
           </Link>
-          {action?.(task)}
+          {action?.(task, repo)}
         </li>
       ))}
     </ul>

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ProjectedQuestion } from '@amagi/core'
+import { BeadsTracker, type ProjectedQuestion } from '@amagi/core'
 import { sandboxArgv } from '../../core/src/drivers/harness/sandbox.ts'
 import { serve } from '../../server/src/serve.ts'
 import { type TestWorkspaces, testWorkspaces } from '../../server/src/test-util.ts'
@@ -31,7 +31,26 @@ const waitForQuestion = async (taskId: string): Promise<ProjectedQuestion> => {
 }
 
 beforeEach(() => {
-  ws = testWorkspaces(['repo1'])
+  ws = testWorkspaces(['repo1'], {
+    trackerFor: (_config, cwd) =>
+      Object.assign(
+        new BeadsTracker({
+          cwd,
+          async exec(cmd) {
+            throw new Error(`unexpected tracker command: ${cmd.join(' ')}`)
+          },
+        }),
+        {
+          async openGate() {
+            return { id: 'test-gate', advisory: false }
+          },
+          async gateResolved() {
+            return false
+          },
+          async resolveGate() {},
+        },
+      ),
+  })
   store = ws.store('repo1')
   server = serve({ workspaces: ws.workspaces, host: '127.0.0.1', port: 0 })
   baseUrl = `http://127.0.0.1:${server.port}`

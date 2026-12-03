@@ -6,7 +6,9 @@ import {
   TaskState,
   WorkerRole,
 } from '@amagi/core'
+import { TaskWorkflow } from '@amagi/core/workflow'
 import * as z from 'zod'
+import { TriggerSelection, WorkflowValues } from './workflow-automation.ts'
 
 /**
  * Hono flattens a repeated query parameter to an array but a single one to a
@@ -88,6 +90,7 @@ export const RepoHarnessParam = RepoParam.extend({ kind: HarnessKind })
 /** Combined because hono's zValidator replaces, not merges, a validated target. */
 export const RepoTaskIdParam = z.object({ repo: z.string().min(1), id: z.string().min(1) })
 export const DemoClipParam = RepoTaskIdParam.extend({ name: z.string().min(1) })
+export const AttachmentParam = RepoTaskIdParam.extend({ name: z.string().min(1) })
 export const RepoCommitParam = z.object({
   repo: z.string().min(1),
   hash: z.string().regex(/^[0-9a-f]{7,40}$/i),
@@ -113,6 +116,10 @@ export const EventQuery = z.object({
   taskId: z.string().min(1).optional(),
   sinceSeq: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(2000).default(500),
+  compact: z
+    .enum(['0', '1'])
+    .default('0')
+    .transform((value) => value === '1'),
 })
 export type EventQuery = z.infer<typeof EventQuery>
 
@@ -144,15 +151,21 @@ export const AskBody = z.object({
 })
 export type AskBody = z.infer<typeof AskBody>
 
-/**
- * Empty body launches the next ready task; an optional workerId selects its worker.
- */
-export const RunBody = z.object({
-  taskId: z.string().min(1).optional(),
-  workerId: z.string().min(1).optional(),
-  model: z.string().min(1).optional(),
-  effort: z.string().min(1).optional(),
+const RunFields = z.strictObject({
+  taskId: z.string().trim().min(1),
+  harness: HarnessKind,
+  model: z.string().trim().min(1),
+  effort: z.string().trim().min(1).optional(),
 })
+export const RunBody = z.union([
+  RunFields.extend({ workflow: TaskWorkflow }),
+  RunFields.extend({ workflowId: z.uuid() }),
+  z.strictObject({
+    taskId: RunFields.shape.taskId,
+    workflowId: z.uuid(),
+    inputs: WorkflowValues,
+  }),
+])
 export type RunBody = z.infer<typeof RunBody>
 
 export const TaskIdParam = z.object({ id: z.string().min(1) })
@@ -250,22 +263,8 @@ export const ChatConversationBody = z
   .strict()
 export type ChatConversationBody = z.infer<typeof ChatConversationBody>
 
-export const ChecksBody = z.union([
-  z.strictObject({
-    commands: z.array(z.string().trim().min(1)),
-    before: z.array(z.string().trim().min(1)).optional(),
-    timeoutSec: z.number().int().min(1).max(86_400).optional(),
-  }),
-  z.strictObject({
-    format: z.string().trim().min(1),
-    lint: z.string().trim().min(1),
-    test: z.string().trim().min(1),
-  }),
-])
-
 export const SettingsBody = z
-  .object({
-    autoQueue: z.boolean().optional(),
+  .strictObject({
     autoRebase: z.boolean().optional(),
     epicCloseEnabled: z.boolean().optional(),
     ntfyTopic: z.string().trim().optional(),
@@ -422,6 +421,10 @@ export const IssueCreateBody = z.object({
   dependencies: z.array(z.string()).default([]),
   /** Parent issue id when the task is a child of a container (epic/milestone). */
   parent: z.string().nullable().default(null),
+  planSessionId: z.uuid().optional(),
+  queue: TriggerSelection.extend({ inputs: WorkflowValues.default({}) })
+    .nullable()
+    .optional(),
 })
 export type IssueCreateBody = z.infer<typeof IssueCreateBody>
 

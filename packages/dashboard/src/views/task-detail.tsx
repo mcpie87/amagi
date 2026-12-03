@@ -22,7 +22,7 @@ import {
   statusLog,
   taskEvents,
 } from '@amagi/core/view'
-import { Link, useParams } from '@tanstack/react-router'
+import { Link, useParams, useSearch } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AgentLogView } from '../AgentLogView.tsx'
 import { apiBase } from '../api.ts'
@@ -31,7 +31,7 @@ import { useDateFormatPref } from '../date-format.ts'
 import { fmtDateTime, fmtRetryIn } from '../format.ts'
 import { Markdown } from '../markdown.tsx'
 import { taskRoute } from '../routes.tsx'
-import { useDashboard, useReadyQueue, useRunner } from '../store.tsx'
+import { RunnerProvider, useDashboard, useReadyQueue, useRunner, useTaskState } from '../store.tsx'
 import { IssueCloseButton } from './issue-close.tsx'
 import { IssueBadge, IssueSpec } from './issue-details.tsx'
 import { IssueFormModal } from './issue-form.tsx'
@@ -42,6 +42,7 @@ import {
   CloseButtons,
   FileAsErrorButton,
   FullTriageButton,
+  isPlanApproval,
   RecheckPrButton,
   ReclaimButton,
   RecordDemoButton,
@@ -50,8 +51,12 @@ import {
   ResolveConflictsButton,
   RetryNowButton,
   StopButton,
+  WorkflowStepControls,
 } from './task-actions.tsx'
+import { TaskAttachments } from './task-attachments.tsx'
 import { ChatPanel, TaskReference } from './task-chat.tsx'
+import { TaskWorkflowForm } from './task-workflow.tsx'
+import { TaskWorkflowRun } from './task-workflow-run.tsx'
 
 function GithubIcon({ className }: { className?: string }) {
   return (
@@ -238,9 +243,11 @@ function taskReport(task: ProjectedTask, elapsedMs: number, repo: string): strin
   const checks =
     task.checks === null
       ? 'none'
-      : task.checksOk
-        ? `passed (${task.checks.length} checks)`
-        : `failed (${task.checks.length} checks)`
+      : task.checks.length === 0
+        ? 'protected tooling unchanged'
+        : task.checksOk
+          ? `passed (${task.checks.length} checks)`
+          : `failed (${task.checks.length} checks)`
   const pr = task.prUrl ?? 'none'
   const branch = task.branch ?? 'none'
   const needsHuman = task.state === 'needs_human' ? ' (needs human attention)' : ''
@@ -529,15 +536,41 @@ function useIssue(repo: string, id: string, refresh: number) {
 export function TaskDetail({
   repo,
   id,
+  taskWorkflow,
   onChanged,
 }: {
   repo: string
   id: string
+  taskWorkflow?: string
   onChanged?: () => void
 }) {
-  const { state: liveState } = useDashboard()
+  const { selected } = useDashboard()
+  const detail = (
+    <RepositoryTaskDetail
+      repo={repo}
+      id={id}
+      {...(taskWorkflow === undefined ? {} : { taskWorkflow })}
+      {...(onChanged === undefined ? {} : { onChanged })}
+    />
+  )
+  return selected === repo ? detail : <RunnerProvider repo={repo}>{detail}</RunnerProvider>
+}
+
+function RepositoryTaskDetail({
+  repo,
+  id,
+  taskWorkflow,
+  onChanged,
+}: {
+  repo: string
+  id: string
+  taskWorkflow?: string
+  onChanged?: () => void
+}) {
+  const liveState = useTaskState(repo, id)
   const { status } = useRunner()
-  const claimSkip = useReadyQueue().find((ready) => ready.id === id)?.claimSkip
+  const readyTask = useReadyQueue(repo).find((ready) => ready.id === id)
+  const claimSkip = readyTask?.claimSkip
   // null follows the current attempt, so a reset moves the view along with it.
   const [viewAttempt, setViewAttempt] = useState<number | null>(null)
   const currentAttempt = liveState.tasks[id]?.attempt ?? 1
@@ -552,6 +585,27 @@ export function TaskDetail({
   const questions = past ? [] : openQuestionsFor(state, id)
   const currentAgent = currentAgentFor(state, id)
   const runnerTask = past ? undefined : status?.tasks?.[id]
+  const lifecycleEvent = taskEvents(state, id).findLast(
+    (event) =>
+      event.type === 'workflow.started' ||
+      event.type === 'workflow.finished' ||
+      event.type === 'task.reclaimed' ||
+      event.type === 'task.claimed' ||
+      event.type === 'task.reset',
+  )
+  const workflowActive = !past && lifecycleEvent?.type === 'workflow.started'
+  const canStart =
+    !past &&
+    readyTask !== undefined &&
+    !status?.running.includes(id) &&
+    !workflowActive &&
+    (task === undefined ||
+      (task.prNumber === null &&
+        (task.state === 'queued' ||
+          (task.state === 'claimed' && task.worktree === null) ||
+          task.state === 'needs_human' ||
+          task.state === 'no_pr' ||
+          task.state === 'cancelled')))
   const waitingSeat = reviewWaitingSeat(state, id)
   const [tab, setTab] = useState<DetailTab | null>(null)
   const [issueRefresh, setIssueRefresh] = useState(0)
@@ -563,7 +617,16 @@ export function TaskDetail({
     return () => clearInterval(timer)
   }, [])
   const health = runHealth(state, id, past && task !== undefined ? task.updatedAt : now)
-  const usageEvents = currentAttemptEvents(taskEvents(state, id), id)
+  const attemptEvents = useMemo(() => currentAttemptEvents(taskEvents(state, id), id), [state, id])
+  const workflowEvents = useMemo(() => {
+    if (!past) return attemptEvents
+    const lastSeq = attemptEvents.at(-1)?.seq ?? 0
+    const reset = taskEvents(liveState, id).find(
+      (event) => event.seq > lastSeq && event.type === 'task.reset',
+    )
+    return reset === undefined ? attemptEvents : [...attemptEvents, reset]
+  }, [attemptEvents, id, liveState, past])
+  const usageEvents = attemptEvents
     .filter((e): e is AgentStreamEvent => e.type === 'agent.stream')
     .map((e) => e.event)
     .filter((ev): ev is Extract<AgentEvent, { kind: 'usage' }> => ev.kind === 'usage')
@@ -599,7 +662,9 @@ export function TaskDetail({
   return (
     <section>
       <div className="flex flex-wrap items-center gap-3">
-        <h1 className="text-xl font-semibold">{task?.title ?? issue?.title ?? id}</h1>
+        <h1 className="text-xl font-semibold">
+          {task?.title ?? issue?.title ?? readyTask?.title ?? id}
+        </h1>
         {issue !== null && <IssueBadge issue={issue} />}
         {task !== undefined && <Badge state={task.state} />}
         {!past && claimSkip !== undefined && (
@@ -612,7 +677,9 @@ export function TaskDetail({
         )}
         {task !== undefined && !past && (
           <>
-            <ReclaimButton repo={repo} taskId={task.id} state={task.state} />
+            {task.prNumber === null && (
+              <ReclaimButton repo={repo} taskId={task.id} state={task.state} />
+            )}
             <FileAsErrorButton
               repo={repo}
               taskId={task.id}
@@ -625,18 +692,20 @@ export function TaskDetail({
             <RedoPrButton repo={repo} taskId={task.id} state={task.state} />
             <RecordDemoButton repo={repo} taskId={task.id} worktree={task.worktree} />
             <ResolveConflictsButton repo={repo} taskId={task.id} state={task.state} />
-            <FullTriageButton taskId={task.id} state={task.state} />
+            <FullTriageButton repo={repo} taskId={task.id} state={task.state} />
             <CloseButtons repo={repo} taskId={task.id} state={task.state} />
           </>
         )}
-        {task === undefined && <FullTriageButton taskId={id} state={null} />}
+        {task === undefined && <FullTriageButton repo={repo} taskId={id} state={null} />}
         {task !== undefined && (
           <CopyReportButton repo={repo} task={task} elapsedMs={health.elapsedMs} />
         )}
-        {task !== undefined && !past && <StopButton taskId={task.id} />}
+        {task !== undefined && !past && (
+          <StopButton taskId={task.id} workflowActive={workflowActive} />
+        )}
       </div>
       <p className="mt-1 text-sm text-fg-faint">
-        {task === undefined ? id : <TaskReference task={task} />}
+        {task === undefined ? id : <TaskReference task={task} repo={repo} />}
       </p>
 
       {task !== undefined && (
@@ -646,6 +715,23 @@ export function TaskDetail({
         <p className="mt-2 text-sm text-fg-muted">
           Viewing attempt #{attempt}, which was reset. Actions apply to the current attempt.
         </p>
+      )}
+
+      {canStart && (
+        <TaskWorkflowForm
+          key={`${repo}:${id}:${attempt}:${lifecycleEvent?.seq ?? 0}`}
+          taskId={id}
+          {...(taskWorkflow === undefined ? {} : { initialWorkflowId: taskWorkflow })}
+          onStarted={() => setTab('run')}
+        />
+      )}
+      {!past && (
+        <WorkflowStepControls
+          key={`${repo}:${id}:${attempt}`}
+          repo={repo}
+          taskId={id}
+          step={runnerTask?.activeStep}
+        />
       )}
 
       {task !== undefined && <SummaryPanel task={task} onShowReview={() => setTab('review')} />}
@@ -663,7 +749,11 @@ export function TaskDetail({
                 key={q.id}
                 className="rounded-lg border border-amber-edge bg-amber-soft px-4 py-3"
               >
-                <p className="font-medium">{q.question}</p>
+                <p
+                  className={isPlanApproval(q) ? 'whitespace-pre-wrap break-words' : 'font-medium'}
+                >
+                  {q.question}
+                </p>
                 <AnswerBox repo={repo} taskId={id} question={q} />
               </li>
             ))}
@@ -731,11 +821,18 @@ export function TaskDetail({
                 </div>
               </>
             )}
+            <TaskAttachments repo={repo} id={id} />
           </div>
         )}
 
         {activeTab === 'run' && task !== undefined && (
           <>
+            <TaskWorkflowRun
+              key={`${repo}:${id}:${attempt}`}
+              repo={repo}
+              taskId={id}
+              events={workflowEvents}
+            />
             {health.warnings.length > 0 && (
               <div className="mb-4 rounded-lg border border-amber-edge bg-amber-soft px-4 py-3">
                 <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-amber-ink">
@@ -875,10 +972,12 @@ export function TaskDetail({
               </>
             )}
             <h2 className="mb-2 mt-6 text-sm font-semibold uppercase tracking-wide text-fg-muted">
-              Checks
+              Worktree verification
             </h2>
             {task.checks === null ? (
               <p className="text-sm text-fg-faint">No checks run yet.</p>
+            ) : task.checks.length === 0 ? (
+              <p className="text-sm text-fg-muted">Protected tooling unchanged.</p>
             ) : (
               <CheckResults
                 repo={repo}
@@ -913,17 +1012,25 @@ export function TaskDetail({
 /** The full-page /tasks/$id view; the /tasks side panel renders the same TaskDetail. */
 export function TaskDetailView() {
   const { id } = useParams({ from: taskRoute.id })
-  const { selected } = useDashboard()
+  const { repo: linkedRepo } = useSearch({ from: taskRoute.id })
+  const { repos, selected, selectRepo } = useDashboard()
+  const repo = linkedRepo ?? selected
+  const registered = repos?.some(({ key }) => key === repo)
+  useEffect(() => {
+    if (registered && selected !== null && repo !== null && selected !== repo) selectRepo(repo)
+  }, [registered, repo, selected, selectRepo])
   return (
     <section>
       <Link to="/tasks" className="text-sm text-sky-ink hover:underline">
         &larr; tasks
       </Link>
       <div className="mt-3">
-        {selected === null ? (
+        {repo === null ? (
           <p className="text-fg-faint">Select a repository first.</p>
+        ) : !registered ? (
+          <p className="text-fg-faint">Repository {repo} is unavailable.</p>
         ) : (
-          <TaskDetail key={id} repo={selected} id={id} />
+          <TaskDetail key={`${repo}/${id}`} repo={repo} id={id} />
         )}
       </div>
     </section>

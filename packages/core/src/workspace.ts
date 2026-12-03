@@ -1,5 +1,5 @@
 import { BeadsService } from './beads-service.ts'
-import { type Config, loadConfig, writeConfig } from './config.ts'
+import { type Config, loadConfig } from './config.ts'
 import { type Diagnostic, diagnoseRepo } from './diagnose.ts'
 import { makePrDriver, type PrDriver } from './drivers/pr.ts'
 import { type PrForge, prForgeRouter } from './drivers/pr-route.ts'
@@ -134,17 +134,6 @@ export class Workspaces {
     }
   }
 
-  /** Persists checks without requiring a valid workspace, and updates any live workspace. */
-  updateChecks(key: string, checks: Partial<Config['checks']>): boolean {
-    const entry = this.list().find((candidate) => candidate.key === key)
-    if (entry === undefined) return false
-    writeConfig(entry.path, { checks })
-    this.readinessCache.delete(key)
-    const cached = this.cache.get(key)
-    if (cached !== undefined) Object.assign(cached.config.checks, checks)
-    return true
-  }
-
   /** Configuration editors must work before a runnable workspace can be built. */
   setup(key: string): { root: string; config: Config } | null {
     const cached = this.cache.get(key)
@@ -154,7 +143,7 @@ export class Workspaces {
       ? null
       : {
           root: entry.path,
-          config: loadConfig(entry.path, { allowIncompleteChecks: true }).config,
+          config: loadConfig(entry.path).config,
         }
   }
 
@@ -162,7 +151,7 @@ export class Workspaces {
     if (sections.size === 0) return
     for (const [repo, workspace] of this.cache) {
       if (key !== undefined && repo !== key) continue
-      const fresh = loadConfig(workspace.root, { allowIncompleteChecks: true }).config
+      const fresh = loadConfig(workspace.root).config
       for (const section of sections) {
         const name = section as keyof Config
         const target = workspace.config[name] as Record<string, unknown>

@@ -3,7 +3,7 @@
  * writes carries exactly one `Verdict: <label>` line so the operator can act on
  * a parked task without reading the prose. The prompt vocabulary and the parser
  * both derive from VERDICTS: a label the prompt does not show can never be
- * chosen (see docs/adr/0002 for the same trap with mention kinds).
+ * chosen.
  */
 export const VERDICTS = [
   { label: 'review', meaning: 'the changes are complete; review and merge the pull request' },

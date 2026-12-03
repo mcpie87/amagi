@@ -9,15 +9,8 @@ kind = "beads"
 [forge]
 kind = "github"
 
-[checks]
-format = "just fmt"
-lint = "just lint"
-test = "just test"
-commands = [ "just check", "just fresh-check" ]
-
 [loop]
 maxParallel = 1
-autoQueue = false
 
 [notify]
 ntfyServer = "https://ntfy.sh"

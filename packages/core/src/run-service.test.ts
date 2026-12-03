@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AsyncQueue } from './async-queue.ts'
@@ -22,11 +22,12 @@ import type {
 import type { AgentEvent } from './events.ts'
 import { exec, execOk } from './exec.ts'
 import type { PrInfo } from './pr-check.ts'
-import { RunService, type RunServiceOptions } from './run-service.ts'
+import { type RunOptions, RunService, type RunServiceOptions } from './run-service.ts'
 import { Runner, type RunOnceResult } from './runner.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
 import { recordUsageHold, usageHoldKey } from './usage-hold.ts'
+import { TaskWorkflow, workflowDemoStep } from './workflow.ts'
 
 const TASK: TrackerTask = {
   id: 'bd-a1b2',
@@ -41,25 +42,37 @@ const TASK: TrackerTask = {
 const TASK2: TrackerTask = { ...TASK, id: 'bd-c3d4', title: 'Add a second file' }
 const TASK3: TrackerTask = { ...TASK, id: 'bd-e5f6', title: 'Add a third file' }
 
+const OPTIONS: RunOptions = {
+  harness: 'claude',
+  model: 'selected-model',
+  effort: 'low',
+  workflow: {
+    plan: 'Propose the greeting implementation',
+    planReview: 'Critique the proposed greeting plan',
+    implement: 'Implement the approved greeting',
+    review: 'Review the greeting changes',
+    maxReviewRounds: 2,
+    demo: 'Demonstrate the greeting behavior',
+    pullRequest: 'Draft a pull request for the greeting',
+  },
+}
+
 class FakeTracker implements Tracker {
   readonly kind = 'fake'
   readonly leaseTtlMs = 300_000
   readonly capabilities: TrackerCapabilities = { create: true, edit: true, dependencies: true }
   readonly released: string[] = []
+  readonly claims: (string | undefined)[] = []
 
   constructor(private queue: TrackerTask[] = []) {}
-
-  enqueue(task: TrackerTask): void {
-    this.queue.push(task)
-  }
 
   async ready(): Promise<TrackerTask[]> {
     return this.queue
   }
   async claim(id?: string): Promise<TrackerTask | null> {
-    if (id !== undefined) return this.queue.find((t) => t.id === id) ?? null
-    // Like a real tracker's atomic claim, a no-id claim consumes the task.
-    return this.queue.shift() ?? null
+    this.claims.push(id)
+    const index = id === undefined ? 0 : this.queue.findIndex((task) => task.id === id)
+    return index < 0 ? null : (this.queue.splice(index, 1)[0] ?? null)
   }
   async get(): Promise<TrackerTask | null> {
     return null
@@ -104,34 +117,25 @@ class FakeTracker implements Tracker {
   async resolveGate(): Promise<void> {}
 }
 
-class ThrowOnceTracker extends FakeTracker {
-  claims = 0
-
-  override async claim(id?: string): Promise<TrackerTask | null> {
-    this.claims++
-    if (this.claims === 1) throw new Error('tracker unavailable')
-    return super.claim(id)
-  }
-}
-
 class FakeHarness implements Harness {
   readonly kind = 'fake'
 
-  constructor(
-    private readonly effect?: (cwd: string) => void,
-    private readonly summary = 'done',
-  ) {}
+  readonly starts: AgentStartOptions[] = []
+
+  constructor(private readonly effect?: (opts: AgentStartOptions) => void) {}
 
   start(opts: AgentStartOptions): AgentProcess {
-    this.effect?.(opts.cwd)
+    this.starts.push(opts)
+    this.effect?.(opts)
+    const summary = opts.outputSchema === undefined ? 'done' : '{"findings":[]}'
     const queue = new AsyncQueue<AgentEvent>()
-    queue.push({ kind: 'text', text: this.summary })
+    queue.push({ kind: 'text', text: summary })
     queue.close()
     const outcome: AgentOutcome = {
       exitCode: 0,
       ok: true,
       sessionId: 'sess-1',
-      summary: this.summary,
+      summary,
       usage: null,
       stderr: '',
     }
@@ -140,8 +144,8 @@ class FakeHarness implements Harness {
       events: () => queue,
       done: Promise.resolve(outcome),
       kill: async () => {},
-      model: null,
-      effort: null,
+      model: opts.model ?? null,
+      effort: opts.effort ?? null,
     }
   }
   resume(_sessionId: string, opts: AgentStartOptions): AgentProcess {
@@ -284,7 +288,6 @@ const config = (over: Record<string, unknown> = {}) => {
   return Config.parse({
     repo: { baseBranch: 'main', worktreeRoot: wtRoot },
     worker: (worker as Record<string, unknown>[]).map((w) => ({ enabled: true, ...w })),
-    checks: { commands: [], format: null, lint: null },
     ...rest,
   })
 }
@@ -292,31 +295,19 @@ const config = (over: Record<string, unknown> = {}) => {
 const makeService = (
   tracker: Tracker,
   harness: Harness,
-  workerCount = 1,
   cfg = config(),
   over: Partial<RunServiceOptions> = {},
-) => {
-  const template = cfg.worker[0]
-  const workers =
-    template !== undefined && cfg.worker.length === 1 && workerCount > 1
-      ? Array.from({ length: workerCount }, (_, i) => ({
-          ...template,
-          id: `worker-${i + 1}`,
-          name: `Worker ${i + 1}`,
-          seat: `seat-${i + 1}`,
-        }))
-      : cfg.worker
-  return new RunService({
+) =>
+  new RunService({
     store,
     tracker,
-    harness,
-    config: { ...cfg, worker: workers },
+    makeHarness: () => harness,
+    config: cfg,
     repoRoot: repo,
     repoName: 'demo',
     forge: new FakePr(),
     ...over,
   })
-}
 
 const waitFor = async (fn: () => boolean | Promise<boolean>, timeoutMs = 2000): Promise<void> => {
   const started = Date.now()
@@ -339,11 +330,6 @@ beforeEach(async () => {
   await execOk(exec, ['git', 'config', 'user.name', 'Test'], { cwd: repo })
   await execOk(exec, ['git', 'config', 'user.email', 'test@example.com'], { cwd: repo })
   writeFileSync(join(repo, 'README.md'), '# demo\n')
-  mkdirSync(join(repo, '.amagi'))
-  writeFileSync(
-    join(repo, '.amagi', 'config.toml'),
-    '[checks]\nformat = "true"\nlint = "true"\ntest = "true"\n',
-  )
   await execOk(exec, ['git', 'add', '.'], { cwd: repo })
   await execOk(exec, ['git', 'commit', '-q', '-m', 'init'], { cwd: repo })
 })
@@ -358,815 +344,444 @@ afterEach(() => {
 })
 
 describe('RunService', () => {
+  test('leaves ready work unclaimed until explicitly started', async () => {
+    const tracker = new FakeTracker([TASK, TASK2])
+    const ready = spyOn(tracker, 'ready')
+    const harness = new BlockingHarness()
+    const timer = spyOn(globalThis, 'setTimeout')
+    const service = makeService(tracker, harness, config({ loop: { autoQueue: true } }))
+    const scheduled = timer.mock.calls.length
+    timer.mockRestore()
+
+    expect(scheduled).toBe(0)
+    expect(await service.status()).toMatchObject({ running: [], autoQueue: false })
+    expect(ready).not.toHaveBeenCalled()
+    expect(tracker.claims).toEqual([])
+    expect(harness.starts).toBe(0)
+    expect(store.task(TASK.id)).toBeNull()
+
+    expect(await service.start(TASK2.id, OPTIONS)).toEqual({ ok: true, taskId: TASK2.id })
+    await service.stop(TASK2.id)
+    expect(tracker.claims).toEqual([TASK2.id])
+    expect(await tracker.ready()).toEqual([TASK])
+  })
+
+  test('rejects invalid launch options before reading or claiming the tracker', async () => {
+    const tracker = new FakeTracker([TASK])
+    const ready = spyOn(tracker, 'ready')
+    const service = makeService(tracker, new FakeHarness())
+    const invalidOptions: unknown[] = [
+      undefined,
+      { ...OPTIONS, harness: 'unknown' },
+      { ...OPTIONS, model: ' ' },
+      { ...OPTIONS, effort: ' ' },
+      { ...OPTIONS, workflow: undefined },
+      { ...OPTIONS, workflow: { ...OPTIONS.workflow, maxReviewRounds: 0 } },
+    ]
+
+    expect(await service.start(' ', OPTIONS)).toMatchObject({ ok: false, status: 409 })
+    for (const options of invalidOptions) {
+      expect(await service.start(TASK.id, options as RunOptions)).toMatchObject({
+        ok: false,
+        status: 409,
+        error: expect.stringContaining('invalid run options'),
+      })
+    }
+    expect(ready).not.toHaveBeenCalled()
+    expect(tracker.claims).toEqual([])
+    expect(store.task(TASK.id)).toBeNull()
+  })
+
+  test('does not claim a task for a saved graph without the task runner pipeline', async () => {
+    const tracker = new FakeTracker([TASK])
+    const service = makeService(tracker, new FakeHarness())
+    const base = TaskWorkflow.parse(OPTIONS.workflow)
+    const workflow = {
+      ...base,
+      graph: { positions: base.graph.positions, customOnly: true as const, routes: {} },
+    }
+
+    expect(await service.start(TASK.id, { ...OPTIONS, workflow })).toMatchObject({
+      ok: false,
+      status: 409,
+    })
+    expect(tracker.claims).toEqual([])
+  })
+
+  test('accepts a demo workflow only as a standalone Start action, never for a coding run', async () => {
+    const tracker = new FakeTracker([TASK])
+    const ready = spyOn(tracker, 'ready')
+    const service = makeService(tracker, new FakeHarness())
+    const base = TaskWorkflow.parse(OPTIONS.workflow)
+    const step = {
+      id: '497f7909-6740-4b30-874d-8355e109ba75',
+      kind: 'recordDemo' as const,
+      title: 'Make a demo',
+      prompt: 'Run the CLI and capture its output',
+      position: { x: 200, y: 58 },
+    }
+    const graph = { ...base.graph, routes: { start: step.id }, steps: [step] }
+    const workflow = TaskWorkflow.parse({ ...base, graph })
+    expect(workflowDemoStep(workflow.graph)).toEqual(step)
+    for (const invalid of [
+      { ...workflow, inputs: ['MESSAGE'] },
+      { ...workflow, graph: { ...graph, routes: {} } },
+      { ...workflow, graph: { ...graph, routes: { ...graph.routes, approved: step.id } } },
+      { ...workflow, graph: { ...graph, steps: [{ ...step, next: 'plan' }] } },
+      { ...workflow, graph: { ...graph, steps: [{ ...step, failed: 'parkChecks' }] } },
+      { ...workflow, graph: { ...graph, steps: [{ ...step, connectionNames: { next: 'Done' } }] } },
+      {
+        ...workflow,
+        graph: { ...graph, steps: [step, { ...step, id: crypto.randomUUID(), kind: 'agent' }] },
+      },
+    ]) {
+      expect(TaskWorkflow.safeParse(invalid).success).toBe(false)
+    }
+    expect(await service.start(TASK.id, { ...OPTIONS, workflow })).toEqual({
+      ok: false,
+      status: 409,
+      error: 'Demo recordings must start from a task with a worktree',
+    })
+    expect(ready).not.toHaveBeenCalled()
+    expect(tracker.claims).toEqual([])
+  })
+
   test('does not claim while repository readiness checks fail', async () => {
     const tracker = new FakeTracker([TASK])
-    const service = makeService(tracker, new FakeHarness(), 1, config(), {
-      autoQueue: true,
-      autoQueueIdleMs: 60_000,
-      readiness: async () => [
-        { name: 'git root', ok: true },
-        { name: 'forge github token', ok: false, detail: 'no token' },
-      ],
+    const service = makeService(tracker, new FakeHarness(), config(), {
+      readiness: async (resolved) => {
+        expect(resolved).toMatchObject({ kind: 'codex', model: OPTIONS.model })
+        return [
+          { name: 'git root', ok: true },
+          { name: 'forge github token', ok: false, detail: 'no token' },
+        ]
+      },
     })
-    const error = 'repository is not ready: forge github token (no token)'
 
-    expect(await service.start()).toEqual({ ok: false, status: 409, error })
-    expect(await service.start(TASK.id)).toEqual({ ok: false, status: 409, error })
-    expect(await tracker.ready()).toEqual([TASK])
+    expect(await service.start(TASK.id, { ...OPTIONS, harness: 'codex' })).toEqual({
+      ok: false,
+      status: 409,
+      error: 'repository is not ready: forge github token (no token)',
+    })
+    expect(tracker.claims).toEqual([])
     expect(store.task(TASK.id)).toBeNull()
-    expect(service.claimSkip(TASK.id)).toEqual({ state: 'not-ready', reason: error })
-    service.dispose()
   })
 
   test('claims despite a failed advisory readiness check', async () => {
-    const harness = new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n'))
-    const service = makeService(new FakeTracker([TASK]), harness, 1, config(), {
+    const tracker = new FakeTracker([TASK])
+    const service = makeService(tracker, new BlockingHarness(), config(), {
       readiness: async () => [
         { name: 'harness opencode', ok: false, detail: 'not on PATH', advisory: true },
       ],
     })
 
-    expect(await service.start()).toEqual({ ok: true, taskId: TASK.id })
-    await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({ ok: true, taskId: TASK.id })
+    expect(tracker.claims).toEqual([TASK.id])
+    await service.stop(TASK.id)
   })
 
-  test('records why automatic dispatch skips a gated task until auto queue stops', async () => {
-    const hard = { ...TASK, difficulty: 'high' }
-    const service = makeService(
-      new FakeTracker([hard]),
-      new FakeHarness(),
-      1,
-      config({
-        worker: [{ id: 'worker-1', name: 'Worker 1', kind: 'claude', difficulties: ['low'] }],
-        difficulty: { enabled: true },
-      }),
-      { autoQueue: true, autoQueueIdleMs: 60_000 },
-    )
-
-    expect((await service.start()).ok).toBe(false)
-    expect(service.claimSkip(hard.id)).toEqual({
-      state: 'gated',
-      reason: 'Worker 1 does not take high difficulty tasks',
-    })
-    service.setAutoQueue(false)
-    expect(service.claimSkip(hard.id)).toBeNull()
-    service.dispose()
-  })
-
-  test('automatic dispatch hands a task gated for the first idle worker to the next', async () => {
-    const hard = { ...TASK, difficulty: 'high' }
-    const service = makeService(
-      new FakeTracker([hard]),
-      new BlockingHarness(),
-      1,
-      config({
-        worker: [
-          { id: 'easy', name: 'Easy', kind: 'codex', difficulties: ['low'] },
-          { id: 'hard', name: 'Hard', kind: 'claude', difficulties: ['high'] },
-        ],
-        difficulty: { enabled: true },
-      }),
-      { makeHarness: () => new BlockingHarness() },
-    )
-
-    expect(await service.start()).toEqual({ ok: true, taskId: hard.id })
-    await waitFor(() => store.task(hard.id)?.state === 'implementing')
-    expect((await service.status()).tasks[hard.id]).toMatchObject({ workerId: 'hard' })
-    await service.stop(hard.id)
-  })
-
-  test('does not claim a ready task while its harness and model are held', async () => {
+  test('checks the usage hold for the explicitly selected model', async () => {
     const tracker = new FakeTracker([TASK])
-    let spawned = 0
-    const harness: Harness = {
-      kind: 'claude',
-      start: (opts) => {
-        spawned++
-        return new FakeHarness().start(opts)
-      },
-      resume: () => {
-        throw new Error('unexpected resume')
-      },
-      listModels: async () => [],
-      listEfforts: async () => [],
-    }
-    const cfg = config({ harness: { implement: { kind: 'claude', model: 'sonnet' } } })
-    const key = usageHoldKey('claude', 'sonnet')
-    recordUsageHold(key, 'claude', 'sonnet', 'usage limit reached', Date.now() + 60_000)
-    const service = makeService(tracker, harness, 1, cfg, { autoQueue: true, autoQueueIdleMs: 10 })
-
-    const result = await service.start()
-    expect(result).toMatchObject({ ok: false, status: 409 })
-    expect(result.ok ? '' : result.error).toContain('claude+sonnet usage limit hold')
-    expect(service.claimSkip(TASK.id)).toEqual({
-      state: 'waiting',
-      reason: result.ok ? '' : result.error,
-    })
-    expect(await tracker.ready()).toEqual([TASK])
-    expect(spawned).toBe(0)
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(store.task(TASK.id)).toBeNull()
-    expect(store.events({ taskId: TASK.id }).some((event) => event.type === 'agent.started')).toBe(
-      false,
+    const harness = new BlockingHarness()
+    const service = makeService(
+      tracker,
+      harness,
+      config({ harness: { implement: { kind: 'claude', model: 'repo-default' } } }),
     )
-    service.dispose()
-  })
+    const key = usageHoldKey('claude', OPTIONS.model)
+    recordUsageHold(key, 'claude', OPTIONS.model, 'usage limit reached', Date.now() + 60_000)
 
-  test('status reports availability and capacity', async () => {
-    const service = makeService(new FakeTracker(), new FakeHarness(), 2)
-    expect(await service.status()).toEqual({
-      name: 'demo',
-      available: true,
-      capacity: 2,
-      busySeats: 0,
-      totalSeats: 2,
-      running: [],
-      startedAt: {},
-      resources: {},
-      tasks: {},
-      autoQueue: false,
-      fleet: [
-        {
-          id: 'worker-1',
-          name: 'Worker 1',
-          roles: ['implement'],
-          kind: 'claude',
-          model: null,
-          effort: null,
-          seat: 'seat-1',
-          displaySlot: 1,
-          enabled: true,
-          busy: false,
-          taskId: null,
-        },
-        {
-          id: 'worker-2',
-          name: 'Worker 2',
-          roles: ['implement'],
-          kind: 'claude',
-          model: null,
-          effort: null,
-          seat: 'seat-2',
-          displaySlot: 1,
-          enabled: true,
-          busy: false,
-          taskId: null,
-        },
-      ],
+    expect(await service.start(TASK.id, OPTIONS)).toMatchObject({
+      ok: false,
+      status: 409,
+      error: expect.stringContaining('claude+selected-model usage limit hold'),
     })
-    service.dispose()
+    expect(tracker.claims).toEqual([])
+    expect(harness.starts).toBe(0)
+    expect(store.task(TASK.id)).toBeNull()
+    expect(await service.start(TASK.id, { ...OPTIONS, model: 'another-model' })).toEqual({
+      ok: true,
+      taskId: TASK.id,
+    })
+    await service.stop(TASK.id)
   })
 
-  test('counted workers run concurrently on distinct counted seats', async () => {
+  test('uses the selected harness without an implement worker and reports the active run', async () => {
+    const tracker = new FakeTracker([TASK])
+    const harness = new BlockingHarness()
+    const service = makeService(tracker, harness, config({ worker: [] }))
+    const selected = { ...OPTIONS, harness: 'codex' } as const
+    expect(await service.status()).toMatchObject({ available: true, busySeats: 0, fleet: [] })
+
+    expect(await service.start(TASK.id, selected)).toEqual({ ok: true, taskId: TASK.id })
+    await waitFor(() => harness.starts === 1)
+    expect(await service.status()).toMatchObject({
+      name: 'demo',
+      busySeats: 1,
+      running: [TASK.id],
+      startedAt: { [TASK.id]: expect.any(Number) },
+      tasks: {
+        [TASK.id]: {
+          title: TASK.title,
+          workerId: null,
+          workerName: null,
+          adHoc: true,
+          seat: 'codex',
+          waitingOnSeat: false,
+          harness: 'codex',
+          model: OPTIONS.model,
+          effort: OPTIONS.effort,
+        },
+      },
+    })
+    await service.stop(TASK.id)
+  })
+
+  test('status carries the live model and effort when reported by the harness', async () => {
+    const service = makeService(new FakeTracker([TASK]), new ModelHarness())
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({ ok: true, taskId: TASK.id })
+    await waitFor(() => store.currentAgent(TASK.id)?.model === 'fake-model')
+    expect((await service.status()).tasks[TASK.id]).toMatchObject({
+      agentStartedAt: expect.any(Number),
+      model: 'fake-model',
+      effort: 'high',
+    })
+    await service.stop(TASK.id)
+  })
+
+  test('uses counted credential seats without assigning fleet workers', async () => {
     const harness = new BlockingHarness()
     const service = makeService(
       new FakeTracker([TASK, TASK2, TASK3]),
       harness,
-      1,
       config({
-        worker: [
-          {
-            id: 'claude',
-            name: 'Claude',
-            kind: 'claude',
-            seat: 'subscription',
-            count: 3,
-            seatCount: 3,
-          },
-        ],
-      }),
-    )
-
-    expect((await service.status()).fleet?.map((worker) => [worker.id, worker.seat])).toEqual([
-      ['claude-1', 'subscription-1'],
-      ['claude-2', 'subscription-2'],
-      ['claude-3', 'subscription-3'],
-    ])
-    expect((await service.start()).ok).toBe(true)
-    expect((await service.start()).ok).toBe(true)
-    expect((await service.start()).ok).toBe(true)
-    await waitFor(() => harness.starts === 3)
-    expect((await service.status()).capacity).toBe(0)
-    await service.stop(TASK.id)
-    await service.stop(TASK2.id)
-    await service.stop(TASK3.id)
-  })
-
-  test('worker replicas use configured named seat capacity', async () => {
-    const harness = new BlockingHarness()
-    const service = makeService(
-      new FakeTracker([TASK, TASK2]),
-      harness,
-      1,
-      config({
-        seats: [{ name: 'codex_main', count: 2 }],
-        worker: [
-          { id: 'worker-a', name: 'Worker A', kind: 'claude', seat: 'codex_main', count: 2 },
-        ],
+        harness: { implement: { kind: 'claude', seat: 'subscription' } },
+        seats: [{ name: 'subscription', count: 2 }],
+        worker: [{ id: 'legacy', name: 'Legacy', kind: 'claude', seat: 'subscription', count: 2 }],
       }),
     )
 
     expect((await service.status()).fleet?.map(({ id, seat }) => [id, seat])).toEqual([
-      ['worker-a-1', 'codex_main-1'],
-      ['worker-a-2', 'codex_main-2'],
+      ['legacy-1', 'subscription-1'],
+      ['legacy-2', 'subscription-2'],
     ])
-    expect((await service.start()).ok).toBe(true)
-    expect((await service.start()).ok).toBe(true)
+    expect((await service.start(TASK.id, OPTIONS)).ok).toBe(true)
+    expect((await service.start(TASK2.id, OPTIONS)).ok).toBe(true)
+    expect(await service.start(TASK3.id, OPTIONS)).toEqual({
+      ok: false,
+      status: 409,
+      error: 'seat subscription is busy',
+    })
     await waitFor(() => harness.starts === 2)
-    expect((await service.status()).capacity).toBe(0)
-    await service.stop(TASK.id)
-    await service.stop(TASK2.id)
-  })
-
-  test('setAutoQueue flips the reported state and toggles dispatch', async () => {
-    const tracker = new FakeTracker([TASK])
-    const harness = new BlockingHarness()
-    const service = makeService(tracker, harness, 1, config(), { autoQueueActiveMs: 10 })
-    expect((await service.status()).autoQueue).toBe(false)
-    service.setAutoQueue(true)
-    expect((await service.status()).autoQueue).toBe(true)
-    await waitFor(() => harness.starts > 0)
-    expect(store.task(TASK.id)?.state).toBe('implementing')
-    await service.stop(TASK.id)
-    service.dispose()
-  })
-
-  test('auto queue fills every free slot and backs off when the queue is empty', async () => {
-    const tracker = new FakeTracker([TASK, TASK2])
-    const harness = new BlockingHarness()
-    const service = makeService(tracker, harness, 2, config(), {
-      autoQueue: true,
-      autoQueueActiveMs: 10,
-    })
-    // Both slots fill over successive polls, one task per pass.
-    await waitFor(() => harness.starts >= 2)
-    expect(harness.starts).toBe(2)
-    expect((await service.status()).running).toEqual([TASK.id, TASK2.id])
-    await service.stop(TASK.id)
-    await service.stop(TASK2.id)
-    service.dispose()
-  })
-
-  test('auto queue logs a tracker error and retries after the idle backoff', async () => {
-    const tracker = new ThrowOnceTracker([TASK])
-    const harness = new BlockingHarness()
-    const service = makeService(tracker, harness, 1, config(), {
-      autoQueue: true,
-      autoQueueIdleMs: 10,
-      autoQueueActiveMs: 10,
-    })
-
-    await waitFor(() => harness.starts === 1)
-    expect(tracker.claims).toBe(2)
-    expect(store.task(TASK.id)?.state).toBe('implementing')
-    await service.stop(TASK.id)
-    service.dispose()
-  })
-
-  test('auto queue does nothing when disabled and idles after an empty poll', async () => {
-    const tracker = new FakeTracker([])
-    let drained = 0
-    const service = makeService(tracker, new FakeHarness(), 1, config(), {
-      autoQueue: true,
-      autoQueueIdleMs: 20,
-      autoQueueActiveMs: 10,
-      onQueueDrained: () => {
-        drained++
+    expect(await service.status()).toMatchObject({
+      capacity: 3,
+      busySeats: 2,
+      totalSeats: 5,
+      tasks: {
+        [TASK.id]: { seat: 'subscription-1' },
+        [TASK2.id]: { seat: 'subscription-2' },
       },
     })
-    // Nothing to claim, so the first poll backs off to the idle interval; a
-    // second poll still finds nothing and never launches.
-    await Bun.sleep(100)
-    expect((await service.status()).running).toEqual([])
-    expect(drained).toBe(1)
-    tracker.enqueue(TASK)
-    service.fleetChanged()
-    await waitFor(() => store.task(TASK.id)?.state === 'no_pr')
-    await waitFor(() => drained === 2)
-    await Bun.sleep(50)
-    expect(drained).toBe(2)
-    service.dispose()
-  })
-
-  test('status carries each running task title and live agent', async () => {
-    const service = makeService(new FakeTracker([TASK]), new BlockingHarness(), 1)
-    const started = await service.start()
-    expect(started.ok).toBe(true)
-    await waitFor(() => store.task(TASK.id)?.state === 'implementing')
-
-    const status = await service.status()
-    expect(status.tasks[TASK.id]).toEqual({
-      title: 'Add a greeting file',
-      workerId: 'worker-1',
-      workerName: 'Worker 1',
-      seat: 'claude',
-      waitingOnSeat: false,
-      harness: 'claude',
-      model: null,
-      effort: null,
-    })
-
-    await service.stop(TASK.id)
-  })
-
-  test('status reports the selected worker harness', async () => {
-    const service = makeService(
-      new FakeTracker([TASK]),
-      new BlockingHarness(),
-      1,
-      config({ worker: [{ id: 'worker-codex', name: 'Codex', kind: 'codex' }] }),
-      { makeHarness: () => new BlockingHarness() },
-    )
-    const started = await service.start(undefined, { workerId: 'worker-codex' })
-    expect(started.ok).toBe(true)
-    await waitFor(() => store.task(TASK.id)?.state === 'implementing')
-
-    expect((await service.status()).tasks[TASK.id]).toMatchObject({
-      harness: 'codex',
-      workerId: 'worker-codex',
-      workerName: 'Codex',
-      seat: 'codex',
-    })
-    await service.stop(TASK.id)
-  })
-
-  test('status carries the model once the agent run reports it', async () => {
-    const service = makeService(new FakeTracker([TASK]), new ModelHarness(), 1)
-    const started = await service.start()
-    expect(started.ok).toBe(true)
-    await waitFor(() => store.currentAgent(TASK.id)?.model === 'fake-model')
-
-    const status = await service.status()
-    expect(status.tasks[TASK.id]).toEqual({
-      title: 'Add a greeting file',
-      workerId: 'worker-1',
-      workerName: 'Worker 1',
-      seat: 'claude',
-      waitingOnSeat: false,
-      agentStartedAt: expect.any(Number),
-      harness: 'claude',
-      model: 'fake-model',
-      effort: 'high',
-    })
-
-    await service.stop(TASK.id)
-  })
-
-  test('a disabled worker adds no capacity and the auto queue skips it', async () => {
-    const workers = [
-      { id: 'one', name: 'One', kind: 'claude' as const, seat: 'seat-a' },
-      { id: 'two', name: 'Two', kind: 'codex' as const, seat: 'seat-b', enabled: false },
-    ]
-    const service = makeService(
-      new FakeTracker([TASK, TASK2]),
-      new BlockingHarness(),
-      1,
-      config({ worker: workers }),
-      { autoQueue: true, autoQueueActiveMs: 10 },
-    )
-    expect((await service.status()).capacity).toBe(1)
-    await waitFor(() => store.task(TASK.id)?.state === 'implementing')
-    await new Promise((r) => setTimeout(r, 30))
-    expect(store.task(TASK2.id)).toBeNull()
-    expect((await service.status()).capacity).toBe(0)
-    await service.stop(TASK.id)
-    service.dispose()
-  })
-
-  test('enabling a worker dispatches without waiting out the idle backoff', async () => {
-    const cfg = config({
-      worker: [{ id: 'one', name: 'One', kind: 'claude', seat: 'seat-a', enabled: false }],
-    })
-    const service = new RunService({
-      store,
-      tracker: new FakeTracker([TASK]),
-      harness: new BlockingHarness(),
-      config: cfg,
-      repoRoot: repo,
-      repoName: 'demo',
-      forge: new FakePr(),
-      autoQueue: true,
-      autoQueueIdleMs: 60_000,
-    })
-    await new Promise((r) => setTimeout(r, 20))
-    expect(store.task(TASK.id)).toBeNull()
-    cfg.worker = cfg.worker.map((worker) => ({ ...worker, enabled: true }))
-    service.fleetChanged()
-    await waitFor(() => store.task(TASK.id)?.state === 'implementing')
-    await service.stop(TASK.id)
-    service.dispose()
-  })
-
-  test('manual dispatch rejects disabled workers', async () => {
-    const service = new RunService({
-      store,
-      tracker: new FakeTracker([TASK]),
-      harness: new BlockingHarness(),
-      config: config({
-        worker: [
-          { id: 'one', name: 'One', kind: 'claude', seat: 'seat-one' },
-          { id: 'disabled', name: 'Disabled', kind: 'codex', enabled: false },
-        ],
-      }),
-      repoRoot: repo,
-      repoName: 'demo',
-      forge: new FakePr(),
-    })
-
-    expect(await service.start(undefined, { workerId: 'disabled' })).toEqual({
-      ok: false,
-      status: 409,
-      error: 'worker disabled is disabled',
-    })
-    expect(await service.start(undefined, { workerId: 'one' })).toEqual({
-      ok: true,
-      taskId: TASK.id,
-    })
-    expect((await service.status()).fleet).toEqual([
-      {
-        id: 'one',
-        name: 'One',
-        roles: ['implement'],
-        kind: 'claude',
-        model: null,
-        effort: null,
-        seat: 'seat-one',
-        displaySlot: 1,
-        enabled: true,
-        busy: true,
-        taskId: TASK.id,
-      },
-      {
-        id: 'disabled',
-        name: 'Disabled',
-        roles: ['implement'],
-        kind: 'codex',
-        model: null,
-        effort: null,
-        seat: 'codex',
-        displaySlot: 1,
-        enabled: false,
-        busy: false,
-        taskId: null,
-      },
+    expect((await service.status()).fleet?.map(({ busy, taskId }) => [busy, taskId])).toEqual([
+      [true, null],
+      [true, null],
     ])
     await service.stop(TASK.id)
+    await service.stop(TASK2.id)
   })
 
-  test('workers sharing a seat serialize runs', async () => {
-    const service = makeService(
-      new FakeTracker([TASK, TASK2]),
-      new BlockingHarness(),
-      1,
-      config({
-        seats: [{ name: 'shared', count: 1 }],
-        worker: [
-          { id: 'one', name: 'One', kind: 'claude', seat: 'shared' },
-          { id: 'two', name: 'Two', kind: 'codex', seat: 'shared' },
-        ],
-      }),
-    )
-    expect((await service.status()).capacity).toBe(1)
-    expect((await service.start(undefined, { workerId: 'one' })).ok).toBe(true)
-    expect(await service.start(undefined, { workerId: 'two' })).toEqual({
-      ok: false,
-      status: 409,
-      error: 'worker two seat is busy',
-    })
-    expect((await service.status()).capacity).toBe(0)
-    await service.stop(TASK.id)
-  })
-
-  test('repos sharing seats run the fleet once, not once per repo', async () => {
+  test('holds seats across tracker awaits and shares them across repositories', async () => {
     const seats = new Map<string, string>()
-    const first = makeService(new FakeTracker([TASK]), new BlockingHarness(), 1, config(), {
-      seats,
-    })
-    const second = makeService(new FakeTracker([TASK2]), new BlockingHarness(), 1, config(), {
+    const readReady = Promise.withResolvers<TrackerTask[]>()
+    const tracker = new FakeTracker([TASK])
+    spyOn(tracker, 'ready').mockReturnValue(readReady.promise)
+    const first = makeService(tracker, new BlockingHarness(), config(), { seats })
+    const second = makeService(new FakeTracker([TASK2]), new BlockingHarness(), config(), {
       seats,
       repoName: 'other',
     })
-    expect((await first.start()).ok).toBe(true)
-    expect((await second.status()).capacity).toBe(0)
-    expect((await second.status()).fleet?.[0]).toMatchObject({ busy: true, taskId: null })
-    expect(await second.start()).toEqual({ ok: false, status: 409, error: 'no available worker' })
+
+    const pending = first.start(TASK.id, OPTIONS)
+    await waitFor(() => seats.has('claude'))
+    const conflict = await second.start(TASK2.id, OPTIONS)
+    readReady.resolve([TASK])
+    expect(conflict).toEqual({ ok: false, status: 409, error: 'seat claude is busy' })
+    expect((await pending).ok).toBe(true)
+    expect(await second.status()).toMatchObject({ busySeats: 1 })
     await first.stop(TASK.id)
-    expect((await second.start()).ok).toBe(true)
+    expect((await second.start(TASK2.id, OPTIONS)).ok).toBe(true)
     await second.stop(TASK2.id)
   })
 
-  test('uses the new worktree root after a live config change', async () => {
-    const cfg = config({ repo: { baseBranch: 'main', worktreeRoot: wtRoot, setupCmd: 'true' } })
-    const service = makeService(new FakeTracker([TASK]), new FakeHarness(), 1, cfg)
+  test('uses the live worktree root on the next explicit launch', async () => {
+    const cfg = config({ repo: { baseBranch: 'main', worktreeRoot: wtRoot } })
+    const harness = new BlockingHarness()
+    const service = makeService(new FakeTracker([TASK]), harness, cfg)
     const newRoot = join(wtRoot, 'new-root')
     cfg.repo.worktreeRoot = newRoot
-    service.fleetChanged()
-    try {
-      await waitFor(async () =>
-        (await execOk(exec, ['git', 'worktree', 'list', '--porcelain'], { cwd: repo })).includes(
-          newRoot,
-        ),
-      )
-      expect((await service.start()).ok).toBe(true)
-      await waitFor(
-        () => store.task(TASK.id)?.worktree !== null && store.task(TASK.id)?.worktree !== undefined,
-      )
-      expect(store.task(TASK.id)?.worktree).toStartWith(newRoot)
-      await waitFor(() => store.task(TASK.id)?.state === 'no_pr')
-    } finally {
-      await service.dispose()
-    }
+
+    expect((await service.start(TASK.id, OPTIONS)).ok).toBe(true)
+    await waitFor(() => harness.starts === 1)
+    expect(store.task(TASK.id)?.worktree).toStartWith(newRoot)
+    await service.stop(TASK.id)
   })
 
-  test('start launches the next ready task and it completes', async () => {
+  test('waits for operator approval, then completes the selected workflow and notifies', async () => {
+    const tracker = new FakeTracker([TASK])
+    const harness = new FakeHarness((opts) => {
+      if (opts.prompt.includes(OPTIONS.workflow.implement)) {
+        writeFileSync(join(opts.cwd, 'hello.txt'), 'hi\n')
+      }
+    })
     let finished: NonNullable<RunOnceResult> | undefined
-    const service = makeService(
-      new FakeTracker([TASK]),
-      new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n')),
-      1,
-      config(),
-      {
-        onTaskFinished: (result) => {
-          finished = result
+    const service = makeService(tracker, harness, config(), {
+      onTaskFinished: (result) => {
+        finished = result
+      },
+    })
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({ ok: true, taskId: TASK.id })
+
+    await waitFor(() => store.task(TASK.id)?.state === 'awaiting_answer')
+    const approval = store.openQuestions(TASK.id)[0]
+    if (approval === undefined) throw new Error('no plan approval question')
+    expect(approval.options).toEqual(['Approve', 'Reject'])
+    expect(harness.starts).toHaveLength(2)
+    expect(harness.starts.every((start) => start.permissions === 'read-only')).toBe(true)
+    store.append(TASK.id, {
+      type: 'question.answered',
+      questionId: approval.id,
+      answer: 'Approve',
+      via: 'web',
+    })
+
+    await waitFor(async () => (await service.status()).running.length === 0, 5_000)
+    for (const prompt of [
+      OPTIONS.workflow.plan,
+      OPTIONS.workflow.planReview,
+      OPTIONS.workflow.implement,
+      OPTIONS.workflow.review,
+      OPTIONS.workflow.demo,
+      OPTIONS.workflow.pullRequest,
+    ]) {
+      expect(harness.starts.some((start) => start.prompt.includes(prompt))).toBe(true)
+    }
+    expect(harness.starts.every((start) => start.model === OPTIONS.model)).toBe(true)
+    expect(harness.starts.every((start) => start.effort === OPTIONS.effort)).toBe(true)
+    expect(finished?.state).toBe('pr_open')
+    expect(finished?.task.prUrl).toContain('https://example.com/pull/')
+  })
+
+  test('builds the selected harness with the configured bin and explicit model and effort', async () => {
+    const cfg = config({
+      harness: {
+        implement: {
+          kind: 'opencode',
+          bin: ['wrapper', 'opencode'],
+          model: 'repo-default',
+          effort: 'high',
+          permissions: 'bypass',
         },
       },
-    )
-    const res = await service.start()
-    expect(res).toEqual({ ok: true, taskId: TASK.id })
+    })
+    const makeHarness = spyOn({ build: () => new BlockingHarness() }, 'build')
+    const service = makeService(new FakeTracker([TASK]), new BlockingHarness(), cfg, {
+      makeHarness,
+    })
 
-    await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
-    await waitFor(async () => (await service.status()).running.length === 0)
-    expect(finished?.task.prUrl).toContain('https://example.com/pull/')
-    expect(finished?.state).toBe('pr_open')
+    expect(await service.start(TASK.id, { ...OPTIONS, harness: 'opencode' })).toEqual({
+      ok: true,
+      taskId: TASK.id,
+    })
+    expect(makeHarness).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'opencode',
+        bin: ['wrapper', 'opencode'],
+        model: OPTIONS.model,
+        effort: OPTIONS.effort,
+        permissions: 'bypass',
+      }),
+    )
+    await service.stop(TASK.id)
   })
 
-  test('a run that rejects frees its seat instead of crashing the process', async () => {
-    const spy = spyOn(Runner.prototype, 'runClaimed').mockRejectedValue(new Error('lease lost'))
+  test('frees the seat when the runner rejects', async () => {
+    const run = spyOn(Runner.prototype, 'runClaimed').mockRejectedValue(new Error('lease lost'))
     try {
-      const service = makeService(new FakeTracker([TASK]), new FakeHarness(() => {}))
-      expect(await service.start()).toEqual({ ok: true, taskId: TASK.id })
+      const service = makeService(new FakeTracker([TASK]), new BlockingHarness())
+      expect(await service.start(TASK.id, OPTIONS)).toEqual({ ok: true, taskId: TASK.id })
       await waitFor(async () => (await service.status()).running.length === 0)
       expect((await service.status()).busySeats).toBe(0)
     } finally {
-      spy.mockRestore()
+      run.mockRestore()
     }
   })
 
-  test('start launches a specific ready task', async () => {
-    const service = makeService(
-      new FakeTracker([TASK2, TASK]),
-      new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n')),
-    )
-    const res = await service.start(TASK.id)
-    expect(res).toEqual({ ok: true, taskId: TASK.id })
-    await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
-    expect(store.task(TASK2.id)).toBeNull()
-  })
-
-  test("start refuses a specific task outside the worker's difficulty levels", async () => {
-    const hard = { ...TASK, difficulty: 'high' }
-    const service = makeService(
-      new FakeTracker([hard]),
-      new FakeHarness(),
-      1,
-      config({
-        worker: [{ id: 'worker-1', name: 'Worker 1', kind: 'claude', difficulties: ['low'] }],
-        difficulty: { enabled: true },
-      }),
-    )
-    const res = await service.start(TASK.id)
-    expect(res).toEqual({
+  test('does not claim a task the tracker does not see as ready', async () => {
+    const tracker = new FakeTracker([])
+    const service = makeService(tracker, new FakeHarness())
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({
       ok: false,
       status: 409,
-      error: 'task bd-a1b2: Worker 1 does not take high difficulty tasks',
+      error: `task ${TASK.id} is not ready to run`,
     })
+    expect(tracker.claims).toEqual([])
   })
 
-  test('status reports busy seats over total enabled seats', async () => {
-    const service = makeService(new FakeTracker([TASK, TASK2]), new BlockingHarness(), 3)
-    expect(await service.status()).toMatchObject({ busySeats: 0, totalSeats: 3 })
-    expect((await service.start()).ok).toBe(true)
-    expect((await service.start()).ok).toBe(true)
-    expect(await service.status()).toMatchObject({
-      available: true,
-      capacity: 1,
-      busySeats: 2,
-      totalSeats: 3,
-    })
-    await service.stop(TASK.id)
-    await service.stop(TASK2.id)
-  })
-
-  test('start rejects an unknown worker id', async () => {
-    const service = makeService(new FakeTracker([TASK]), new FakeHarness())
-    const res = await service.start(undefined, { workerId: 'nope' })
-    expect(res).toEqual({
-      ok: false,
-      status: 409,
-      error: 'no available worker',
-    })
-  })
-
-  test('start resolves the worker kind to the implement harness so its bin carries over', async () => {
-    let captured: Config['harness']['implement'] | null = null
-    const cfg = config({
-      worker: [{ id: 'worker-opencode', name: 'OpenCode', kind: 'opencode' }],
-      harness: {
-        implement: { kind: 'opencode', bin: 'opencode-unconfined', permissions: 'bypass' },
-      },
-    })
-    const service = new RunService({
-      store,
-      tracker: new FakeTracker([TASK]),
-      harness: new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n')),
-      config: cfg,
-      repoRoot: repo,
-      repoName: 'demo',
-      forge: new FakePr(),
-      makeHarness: (c) => {
-        captured = c
-        return new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n'))
-      },
-    })
-    const res = await service.start(undefined, { workerId: 'worker-opencode' })
-    expect(res).toEqual({ ok: true, taskId: TASK.id })
-    await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
-    expect(captured).toMatchObject({
-      kind: 'opencode',
-      bin: 'opencode-unconfined',
-      permissions: 'bypass',
-    })
-  })
-
-  test('start applies worker model/effort to the launched run', async () => {
-    let captured: Config['harness']['implement'] | null = null
-    const service = new RunService({
-      store,
-      tracker: new FakeTracker([TASK]),
-      harness: new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n')),
-      config: config({
-        worker: [
-          {
-            id: 'worker-codex',
-            name: 'Codex',
-            kind: 'codex',
-            model: 'gpt-5.6-luna',
-            effort: 'high',
-          },
-        ],
-      }),
-      repoRoot: repo,
-      repoName: 'demo',
-      forge: new FakePr(),
-      makeHarness: (cfg) => {
-        captured = cfg
-        return new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n'))
-      },
-    })
-    const res = await service.start(undefined, { workerId: 'worker-codex' })
-    expect(res).toEqual({ ok: true, taskId: TASK.id })
-    await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
-    expect(captured).toEqual(
-      expect.objectContaining({ kind: 'codex', model: 'gpt-5.6-luna', effort: 'high' }),
-    )
-  })
-
-  test('start uses the selected worker model and effort', async () => {
-    let captured: Config['harness']['implement'] | null = null
-    const service = new RunService({
-      store,
-      tracker: new FakeTracker([TASK]),
-      harness: new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n')),
-      config: config({
-        worker: [
-          {
-            id: 'worker-fast',
-            name: 'Fast',
-            kind: 'claude',
-            model: 'claude-haiku-4-5',
-            effort: 'low',
-          },
-        ],
-      }),
-      repoRoot: repo,
-      repoName: 'demo',
-      forge: new FakePr(),
-      makeHarness: (cfg) => {
-        captured = cfg
-        return new FakeHarness((cwd) => writeFileSync(join(cwd, 'hello.txt'), 'hi\n'))
-      },
-    })
-    const res = await service.start(undefined, { workerId: 'worker-fast' })
-    expect(res).toEqual({ ok: true, taskId: TASK.id })
-    await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
-    expect(captured).toEqual(
-      expect.objectContaining({ kind: 'claude', model: 'claude-haiku-4-5', effort: 'low' }),
-    )
-  })
-
-  test.each([false, true])(
-    'repository review switch controls assigned reviewer: %s',
-    async (enabled) => {
-      const captured: Config['harness']['implement'][] = []
-      const runConfig = config({
-        review: { enabled },
-        worker: [
-          { id: 'implementer', name: 'Implementer', kind: 'claude', roles: ['implement'] },
-          {
-            id: 'reviewer',
-            name: 'Reviewer',
-            kind: 'codex',
-            model: 'review-model',
-            effort: 'high',
-            seat: 'review-seat',
-            roles: ['review'],
-          },
-        ],
-      })
-      const service = new RunService({
-        store,
-        tracker: new FakeTracker([TASK]),
-        harness: new FakeHarness((cwd) => {
-          writeFileSync(join(cwd, 'hello.txt'), 'hi\n')
-          runConfig.review.enabled = !enabled
-        }),
-        config: runConfig,
-        repoRoot: repo,
-        repoName: 'demo',
-        forge: new FakePr(),
-        makeHarness: (cfg) => {
-          captured.push(cfg)
-          return cfg.kind === 'codex'
-            ? new FakeHarness(undefined, '{"findings":[]}')
-            : new FakeHarness((cwd) => {
-                writeFileSync(join(cwd, 'hello.txt'), 'hi\n')
-                runConfig.review.enabled = !enabled
-              })
-        },
-      })
-      const result = await service.start()
-      expect(result).toEqual({ ok: true, taskId: TASK.id })
-      await waitFor(() => store.task(TASK.id)?.state === 'pr_open')
-      expect(captured).toEqual([
-        expect.objectContaining({ kind: 'claude' }),
-        ...(enabled
-          ? [
-              expect.objectContaining({
-                kind: 'codex',
-                model: 'review-model',
-                effort: 'high',
-                seat: 'review-seat',
-              }),
-            ]
-          : []),
-      ])
-    },
-  )
-
-  test('review-only workers are not eligible for implementation runs', async () => {
+  test('frees the seat when the atomic claim fails or returns no task', async () => {
     const tracker = new FakeTracker([TASK])
-    const service = makeService(
-      tracker,
-      new FakeHarness(() => {}),
-      1,
-      config({ worker: [{ id: 'reviewer', name: 'Reviewer', kind: 'codex', roles: ['review'] }] }),
-    )
-    expect(await service.start()).toMatchObject({ ok: false, error: 'no available worker' })
-    expect(await tracker.ready()).toEqual([TASK])
-    expect((await service.status()).totalSeats).toBe(0)
-    service.dispose()
-  })
+    const claim = spyOn(tracker, 'claim')
+    const service = makeService(tracker, new BlockingHarness())
 
-  test('start refuses a task the tracker does not see as ready', async () => {
-    const service = makeService(new FakeTracker([]), new FakeHarness())
-    const res = await service.start('bd-x')
-    expect(res).toEqual({ ok: false, status: 409, error: 'task bd-x is not ready to run' })
-  })
+    claim.mockRejectedValue(new Error('tracker unavailable'))
+    await expect(service.start(TASK.id, OPTIONS)).rejects.toThrow('tracker unavailable')
+    expect((await service.status()).busySeats).toBe(0)
 
-  test('start refuses to exceed capacity', async () => {
-    const service = makeService(new FakeTracker([TASK, TASK2]), new BlockingHarness(), 1)
-    const first = await service.start()
-    expect(first.ok).toBe(true)
-    const second = await service.start()
-    expect(second).toEqual({ ok: false, status: 409, error: 'no available worker' })
+    claim.mockResolvedValue(null)
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({
+      ok: false,
+      status: 409,
+      error: 'no ready task to claim',
+    })
+    expect(claim).toHaveBeenLastCalledWith(TASK.id)
+    expect((await service.status()).busySeats).toBe(0)
+    claim.mockRestore()
+
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({ ok: true, taskId: TASK.id })
     await service.stop(TASK.id)
   })
 
-  test('start refuses to launch the same task twice', async () => {
-    const service = makeService(new FakeTracker([TASK]), new BlockingHarness(), 2)
-    const first = await service.start(TASK.id)
-    expect(first.ok).toBe(true)
-    const again = await service.start(TASK.id)
-    expect(again).toEqual({ ok: false, status: 409, error: `task ${TASK.id} is already running` })
-    await service.stop(TASK.id)
+  test('releases a coding claim if its trigger is disabled before launch', async () => {
+    const tracker = new FakeTracker([TASK])
+    const claimed = Promise.withResolvers<void>()
+    const finishClaim = Promise.withResolvers<TrackerTask>()
+    spyOn(tracker, 'claim').mockImplementation(async () => {
+      claimed.resolve()
+      return finishClaim.promise
+    })
+    const service = makeService(tracker, new BlockingHarness())
+    let enabled = true
+    const starting = service.start(TASK.id, OPTIONS, () => enabled)
+
+    await claimed.promise
+    enabled = false
+    finishClaim.resolve(TASK)
+
+    expect(await starting).toMatchObject({ ok: false })
+    expect(tracker.released).toEqual([TASK.id])
+    expect((await service.status()).running).toEqual([])
   })
 
-  test('concurrent launches of the same task cannot double-claim', async () => {
-    const service = makeService(new FakeTracker([TASK]), new BlockingHarness(), 2)
-    const [a, b] = await Promise.all([service.start(TASK.id), service.start(TASK.id)])
-    const launched = [a, b].filter((r): r is { ok: true; taskId: string } => r.ok)
-    expect(launched).toHaveLength(1)
-    if (launched[0]) await service.stop(launched[0].taskId)
+  test('concurrent starts of the same task cannot double-claim', async () => {
+    const tracker = new FakeTracker([TASK])
+    const service = makeService(tracker, new BlockingHarness())
+    const [first, second] = await Promise.all([
+      service.start(TASK.id, OPTIONS),
+      service.start(TASK.id, { ...OPTIONS, harness: 'codex' }),
+    ])
+    expect(first).toEqual({ ok: true, taskId: TASK.id })
+    expect(second).toEqual({ ok: false, status: 409, error: `task ${TASK.id} is already running` })
+    expect(tracker.claims).toEqual([TASK.id])
+    await service.stop(TASK.id)
   })
 
   test('stop of a task not running here is a 404', async () => {
@@ -1177,11 +792,11 @@ describe('RunService', () => {
 
   test('stop kills the run, releases the lease, and preserves the worktree', async () => {
     const tracker = new FakeTracker([TASK])
-    const service = makeService(tracker, new BlockingHarness())
-    const started = await service.start()
-    expect(started.ok).toBe(true)
+    const harness = new BlockingHarness()
+    const service = makeService(tracker, harness)
+    expect(await service.start(TASK.id, OPTIONS)).toEqual({ ok: true, taskId: TASK.id })
 
-    await waitFor(() => store.task(TASK.id)?.state === 'implementing')
+    await waitFor(() => harness.starts === 1)
     const stopped = await service.stop(TASK.id)
     expect(stopped).toEqual({ ok: true, taskId: TASK.id })
 

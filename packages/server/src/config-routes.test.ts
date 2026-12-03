@@ -39,9 +39,7 @@ const runner = (running: string[]): RunServiceApi => ({
   }),
   start: async () => ({ ok: true, taskId: 'bd-1' }),
   stop: async () => ({ ok: true, taskId: 'bd-1' }),
-  fleetChanged: () => {},
   retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-  setAutoQueue: () => {},
 })
 
 const app = (running: string[] = []) =>
@@ -70,7 +68,9 @@ test('reads every editable setting, the server bind and the persona names', asyn
     server: { host: string; port: number }
     personas: string[]
   }
-  expect(body.values['loop.maxCheckRounds']).toBe(2)
+  expect(body.values['loop.maxRunMinutes']).toBe(0)
+  expect('loop.maxCheckRounds' in body.values).toBe(false)
+  expect(Object.keys(body.values).some((key) => key.startsWith('checks.'))).toBe(false)
   expect(body.values['review.harness']).toBeNull()
   expect(body.server).toEqual({ host: '127.0.0.1', port: 7777 })
   expect(body.personas).toEqual(['bot'])
@@ -78,26 +78,25 @@ test('reads every editable setting, the server bind and the persona names', asyn
 
 test('writes repo keys to the repo config, global keys to the user config, and applies them live', async () => {
   const res = await patch({
-    'loop.maxCheckRounds': 5,
-    'checks.commands': ['bun run e2e'],
+    'loop.maxRunMinutes': 5,
     'difficulty.levels': ['easy', 'hard'],
   })
   expect(res.status).toBe(200)
   const repoToml = readFileSync(join(workspace().root, '.amagi', 'config.toml'), 'utf8')
-  expect(repoToml).toContain('maxCheckRounds = 5')
-  expect(repoToml).toContain('bun run e2e')
+  expect(repoToml).toContain('maxRunMinutes = 5')
   expect(repoToml).not.toContain('easy')
   expect(loadGlobalConfig().difficulty.levels).toEqual(['easy', 'hard'])
-  expect(workspace().config.loop.maxCheckRounds).toBe(5)
-  expect(workspace().config.checks.format).toBe('true')
+  expect(workspace().config.loop.maxRunMinutes).toBe(5)
 
-  expect((await patch({ 'loop.maxCheckRounds': null })).status).toBe(200)
-  expect(workspace().config.loop.maxCheckRounds).toBe(2)
+  expect((await patch({ 'loop.maxRunMinutes': null })).status).toBe(200)
+  expect(workspace().config.loop.maxRunMinutes).toBe(0)
 })
 
 test('rejects unlisted keys and invalid values without writing anything', async () => {
   expect((await patch({ 'server.port': 1 })).status).toBe(400)
-  expect((await patch({ 'loop.maxCheckRounds': -1, 'loop.maxRetries': 9 })).status).toBe(400)
+  expect((await patch({ 'checks.commands': ['make verify'] })).status).toBe(400)
+  expect((await patch({ 'loop.maxCheckRounds': 1 })).status).toBe(400)
+  expect((await patch({ 'loop.maxRunMinutes': -1, 'loop.maxRetries': 9 })).status).toBe(400)
   expect(workspace().config.loop.maxRetries).toBe(3)
   expect(readFileSync(join(workspace().root, '.amagi', 'config.toml'), 'utf8')).not.toContain(
     'maxRetries',
@@ -133,7 +132,7 @@ test('a persona must name an existing persona file', async () => {
   expect(workspace().config.repo.persona).toBe('bot')
 })
 
-test('setup remains editable before project checks exist, without opening a workspace', async () => {
+test('settings remain editable in a repository without project checks', async () => {
   const entry = ws.workspaces.list()[0]
   if (entry === undefined) throw new Error('repo missing')
   ws.workspaces.close()
@@ -143,7 +142,7 @@ test('setup remains editable before project checks exist, without opening a work
   expect(readFileSync(join(entry.path, '.amagi', 'config.toml'), 'utf8')).toContain(
     'kind = "github"',
   )
-  expect(() => ws.workspaces.get('repo1')).toThrow('must declare commands')
+  expect(workspace().config.repo.baseBranch).toBe('develop')
 })
 
 test('origins distinguish defaults, global values and repository overrides, and reset inherits', async () => {

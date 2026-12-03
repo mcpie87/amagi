@@ -21,8 +21,7 @@ import {
 } from '@amagi/core'
 import { startPrConflictWatcher } from './pr-conflict-watcher.ts'
 
-const config = (): Config =>
-  Config.parse({ repo: { baseBranch: 'main', worktreeRoot: '/wt' }, checks: { commands: [] } })
+const config = (): Config => Config.parse({ repo: { baseBranch: 'main', worktreeRoot: '/wt' } })
 
 const pr = (over: Partial<PrInfo> = {}): PrInfo => ({
   number: 7,
@@ -1092,7 +1091,6 @@ test('a tick that fails to list PRs reports the error and keeps the previous sta
 const mergeTreeConfig = (): Config =>
   Config.parse({
     repo: { baseBranch: 'main', worktreeRoot: '/wt' },
-    checks: { commands: [] },
     loop: { mergeTreeCheck: true },
   })
 

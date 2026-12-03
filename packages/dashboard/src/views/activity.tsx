@@ -3,7 +3,7 @@ import type { DashboardState } from '@amagi/core/view'
 import { Link } from '@tanstack/react-router'
 import { useMemo } from 'react'
 import { fmtAgo } from '../format.ts'
-import { useDashboard } from '../store.tsx'
+import { useDashboard, useRepoSnapshots } from '../store.tsx'
 import { EmptyState, Icon, type IconName } from '../ui.tsx'
 
 type ActivityItem = {
@@ -120,6 +120,16 @@ function activityItems(state: DashboardState): ActivityItem[] {
           tone: event.exitCode === 0 ? 'green' : 'red',
         })
         break
+      case 'workflow.intervention':
+        items.push({
+          key: `wi${event.seq}`,
+          ts: event.ts,
+          taskId: event.taskId,
+          text: `${event.phase} ${event.action} by the operator`,
+          icon: 'agent',
+          tone: 'normal',
+        })
+        break
       case 'checks.finished':
         items.push({
           key: `k${event.seq}`,
@@ -158,6 +168,16 @@ function activityItems(state: DashboardState): ActivityItem[] {
           text: `PR #${event.number} opened`,
           icon: 'external',
           tone: 'green',
+        })
+        break
+      case 'pr.closed':
+        items.push({
+          key: `pc${event.seq}`,
+          ts: event.ts,
+          taskId: event.taskId,
+          text: event.reason,
+          icon: 'close',
+          tone: 'amber',
         })
         break
       case 'git.blocked':
@@ -285,8 +305,19 @@ const activityTone: Record<ActivityItem['tone'], string> = {
 }
 
 export function ActivityView() {
-  const { state } = useDashboard()
-  const items = useMemo(() => activityItems(state), [state])
+  const { scopedRepos, selected } = useDashboard()
+  const snapshots = useRepoSnapshots()
+  const items = useMemo(
+    () =>
+      scopedRepos
+        .flatMap((repo) => {
+          const state = snapshots.get(repo.key)?.state
+          return state === undefined ? [] : activityItems(state).map((item) => ({ ...item, repo }))
+        })
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 200),
+    [scopedRepos, snapshots],
+  )
   return (
     <section>
       <div className="mb-5">
@@ -307,6 +338,7 @@ export function ActivityView() {
                 </span>
                 <span className="min-w-0 flex-1 truncate">
                   {item.text}
+                  {selected === null && <span className="text-fg-faint"> · {item.repo.name}</span>}
                   {item.taskId !== null && (
                     <span className="text-fg-faint">{` · ${item.taskId}`}</span>
                   )}
@@ -317,11 +349,15 @@ export function ActivityView() {
               </span>
             )
             return (
-              <li key={item.key} className="activity-item px-4 py-2.5 text-sm">
+              <li
+                key={`${item.repo.key}/${item.key}`}
+                className="activity-item px-4 py-2.5 text-sm"
+              >
                 {item.taskId !== null ? (
                   <Link
                     to="/tasks/$id"
                     params={{ id: item.taskId }}
+                    search={{ repo: item.repo.key }}
                     className="flex w-full items-center hover:bg-raised"
                   >
                     {inner}

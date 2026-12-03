@@ -1,13 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -42,24 +34,10 @@ const writeGlobal = (toml: string) => {
 
 const writeRepo = (toml: string) => {
   mkdirSync(join(repo, '.amagi'), { recursive: true })
-  writeFileSync(
-    join(repo, '.amagi', 'config.toml'),
-    toml.includes('[checks]')
-      ? toml
-      : `${toml}\n[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n`,
-  )
-}
-
-const rawWriteRepo = (toml: string) => {
-  mkdirSync(join(repo, '.amagi'), { recursive: true })
   writeFileSync(join(repo, '.amagi', 'config.toml'), toml)
 }
 
-const loadRepoConfig = () => {
-  if (!existsSync(join(repo, '.amagi', 'config.toml')))
-    writeRepo('[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n')
-  return loadConfig(repo)
-}
+const loadRepoConfig = () => loadConfig(repo)
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'amagi-cfg-'))
@@ -92,11 +70,8 @@ describe('loadConfig', () => {
   })
 
   test('works with no files at all', () => {
-    rawWriteRepo('')
-    expect(() => loadConfig(repo)).toThrow(/must declare commands/)
-    writeRepo('[checks]\nformat = "bun run format"\nlint = "bun run lint"\ntest = "bun test"\n')
     const { config, sources } = loadRepoConfig()
-    expect(sources).toHaveLength(1)
+    expect(sources).toEqual([])
     expect(config.tracker.kind).toBe('beads')
     expect(config.forge.kind).toBe('github')
     expect(config.harness.implement.kind).toBe('claude')
@@ -132,29 +107,22 @@ describe('loadConfig', () => {
     expect(config.loop.doomEnabled).toBe(true)
     expect(config.loop.doomToolWindowSec).toBe(600)
     expect(config.loop.doomToolRepeat).toBe(20)
-    expect(config.loop.doomCheckRounds).toBe(3)
     expect(config.loop.doomDiffWindowSec).toBe(1800)
     expect(config.loop.maxRunMinutes).toBe(0)
     expect(config.loop.maxCostUsd).toBe(0)
   })
 
-  test('accepts user commands or an explicit empty list, but never assumes checks', () => {
-    rawWriteRepo('[checks]\ncommands = ["make verify", "python smoke.py"]\n')
-    expect(loadConfig(repo).config.checks.commands).toEqual(['make verify', 'python smoke.py'])
-    rawWriteRepo('[checks]\ncommands = []\n')
-    expect(loadConfig(repo).config.checks.commands).toEqual([])
-    rawWriteRepo('[checks]\ntimeoutSec = 30\n')
-    expect(() => loadConfig(repo)).toThrow('must declare commands')
-    expect(loadConfig(repo, { allowIncompleteChecks: true }).config.checks.timeoutSec).toBe(30)
-    rawWriteRepo('[checks]\ncommands = [" "]\n')
-    expect(() => loadConfig(repo)).toThrow('invalid amagi config')
-  })
-
-  test('global checks are rejected even when the repo declares its own', () => {
-    writeGlobal('[checks]\nformat = "just fmt"\nlint = "just lint"\ntest = "just test"\n')
-    writeRepo('[checks]\nformat = "bun fmt"\nlint = "bun lint"\ntest = "bun test"\n')
-    expect(() => loadConfig(repo)).toThrow(/\[checks\] belongs in the repo config/)
-    expect(() => loadGlobalConfig()).toThrow(/\[checks\] belongs in the repo config/)
+  test('ignores legacy check settings at both layers without rewriting either file', () => {
+    const globalToml = '[checks]\ncommands = ["make verify"]\n'
+    const repoToml = '[loop]\nmaxCheckRounds = -1\n\n[checks]\ncommands = ["python smoke.py"]\n'
+    writeGlobal(globalToml)
+    writeRepo(repoToml)
+    const { config } = loadRepoConfig()
+    expect(config).not.toHaveProperty('checks')
+    expect(config.loop).not.toHaveProperty('maxCheckRounds')
+    expect(loadGlobalConfig()).not.toHaveProperty('checks')
+    expect(readFileSync(join(home, 'amagi', 'config.toml'), 'utf8')).toBe(globalToml)
+    expect(readFileSync(join(repo, '.amagi', 'config.toml'), 'utf8')).toBe(repoToml)
   })
 
   test('the question timeout stays under the 600s harness Bash cap', () => {
@@ -166,7 +134,6 @@ describe('loadConfig', () => {
     writeRepo('[forge]\nkind = "forgejo"\n')
     const { config, sources } = loadRepoConfig()
     expect(config.forge.kind).toBe('forgejo')
-    expect(config.loop.autoQueue).toBe(false)
     expect(hasStaleMaxParallel(repo)).toBe(true)
     expect(sources).toHaveLength(2)
   })
@@ -289,10 +256,10 @@ enabled = true
     })
   })
 
-  test('enabled review requires an explicit or installed reviewer harness', () => {
+  test('legacy review settings do not require a separate installed reviewer', () => {
     process.env.PATH = home
     writeRepo('[review]\nenabled = true\n')
-    expect(() => loadRepoConfig()).toThrow(/no reviewer harness is configured or installed/)
+    expect(loadRepoConfig().config.review.enabled).toBe(true)
   })
 
   test('severity threshold comparison follows the schema ordering', () => {
@@ -383,7 +350,6 @@ enabled = true
 
   test('ignores stale maxParallel above the former ceiling', () => {
     writeRepo('[loop]\nmaxParallel = 100\n')
-    expect(loadRepoConfig().config.loop.autoQueue).toBe(false)
     expect(hasStaleMaxParallel(repo)).toBe(true)
   })
 
@@ -417,13 +383,12 @@ enabled = true
 
   test('doom guard keys are overridable and can be disabled', () => {
     writeRepo(
-      '[loop]\ndoomEnabled = false\ndoomToolWindowSec = 60\ndoomToolRepeat = 5\ndoomCheckRounds = 2\ndoomDiffWindowSec = 120\n',
+      '[loop]\ndoomEnabled = false\ndoomToolWindowSec = 60\ndoomToolRepeat = 5\ndoomDiffWindowSec = 120\n',
     )
     const config = loadRepoConfig().config
     expect(config.loop.doomEnabled).toBe(false)
     expect(config.loop.doomToolWindowSec).toBe(60)
     expect(config.loop.doomToolRepeat).toBe(5)
-    expect(config.loop.doomCheckRounds).toBe(2)
     expect(config.loop.doomDiffWindowSec).toBe(120)
   })
 
@@ -438,16 +403,16 @@ enabled = true
 describe('writeConfig', () => {
   test('merges a patch into the repo config and preserves other keys', () => {
     writeRepo('[forge]\nkind = "forgejo"\n\n[loop]\nmaxParallel = 1\n')
-    writeConfig(repo, { loop: { autoQueue: true } })
+    writeConfig(repo, { loop: { autoRebase: true } })
     const { config } = loadRepoConfig()
-    expect(config.loop.autoQueue).toBe(true)
+    expect(config.loop.autoRebase).toBe(true)
     expect(config.forge.kind).toBe('forgejo')
   })
 
   test('creates the repo config file when absent', () => {
-    writeConfig(repo, { loop: { autoQueue: true } })
-    expect(readFileSync(join(repo, '.amagi', 'config.toml'), 'utf8')).toContain('autoQueue = true')
-    expect(() => loadConfig(repo)).toThrow(/must declare commands/)
+    writeConfig(repo, { loop: { autoRebase: true } })
+    expect(readFileSync(join(repo, '.amagi', 'config.toml'), 'utf8')).toContain('autoRebase = true')
+    expect(loadRepoConfig().config.loop.autoRebase).toBe(true)
   })
 })
 

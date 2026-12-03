@@ -12,20 +12,12 @@ import type {
   Question,
   Tracker,
   TrackerCapabilities,
-  TrackerStatus,
   TrackerTask,
 } from './drivers/types.ts'
 import type { AgentEvent } from './events.ts'
-import type { RunOnceResult } from './runner.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
-import {
-  actionFromAnswer,
-  parseTriageDecision,
-  Triage,
-  type TriageDeps,
-  type TriageImplementer,
-} from './triage.ts'
+import { actionFromAnswer, parseTriageDecision, Triage } from './triage.ts'
 
 const config = () => Config.parse({})
 
@@ -54,7 +46,6 @@ class FakeTracker implements Tracker {
   readonly capabilities: TrackerCapabilities = { create: true, edit: true, dependencies: true }
   readonly issues = new Map<string, BeadsIssue>()
   readonly childrenMap = new Map<string, BeadsIssue[]>()
-  readonly getIssueOverrides = new Map<string, TrackerStatus>()
   readonly closed: string[] = []
   readonly comments: { id: string; body: string }[] = []
   readonly created: CreateTrackerTask[] = []
@@ -67,20 +58,13 @@ class FakeTracker implements Tracker {
     return this.childrenMap.get(id) ?? []
   }
   async getIssue(id: string): Promise<BeadsIssue | null> {
-    const base = this.issues.get(id)
-    if (base === undefined) return null
-    const status = this.getIssueOverrides.get(id)
-    return status === undefined ? base : { ...base, status }
+    return this.issues.get(id) ?? null
   }
   async ready(): Promise<TrackerTask[]> {
     return [...this.issues.values()]
   }
-  async claim(id?: string): Promise<TrackerTask | null> {
-    if (id === undefined) return null
-    const current = this.issues.get(id)
-    if (current === undefined) return null
-    this.issues.set(id, { ...current, status: 'in_progress' })
-    return current
+  async claim(): Promise<TrackerTask | null> {
+    throw new Error('triage must not claim tasks')
   }
   async get(id: string): Promise<TrackerTask | null> {
     return this.issues.get(id) ?? null
@@ -171,23 +155,13 @@ class StubHarness implements Harness {
   }
 }
 
-function makeTriage(
-  tracker: Tracker,
-  harness: Harness,
-  store: Store,
-  opts: { makeRunner?: (deps: unknown) => TriageImplementer } = {},
-): Triage {
-  const cfg = config()
-  const deps: TriageDeps = {
+function makeTriage(tracker: Tracker, harness: Harness, store: Store): Triage {
+  return new Triage({
     store,
     tracker,
     harness,
-    config: cfg,
-    repoRoot: '/repo',
-    repoName: 'repo',
-    ...(opts.makeRunner === undefined ? {} : { makeRunner: opts.makeRunner }),
-  }
-  return new Triage(deps)
+    config: config(),
+  })
 }
 
 describe('parseTriageDecision', () => {
@@ -255,53 +229,22 @@ describe('Triage', () => {
     expect(await triage.triageOnce()).toBeNull()
   })
 
-  test('an unclaimed ready task with an implement decision is claimed and handed off', async () => {
+  test('implement recommends a manual launch without claiming', async () => {
     const store = new Store(openDatabase(':memory:'))
     const tracker = new FakeTracker()
     tracker.issues.set('t1', issue({ id: 't1', status: 'open', type: 'task' }))
-    const ran: string[] = []
-    const implementer: TriageImplementer = {
-      async runClaimed(task: TrackerTask): Promise<RunOnceResult> {
-        ran.push(task.id)
-        return null
-      },
-    }
     const triage = makeTriage(
       tracker,
       new StubHarness('{"action":"implement","reason":"ready to go"}'),
       store,
-      { makeRunner: () => implementer },
     )
     const result = await triage.triageOnce()
     expect(result?.action).toBe('implement')
-    expect(ran).toEqual(['t1'])
-    // The claim was taken: the tracker now sees it as in_progress.
-    expect(tracker.issues.get('t1')?.status).toBe('in_progress')
-  })
-
-  test('an implement decision refuses to steal a task that is no longer unclaimed', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
-    tracker.issues.set('t1', issue({ id: 't1', status: 'open', type: 'task' }))
-    // list() still reports open, but by claim time a worker holds the task.
-    tracker.getIssueOverrides.set('t1', 'in_progress')
-    const ran: string[] = []
-    const triage = makeTriage(
-      tracker,
-      new StubHarness('{"action":"implement","reason":"ready to go"}'),
-      store,
-      {
-        makeRunner: () => ({
-          async runClaimed(task: TrackerTask): Promise<RunOnceResult> {
-            ran.push(task.id)
-            return null
-          },
-        }),
-      },
+    expect(result?.result).toContain(
+      'amagi run t1 --harness <kind> --model <model> --workflow <file>',
     )
-    const result = await triage.triageOnce()
-    expect(result?.action).toBe('implement')
-    expect(ran).toEqual([])
+    expect(tracker.issues.get('t1')?.status).toBe('open')
+    expect(await triage.triageOnce()).toBeNull()
   })
 
   test('an epic with a decompose decision gets concrete subtasks under it', async () => {
@@ -329,7 +272,7 @@ describe('Triage', () => {
     expect(tracker.created[1]?.title).toBe('Sub two')
   })
 
-  test('a task with all children done is closed', async () => {
+  test('an epic with all children closed is closed automatically', async () => {
     const store = new Store(openDatabase(':memory:'))
     const tracker = new FakeTracker()
     tracker.issues.set('e1', issue({ id: 'e1', type: 'epic', status: 'open', childCount: 2 }))
@@ -345,6 +288,19 @@ describe('Triage', () => {
     const result = await triage.triageOnce()
     expect(result?.action).toBe('close')
     expect(tracker.closed).toEqual(['e1'])
+  })
+
+  test.each(['task', 'epic'])('a childless %s stays open without confirmation', async (type) => {
+    const store = new Store(openDatabase(':memory:'))
+    const tracker = new FakeTracker()
+    tracker.issues.set('t1', issue({ id: 't1', type }))
+    const triage = makeTriage(
+      tracker,
+      new StubHarness('{"action":"close","reason":"duplicate"}'),
+      store,
+    )
+    expect((await triage.triageOnce())?.result).toContain('requires operator confirmation')
+    expect(tracker.closed).toEqual([])
   })
 
   test('a skip decision records the reason as a comment', async () => {
@@ -381,17 +337,23 @@ describe('Triage', () => {
     expect(await triage.triageOnce()).toBeNull()
   })
 
-  test('an answered ask is acted on by the next pass', async () => {
+  test('an answered ask can close a task after explicit confirmation', async () => {
     const store = new Store(openDatabase(':memory:'))
     const tracker = new FakeTracker()
     tracker.issues.set('t1', issue({ id: 't1', type: 'task', status: 'blocked' }))
-    const triage = makeTriage(
+    const triage = new Triage({
       tracker,
-      new StubHarness(
+      harness: new StubHarness(
         '{"action":"ask","reason":"ambiguous","question":"implement or close?","options":["implement","close"]}',
       ),
       store,
-    )
+      config: config(),
+      confirmClose: async (task, reason) => {
+        expect(task.id).toBe('t1')
+        expect(reason).toBe('operator answered: close it')
+        return true
+      },
+    })
     await triage.triageOnce()
     const question = store.openQuestions('t1')[0]
     if (question === undefined) throw new Error('expected an open question')
@@ -447,14 +409,11 @@ describe('Triage', () => {
     if (child === undefined) throw new Error('expected a child')
     tracker.childrenMap.set('e1', [{ ...child, status: 'closed' }])
     tracker.issues.set('c1', { ...child, status: 'closed' })
-    tracker.getIssueOverrides.set('c1', 'closed')
     const second = new Triage({
       store,
       tracker,
       harness: new StubHarness('{"action":"close","reason":"all children done"}'),
       config: config(),
-      repoRoot: '/repo',
-      repoName: 'repo',
     })
     const result = await second.triageOnce()
     expect(result?.action).toBe('close')

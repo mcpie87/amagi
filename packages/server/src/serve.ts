@@ -1,19 +1,13 @@
 import { resolve, sep } from 'node:path'
 import type { Notifier, RunServiceApi, WorkerActivity, Workspace, Workspaces } from '@amagi/core'
-import {
-  BeadsTracker,
-  errMsg,
-  InteractionTimings,
-  loadLiveRuns,
-  pidAlive,
-  RequestTimings,
-} from '@amagi/core'
+import { BeadsTracker, errMsg, InteractionTimings, loadLiveRuns, RequestTimings } from '@amagi/core'
 import { hostAllowed } from './access.ts'
 import { createApp } from './app.ts'
 import { startBeadsGcPoller } from './beads-gc-poller.ts'
 import { type EpicClosePoller, startEpicClosePoller } from './epic-close-poller.ts'
 import { type GatePoller, startGatePoller } from './gate-poller.ts'
 import { type MentionWatcher, startMentionWatcher } from './mention-watcher.ts'
+import { type OrphanRecovery, recoverOrphanedRuns } from './orphan-recovery.ts'
 import type { Poller } from './poller.ts'
 import {
   type ConflictQueueResult,
@@ -21,7 +15,8 @@ import {
   startPrConflictWatcher,
 } from './pr-conflict-watcher.ts'
 import { type PrPoller, startPrPoller } from './pr-poller.ts'
-import { STALLED_STATES, type StallWatcher, startStallWatcher } from './stall-watcher.ts'
+import { type StallWatcher, startStallWatcher } from './stall-watcher.ts'
+import { liveWorkflowAutomation } from './workflow-repositories.ts'
 
 export type ServeOptions = {
   workspaces: Workspaces
@@ -44,6 +39,8 @@ export type ServeOptions = {
   staticDir?: string
   /** SQLite file holding API request and dashboard interaction timings; in memory when unset. */
   timingsPath?: string
+  /** Honor saved ready-issue triggers. The CLI enables this for its server. */
+  workflowTriggers?: boolean
   /** Builds a runner from each registered workspace, including repos added live. */
   runnerFactory?: (workspace: Workspace) => RunServiceApi
   /** Legacy single-runner injection for server tests and embedders. */
@@ -72,34 +69,6 @@ async function staticAsset(dir: string, pathname: string): Promise<Response> {
 }
 
 /**
- * Releases the tracker claim of every task a previous server process was
- * running, so auto-queue re-claims it and the runner resumes its worktree
- * instead of the task sitting in an active state until the stall watcher's
- * timeout. Only safe on a fresh server, which owns no runs yet; tasks of a
- * live `amagi run` CLI process are left alone.
- */
-async function recoverOrphanedRuns(workspace: Workspace): Promise<void> {
-  const live = new Set(
-    loadLiveRuns()
-      .filter((run) => run.repoKey === workspace.key && pidAlive(run.pid))
-      .map((run) => run.taskId),
-  )
-  for (const task of workspace.store.stalledTasks(STALLED_STATES, Number.MAX_SAFE_INTEGER)) {
-    if (live.has(task.id)) continue
-    try {
-      await workspace.tracker.release(task.id)
-    } catch (err) {
-      console.warn(`recover ${task.id}: ${errMsg(err)}`)
-      continue
-    }
-    workspace.store.append(task.id, {
-      type: 'task.reclaimed',
-      reason: 'recovered at startup: the server restarted while it was running',
-    })
-  }
-}
-
-/**
  * Gate and PR pollers are per repo, plus agent-mention and PR-conflict
  * watchers where a forge driver exists, and stall, epic-close and beads GC
  * watchers as configured. A supervisor checks the registry every few seconds so a repo
@@ -115,9 +84,8 @@ function startRepoPollers(
     prConflictIntervalMs,
     stallIntervalMs,
     epicCloseIntervalMs,
-    runner,
-    runnerRepo,
     supervisorIntervalMs,
+    workflowHoldsClaim,
   }: {
     gateIntervalMs?: number | undefined
     prIntervalMs?: number | undefined
@@ -125,16 +93,14 @@ function startRepoPollers(
     prConflictIntervalMs?: number | undefined
     stallIntervalMs?: number | undefined
     epicCloseIntervalMs?: number | undefined
-    runner?: { setAutoQueue(enabled: boolean): void }
-    runnerRepo?: string
     supervisorIntervalMs?: number
+    workflowHoldsClaim?: ((repo: string, id: string) => boolean) | undefined
   },
 ) {
   const pollers = new Map<
     string,
     {
       gate: GatePoller
-      pr: PrPoller | null
       mention: MentionWatcher | null
       conflict: PrConflictWatcher | null
       stall: StallWatcher | null
@@ -142,29 +108,32 @@ function startRepoPollers(
       beadsGc: Poller | null
     }
   >()
-  let autoQueueAllowed: boolean | undefined
+  const prPollers = new Map<string, PrPoller>()
 
   function ensure(): void {
     const entries = workspaces.list()
-    const byKey = new Map(entries.map((entry) => [entry.key, entry]))
+    const registered = new Set(entries.map((entry) => entry.key))
     const keys = new Set(entries.filter((entry) => entry.watchers).map((e) => e.key))
-    if (runner !== undefined && runnerRepo !== undefined) {
-      const entry = byKey.get(runnerRepo)
-      const lookup = entry ? workspaces.lookup(runnerRepo) : null
-      const enabled =
-        entry?.workers === true &&
-        lookup?.status === 'ready' &&
-        lookup.workspace.config.loop.autoQueue
-      if (enabled !== autoQueueAllowed) {
-        autoQueueAllowed = enabled
-        runner.setAutoQueue(enabled)
-      }
+    for (const [key, poller] of prPollers) {
+      if (registered.has(key)) continue
+      poller.stop()
+      prPollers.delete(key)
+    }
+    for (const key of registered) {
+      if (prPollers.has(key)) continue
+      const lookup = workspaces.lookup(key)
+      if (lookup.status !== 'ready') continue
+      const { store, prForge, tracker, root } = lookup.workspace
+      if (prForge === null) continue
+      prPollers.set(
+        key,
+        startPrPoller({ store, forgeFor: prForge, tracker, cwd: root, intervalMs: prIntervalMs }),
+      )
     }
     for (const key of [...pollers.keys()]) {
       if (keys.has(key)) continue
       const p = pollers.get(key)
       p?.gate.stop()
-      p?.pr?.stop()
       p?.mention?.stop()
       p?.conflict?.stop()
       p?.stall?.stop()
@@ -225,12 +194,14 @@ function startRepoPollers(
           tracker: ws.tracker,
           timeoutMs: ws.config.loop.stallTimeoutSec * 1000,
           intervalMs: stallIntervalMs ?? ws.config.loop.stallWatchIntervalSec * 1000,
+          ...(workflowHoldsClaim === undefined
+            ? {}
+            : { workflowHoldsClaim: (id: string) => workflowHoldsClaim(ws.key, id) }),
           ...(ws.config.loop.doomEnabled
             ? {
                 doom: {
                   toolWindowMs: ws.config.loop.doomToolWindowSec * 1000,
                   toolRepeat: ws.config.loop.doomToolRepeat,
-                  checkRounds: ws.config.loop.doomCheckRounds,
                   diffWindowMs: ws.config.loop.doomDiffWindowSec * 1000,
                 },
               }
@@ -258,16 +229,6 @@ function startRepoPollers(
             tracker: ws.tracker,
             intervalMs: gateIntervalMs,
           }),
-          pr:
-            prForge === null
-              ? null
-              : startPrPoller({
-                  store: ws.store,
-                  forgeFor: prForge,
-                  tracker: ws.tracker,
-                  cwd: ws.root,
-                  intervalMs: prIntervalMs,
-                }),
           mention: mentionEnabled ? startMention() : null,
           conflict: conflictEnabled ? startConflict() : null,
           stall: stallEnabled ? startStall() : null,
@@ -328,7 +289,6 @@ function startRepoPollers(
       clearInterval(supervisor)
       for (const p of pollers.values()) {
         p.gate.stop()
-        p.pr?.stop()
         p.mention?.stop()
         p.conflict?.stop()
         p.stall?.stop()
@@ -336,6 +296,8 @@ function startRepoPollers(
         p.beadsGc?.stop()
       }
       pollers.clear()
+      for (const poller of prPollers.values()) poller.stop()
+      prPollers.clear()
     },
   }
 }
@@ -374,12 +336,13 @@ export function serve({
   runner,
   runnerRepo,
   runnerFactory,
+  workflowTriggers = false,
 }: ServeOptions) {
   const runners = new Map<string, RunServiceApi>()
-  const runnerAutoQueue = new Map<string, boolean>()
   const runnerErrors = new Map<string, string>()
   const retiredRunners = new Set<Promise<void>>()
   let starting = true
+  const recoveries: OrphanRecovery[] = []
   const syncRunners = () => {
     const entries = workspaces.list()
     const keys = new Set(entries.map((entry) => entry.key))
@@ -390,21 +353,10 @@ export function serve({
         .finally(() => retiredRunners.delete(cleanup))
       retiredRunners.add(cleanup)
       runners.delete(key)
-      runnerAutoQueue.delete(key)
       runnerErrors.delete(key)
     }
     for (const entry of entries) {
-      if (runners.has(entry.key)) {
-        const lookup = workspaces.lookup(entry.key)
-        if (lookup.status === 'ready') {
-          const enabled = lookup.workspace.config.loop.autoQueue && entry.workers
-          if (runnerAutoQueue.get(entry.key) !== enabled) {
-            runners.get(entry.key)?.setAutoQueue(enabled)
-            runnerAutoQueue.set(entry.key, enabled)
-          }
-        }
-        continue
-      }
+      if (runners.has(entry.key)) continue
       if (runnerFactory === undefined) continue
       try {
         const lookup = workspaces.lookup(entry.key)
@@ -413,13 +365,14 @@ export function serve({
           const workspace = lookup.workspace
           const service = runnerFactory(workspace)
           runners.set(entry.key, service)
-          runnerAutoQueue.set(entry.key, workspace.config.loop.autoQueue && entry.workers)
           runnerErrors.delete(entry.key)
           // A runner created later may share the repo with a retiring one whose runs are still live.
           if (starting) {
-            recoverOrphanedRuns(workspace).catch((err: unknown) =>
+            const recovery = recoverOrphanedRuns(workspace)
+            recovery.ready.catch((err: unknown) =>
               console.warn(`recover ${entry.key}: ${errMsg(err)}`),
             )
+            recoveries.push(recovery)
           }
         }
       } catch (err) {
@@ -441,6 +394,9 @@ export function serve({
     if (runnerRepo !== undefined) return runnerRepo === repo ? runner : undefined
     return workspaces.list().length === 1 ? runner : undefined
   }
+  const workflowAutomation = workflowTriggers
+    ? liveWorkflowAutomation(workspaces, runnerForRepo)
+    : undefined
   const repoPollers = startRepoPollers(workspaces, {
     gateIntervalMs: gatePollIntervalMs,
     prIntervalMs: prPollIntervalMs,
@@ -448,11 +404,10 @@ export function serve({
     prConflictIntervalMs: prConflictWatchIntervalMs,
     stallIntervalMs: stallWatchIntervalMs,
     epicCloseIntervalMs,
-    ...(runnerFactory === undefined && runner !== undefined ? { runner } : {}),
-    ...(runnerRepo === undefined ? {} : { runnerRepo }),
     ...(repoPollerSupervisorIntervalMs === undefined
       ? {}
       : { supervisorIntervalMs: repoPollerSupervisorIntervalMs }),
+    workflowHoldsClaim: workflowAutomation?.holdsClaim,
   })
   const timings = new RequestTimings(timingsPath)
   const interactions = new InteractionTimings(timingsPath)
@@ -472,6 +427,7 @@ export function serve({
     workers: repoPollers.workers,
     queueConflictResolution: repoPollers.queueConflictResolution,
     liveRuns: () => loadLiveRuns(),
+    ...(workflowAutomation === undefined ? {} : { workflowAutomation }),
   })
   const server = Bun.serve({
     hostname: host,
@@ -490,20 +446,27 @@ export function serve({
       return app.fetch(req)
     },
   })
+  const stopWorkflowTriggers = workflowAutomation?.start()
   return {
     hostname: server.hostname,
     port: server.port,
     url: server.url,
     stop(closeActiveConnections?: boolean): Promise<void> {
       repoPollers.stop()
+      for (const recovery of recoveries) recovery.stop()
       stopLoopWatch()
       if (runnerSupervisor !== null) clearInterval(runnerSupervisor)
+      const workflowStopped = stopWorkflowTriggers?.() ?? Promise.resolve()
       const cleanup = [
         ...retiredRunners,
-        ...[...runners.values()].map((service) => service.dispose?.()),
+        workflowStopped,
+        ...[...runners.values()].map((service) =>
+          workflowStopped.finally(() => service.dispose?.()),
+        ),
       ]
       runners.clear()
-      if (runnerFactory === undefined) cleanup.push(runner?.dispose?.())
+      if (runnerFactory === undefined)
+        cleanup.push(workflowStopped.finally(() => runner?.dispose?.()))
       return Promise.allSettled(cleanup)
         .then((results) => {
           for (const result of results) {

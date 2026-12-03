@@ -172,7 +172,14 @@ export const FindingReply = z.object({
   reason: z.string().min(1),
 })
 export type FindingReply = z.infer<typeof FindingReply>
-export const ReviewStopReason = z.enum(['acceptable', 'rounds', 'tokens', 'no-progress', 'cost'])
+export const ReviewStopReason = z.enum([
+  'acceptable',
+  'rounds',
+  'tokens',
+  'no-progress',
+  'cost',
+  'workflow',
+])
 export type ReviewStopReason = z.infer<typeof ReviewStopReason>
 
 /** What the triage worker decides to do with an unclaimed task. */
@@ -301,6 +308,29 @@ export const EventBody = z.discriminatedUnion('type', [
     sessionId: z.string().nullable(),
     watcherRunId: z.string().optional(),
     watcherSource: z.string().optional(),
+  }),
+  z.object({ type: z.literal('workflow.started'), name: z.string().nullable() }),
+  z.object({
+    type: z.literal('workflow.step.started'),
+    runSeq: z.number().int(),
+    nodeId: z.string(),
+    title: z.string(),
+  }),
+  z.object({
+    type: z.literal('workflow.step.finished'),
+    stepSeq: z.number().int(),
+    outcome: z.string(),
+    message: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('workflow.finished'),
+    runSeq: z.number().int(),
+    status: z.enum(['completed', 'parked', 'failed', 'cancelled', 'interrupted']),
+  }),
+  z.object({
+    type: z.literal('workflow.intervention'),
+    phase: z.string(),
+    action: z.enum(['paused', 'resumed']),
   }),
   /**
    * The harness reported the run's session id. Appended as soon as it is known,

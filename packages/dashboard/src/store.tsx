@@ -1,13 +1,20 @@
+import type { Diagnostic } from '@amagi/core'
 import { agentLogKey, agentLogStore } from '@amagi/core/agent-log'
 import type { StoredEvent } from '@amagi/core/events'
-import type { ReadyTask, RunnerStatus } from '@amagi/core/run-service'
-import { type DashboardState, initialDashboardState, reduceBatch } from '@amagi/core/view'
+import type { ReadyTask, RunnerStatus, RunOptions } from '@amagi/core/run-service'
+import {
+  compactReplayEvent,
+  type DashboardState,
+  initialDashboardState,
+  reduceBatch,
+} from '@amagi/core/view'
 import {
   createContext,
   type ReactNode,
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -27,62 +34,62 @@ export type RepoInfo = {
   key: string
   name: string
   path: string
-  /** Whether the server's auto-queue may claim work from this repo. */
+  /** Legacy participation flag for fleet workers. Manual starts ignore it. */
   workers: boolean
-  /** Whether the server runs background pollers and watchers for this repo. */
+  /** Whether the server runs optional background watchers for this repo. */
   watchers: boolean
-  ready: { name: string; ok: boolean; detail?: string; advisory?: true }[]
+  ready: Diagnostic[] | null
 }
 
 /** Failed readiness checks: a repo with any of these cannot run work and needs the operator. */
-export function repoBlockers(repo: RepoInfo): RepoInfo['ready'] {
-  return repo.ready.filter((check) => !check.ok && check.advisory !== true)
+export function repoBlockers(repo: RepoInfo): Diagnostic[] {
+  return repo.ready?.filter((check) => !check.ok && check.advisory !== true) ?? []
 }
 
 /** Failed advisory checks: worth fixing, but the repo still claims and runs work. */
-export function repoWarnings(repo: RepoInfo): RepoInfo['ready'] {
-  return repo.ready.filter((check) => !check.ok && check.advisory === true)
+export function repoWarnings(repo: RepoInfo): Diagnostic[] {
+  return repo.ready?.filter((check) => !check.ok && check.advisory === true) ?? []
 }
 
 export type DashboardValue = {
   repos: RepoInfo[] | null
   /** Why the latest repos poll failed; the last good list stays in `repos`. */
   reposError: string | null
+  readinessFailed: boolean
   selected: string | null
-  selectRepo: (key: string) => void
+  scopedRepos: RepoInfo[]
+  selectRepo: (key: string | null) => void
   refreshRepos: () => void
   addRepo: (path: string) => Promise<RepoInfo | { error: string }>
   /**
-   * Reconnects the selected repo's event stream from the last event the client
-   * saw. The SSE connection can silently go stale (e.g. a dev proxy holding a
-   * dead upstream after a server restart), so mutations that must be reflected
-   * promptly re-sync instead of waiting for a page refresh.
+   * Reconnects a repo's live event stream after a mutation. All mode picks
+   * up the change on its next poll.
    */
-  resyncStream: () => void
+  resyncStream: (repo?: string) => void
 }
 
 const ReposContext = createContext<DashboardValue>({
   repos: null,
   reposError: null,
+  readinessFailed: false,
   selected: null,
+  scopedRepos: [],
   selectRepo: () => {},
   refreshRepos: () => {},
   addRepo: async () => ({ error: 'no provider' }),
   resyncStream: () => {},
 })
 
-const StreamContext = createContext<DashboardState>(initialDashboardState())
+type RepoSnapshot = {
+  state: DashboardState
+  readyQueue: ReadyTask[]
+  connection: StreamStatus
+  /** null until replay finishes, undefined when polling instead of streaming */
+  replayed?: number | null
+}
 
-/** The repo's unclaimed ready queue, FCFS from the tracker. */
-const ReadyQueueContext = createContext<ReadyTask[]>([])
-
-/**
- * The seq the selected repo's compact replay covered, or null until it
- * finishes. Agent log lines up to it are fetched per task; later ones stream.
- */
-const ReplayContext = createContext<{ repo: string; seq: number | null } | null>(null)
-
-const ConnectionContext = createContext<StreamStatus>('connecting')
+const SnapshotsContext = createContext<ReadonlyMap<string, RepoSnapshot>>(new Map())
+const emptyState = initialDashboardState()
 
 function readStored(): string | null {
   try {
@@ -93,26 +100,55 @@ function readStored(): string | null {
 }
 
 const reposUrl = `${apiBase}/api/repos`
-const refreshRepos = () => refreshPoll(reposUrl)
+const readinessUrl = `${reposUrl}/readiness`
+const refreshRepos = () => {
+  refreshPoll(reposUrl)
+  refreshPoll(readinessUrl)
+}
 const noTasks: ReadyTask[] = []
+const noRepos: RepoInfo[] = []
+const REPO_POLL_MS = 4000
+const EVENT_PAGE = 500
 
-/**
- * One event stream per selected repository, shared by every tab through the
- * hub (hub.ts), replayed from seq 0 without agent log lines (log views
- * backfill those per task, see useAgentLogBackfill). The reducer state is
- * scoped to the repo (the stream component is keyed by repo, so switching
- * resets it) and agent logs are namespaced by repo, so identical issue ids
- * across repos never collide in the dashboard.
- */
+/** Follow one repository live, or poll compact events per repo in All mode. */
 export function DashboardProvider({ children }: { children: ReactNode }) {
-  const [repos, setRepos] = useState<RepoInfo[] | null>(null)
+  const [registry, setRegistry] = useState<Omit<RepoInfo, 'ready'>[] | null>(null)
+  const [readiness, setReadiness] = useState<Record<string, { path: string; ready: Diagnostic[] }>>(
+    {},
+  )
   const [reposError, setReposError] = useState<string | null>(null)
-  const [selected, setSelected] = useState<string | null>(readStored)
-  const resyncStream = useCallback(() => {
-    if (selected !== null) resyncRepo(selected)
-  }, [selected])
+  const [storedKey, setStoredKey] = useState<string | null>(readStored)
+  const selected = storedKey || null
+  // Only readiness probes external services. It must not hold up the registry.
+  const readinessPoll = usePoll(registry?.length ? readinessUrl : null, 15_000)
+  const readinessFailed = readinessPoll !== undefined && !pollOk(readinessPoll)
+  useEffect(() => {
+    if (!pollOk(readinessPoll)) return
+    const checks = readinessPoll.body as typeof readiness
+    setReadiness((prev) => (JSON.stringify(prev) === JSON.stringify(checks) ? prev : checks))
+  }, [readinessPoll])
+  const repos = useMemo(
+    () =>
+      registry?.map((repo) => {
+        const checks = readiness[repo.key]
+        return { ...repo, ready: checks?.path === repo.path ? checks.ready : null }
+      }) ?? null,
+    [registry, readiness],
+  )
+  const scopedRepos = useMemo(
+    () =>
+      selected === null
+        ? (repos ?? noRepos)
+        : (repos?.filter((r) => r.key === selected) ?? noRepos),
+    [repos, selected],
+  )
+  const resyncStream = useCallback(
+    (repo = selected) => {
+      if (repo !== null) resyncRepo(repo)
+    },
+    [selected],
+  )
 
-  // Polled because a repo can break (config edited, remote changed) while the dashboard is open.
   const reposPoll = usePoll(reposUrl, 15_000)
   useEffect(() => {
     if (reposPoll === undefined) return
@@ -125,19 +161,20 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       setReposError('the server answered with an error')
       return
     }
-    const list = reposPoll.body as RepoInfo[]
+    const list = reposPoll.body as Omit<RepoInfo, 'ready'>[]
     setReposError(null)
-    // An unchanged list keeps its identity, so effects keyed on it (one `bd list` per repo) do not rerun.
-    setRepos((prev) => (JSON.stringify(prev) === JSON.stringify(list) ? prev : list))
-    setSelected((prev) =>
-      prev !== null && list.some((r) => r.key === prev) ? prev : (list[0]?.key ?? null),
+    // Keep an unchanged list stable so repo-scoped reads do not restart on every poll.
+    setRegistry((prev) => (JSON.stringify(prev) === JSON.stringify(list) ? prev : list))
+    setStoredKey((prev) =>
+      prev === '' || list.some((r) => r.key === prev) ? prev : (list[0]?.key ?? null),
     )
   }, [reposPoll])
 
-  const selectRepo = useCallback((key: string) => {
-    setSelected(key)
+  const selectRepo = useCallback((key: string | null) => {
+    const stored = key ?? ''
+    setStoredKey(stored)
     try {
-      localStorage.setItem('amagi:repo', key)
+      localStorage.setItem('amagi:repo', stored)
     } catch {
       // storage unavailable, the choice just won't persist
     }
@@ -157,22 +194,64 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
 
   return (
     <ReposContext.Provider
-      value={{ repos, reposError, selected, selectRepo, refreshRepos, addRepo, resyncStream }}
+      value={{
+        repos,
+        reposError,
+        readinessFailed,
+        selected,
+        scopedRepos,
+        selectRepo,
+        refreshRepos,
+        addRepo,
+        resyncStream,
+      }}
     >
-      {selected === null ? (
-        <StreamContext.Provider value={initialDashboardState()}>{children}</StreamContext.Provider>
-      ) : (
-        <RepoStream key={selected} repo={selected}>
-          {children}
-        </RepoStream>
-      )}
+      <RepositoryFeeds key={storedKey} repos={scopedRepos} polling={selected === null}>
+        {children}
+      </RepositoryFeeds>
     </ReposContext.Provider>
   )
 }
 
-function RepoStream({ repo, children }: { repo: string; children: ReactNode }) {
+function RepositoryFeeds({
+  repos,
+  polling,
+  children,
+}: {
+  repos: RepoInfo[]
+  polling: boolean
+  children: ReactNode
+}) {
+  const [snapshots, setSnapshots] = useState(new Map<string, RepoSnapshot>())
+  const publish = useCallback((repo: string, snapshot: RepoSnapshot | null) => {
+    setSnapshots((previous) => {
+      const next = new Map(previous)
+      if (snapshot === null) next.delete(repo)
+      else next.set(repo, snapshot)
+      return next
+    })
+  }, [])
+  return (
+    <SnapshotsContext.Provider value={snapshots}>
+      {repos.map(({ key }) => (
+        <RepoFeed key={key} repo={key} polling={polling} publish={publish} />
+      ))}
+      {children}
+    </SnapshotsContext.Provider>
+  )
+}
+
+function RepoFeed({
+  repo,
+  polling,
+  publish,
+}: {
+  repo: string
+  polling: boolean
+  publish: (repo: string, snapshot: RepoSnapshot | null) => void
+}) {
   const [state, dispatch] = useReducer(reduceBatch, undefined, initialDashboardState)
-  const queuePoll = usePoll(`${apiBase}/api/repos/${repo}/ready-queue`, 4000)
+  const queuePoll = usePoll(`${apiBase}/api/repos/${repo}/ready-queue`, REPO_POLL_MS)
   const readyQueue = pollOk(queuePoll) ? (queuePoll.body as ReadyTask[]) : noTasks
   const [connection, setConnection] = useState<StreamStatus>('connecting')
   const latestSeqRef = useRef(0)
@@ -181,6 +260,52 @@ function RepoStream({ repo, children }: { repo: string; children: ReactNode }) {
   const [replayed, setReplayed] = useState<number | null>(null)
 
   useEffect(() => {
+    publish(repo, { state, readyQueue, connection, ...(polling ? {} : { replayed }) })
+  }, [publish, repo, state, readyQueue, connection, polling, replayed])
+
+  useEffect(() => () => publish(repo, null), [publish, repo])
+
+  useEffect(() => {
+    // HTTP/1 limits concurrent SSE connections per origin. All mode polls
+    // compact event pages so feeds can't starve the dashboard's other requests.
+    if (polling) {
+      const controller = new AbortController()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let cursor = 0
+      let caughtUp = false
+      const poll = async () => {
+        const batch: StoredEvent[] = []
+        try {
+          let page: StoredEvent[]
+          do {
+            const response = await fetch(
+              `${apiBase}/api/repos/${repo}/events?compact=1&sinceSeq=${cursor}&limit=${EVENT_PAGE}`,
+              { signal: controller.signal },
+            )
+            if (!response.ok) throw new Error(`HTTP ${response.status}`)
+            page = (await response.json()) as StoredEvent[]
+            if (controller.signal.aborted) return
+            cursor = Number(response.headers.get('x-amagi-next-seq') ?? page.at(-1)?.seq ?? cursor)
+            for (const event of page) {
+              if (!notifyEvent(event, caughtUp)) batch.push(event)
+            }
+          } while (page.length === EVENT_PAGE)
+          caughtUp = true
+          setConnection('connected')
+        } catch {
+          if (!controller.signal.aborted) setConnection('reconnecting')
+        } finally {
+          if (!controller.signal.aborted && batch.length > 0) dispatch(batch)
+          if (!controller.signal.aborted) timer = setTimeout(poll, REPO_POLL_MS)
+        }
+      }
+      void poll()
+      return () => {
+        controller.abort()
+        clearTimeout(timer)
+      }
+    }
+
     agentLogStore.clear(`${repo}/`)
     forgetBackfills(repo)
     // A replay delivers tens of thousands of events back to back; one dispatch
@@ -201,20 +326,7 @@ function RepoStream({ repo, children }: { repo: string; children: ReactNode }) {
     const receive = (data: string) => {
       try {
         const parsed = JSON.parse(data) as StoredEvent
-        if (parsed.type === 'notify.idle') {
-          window.dispatchEvent(
-            new CustomEvent('amagi:idle-notification', {
-              detail: { title: parsed.title, body: parsed.body },
-            }),
-          )
-        }
-        if (parsed.type === 'notify.failed' && parsed.channel === 'libnotify') {
-          window.dispatchEvent(
-            new CustomEvent('amagi:desktop-notification-failure', {
-              detail: { title: parsed.title, body: parsed.detail },
-            }),
-          )
-        }
+        notifyEvent(parsed, true)
         if (parsed.seq <= latestSeqRef.current) return
         latestSeqRef.current = parsed.seq
         // agent.stream is the hot path: hundreds of lines/sec of assistant
@@ -273,19 +385,33 @@ function RepoStream({ repo, children }: { repo: string; children: ReactNode }) {
     return () => {
       unfollow()
       if (frame !== null) cancelAnimationFrame(frame)
-      flush()
     }
-  }, [repo])
+  }, [repo, polling])
+  return null
+}
 
-  return (
-    <ConnectionContext.Provider value={connection}>
-      <ReplayContext.Provider value={{ repo, seq: replayed }}>
-        <StreamContext.Provider value={state}>
-          <ReadyQueueContext.Provider value={readyQueue}>{children}</ReadyQueueContext.Provider>
-        </StreamContext.Provider>
-      </ReplayContext.Provider>
-    </ConnectionContext.Provider>
-  )
+function notifyEvent(event: StoredEvent, live: boolean): boolean {
+  if (event.type === 'notify.idle') {
+    if (live) {
+      window.dispatchEvent(
+        new CustomEvent('amagi:idle-notification', {
+          detail: { title: event.title, body: event.body },
+        }),
+      )
+    }
+    return true
+  }
+  if (event.type === 'notify.failed' && event.channel === 'libnotify') {
+    if (live) {
+      window.dispatchEvent(
+        new CustomEvent('amagi:desktop-notification-failure', {
+          detail: { title: event.title, body: event.detail },
+        }),
+      )
+    }
+    return true
+  }
+  return false
 }
 
 const OTHER_REPO_LOG_POLL_MS = 4000
@@ -309,9 +435,9 @@ function forgetBackfills(repo: string): void {
  * instead: everything stored so far, then the lines added since.
  */
 export function useAgentLogBackfill(repo: string, taskId: string, attempt: number): void {
-  const replay = useContext(ReplayContext)
-  const streamed = replay !== null && replay.repo === repo
-  const untilSeq = streamed ? replay.seq : Number.MAX_SAFE_INTEGER
+  const replayed = useContext(SnapshotsContext).get(repo)?.replayed
+  const streamed = replayed !== undefined
+  const untilSeq = streamed ? replayed : Number.MAX_SAFE_INTEGER
   useEffect(() => {
     if (streamed) return
     const key = agentLogKey(repo, taskId, attempt)
@@ -375,39 +501,88 @@ export function useAgentLogBackfill(repo: string, taskId: string, attempt: numbe
   }, [streamed, repo, taskId, attempt, untilSeq])
 }
 
-export function useDashboard(): DashboardValue & { state: DashboardState } {
-  return { ...useContext(ReposContext), state: useContext(StreamContext) }
+export function useDashboard(): DashboardValue {
+  return useContext(ReposContext)
+}
+
+export function useRepoSnapshots(): ReadonlyMap<string, RepoSnapshot> {
+  return useContext(SnapshotsContext)
+}
+
+export function useRepoState(repo: string | null): DashboardState {
+  const snapshots = useRepoSnapshots()
+  return repo === null ? emptyState : (snapshots.get(repo)?.state ?? emptyState)
+}
+
+/** Detail needs a live task stream even when the board is polling multiple repositories. */
+export function useTaskState(repo: string, taskId: string): DashboardState {
+  const { selected } = useDashboard()
+  const repoState = useRepoState(repo)
+  const scope = selected === repo ? null : `${repo}/${taskId}`
+  const [detail, setDetail] = useState<{ scope: string; state: DashboardState } | null>(null)
+  useEffect(() => {
+    if (scope === null) return
+    const query = new URLSearchParams({ taskId, compact: '1' })
+    const source = new EventSource(
+      `${apiBase}/api/repos/${encodeURIComponent(repo)}/stream?${query}`,
+    )
+    let cursor = 0
+    let frame: number | undefined
+    let pending: StoredEvent[] = []
+    let state = initialDashboardState()
+    const flush = () => {
+      frame = undefined
+      state = reduceBatch(state, pending)
+      pending = []
+      setDetail({ scope, state })
+    }
+    source.onmessage = ({ data }: MessageEvent<string>) => {
+      const event = JSON.parse(data) as StoredEvent
+      if (event.seq <= cursor) return
+      cursor = event.seq
+      const compact = compactReplayEvent(event)
+      if (compact !== null) {
+        pending.push(compact)
+        frame ??= requestAnimationFrame(flush)
+      }
+    }
+    return () => {
+      source.close()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    }
+  }, [scope, repo, taskId])
+  const repoSeq = repoState.byTask[taskId]?.at(-1)?.seq ?? 0
+  return detail !== null && detail.scope === scope && detail.state.latestSeq >= repoSeq
+    ? detail.state
+    : repoState
 }
 
 /** The repo's unclaimed ready queue, first-created first. */
-export function useReadyQueue(): ReadyTask[] {
-  return useContext(ReadyQueueContext)
+export function useReadyQueue(repo: string): ReadyTask[] {
+  return useRepoSnapshots().get(repo)?.readyQueue ?? noTasks
 }
+
+type RunLaunch =
+  | (Pick<RunOptions, 'harness' | 'model' | 'effort'> &
+      ({ workflow: RunOptions['workflow'] } | { workflowId: string }))
+  | { workflowId: string; inputs: Record<string, string> }
 
 export type RunnerApi = {
   status: RunnerStatus | null
-  /** Choices for the Run next picker, or null before the first fetch. */
+  /** Choices for a manual launch, or null before the first fetch. */
   options: RunOptionsInfo | null
   start: (
-    taskId?: string,
-    opts?: RunOptions,
+    taskId: string,
+    opts: RunLaunch,
   ) => Promise<{ ok: true; taskId: string } | { ok: false; error?: string }>
   stop: (taskId: string) => Promise<{ ok: boolean; error?: string }>
 }
 
-/** Per-launch overrides, matching RunBody. Omitted fields use config defaults. */
-export type RunOptions = {
-  workerId?: string
-  model?: string
-  effort?: string
-}
-
 export type RunOptionsInfo = {
-  harnesses: { name: string; workerId: string; kind: string; model?: string; effort?: string }[]
+  harnesses: { name: string; kind: RunOptions['harness'] }[]
   models: Record<string, string[]>
   efforts: Record<string, string[]>
-  /** Id of the first enabled worker, which a launch without workerId runs on. */
-  default: string | null
+  default: null
 }
 
 const RunnerContext = createContext<RunnerApi>({
@@ -418,9 +593,11 @@ const RunnerContext = createContext<RunnerApi>({
 })
 
 /** Runner availability plus launch/stop, polled so the header stays honest. */
-export function RunnerProvider({ children }: { children: ReactNode }) {
+export function RunnerProvider({ repo, children }: { repo?: string; children: ReactNode }) {
   const base = (import.meta.env.VITE_API_BASE ?? '') as string
-  const { resyncStream, selected } = useContext(ReposContext)
+  const dashboard = useContext(ReposContext)
+  const selected = repo ?? dashboard.selected
+  const optionsRepo = selected ?? dashboard.repos?.[0]?.key ?? null
   const runnerUrl = selected === null ? null : `${base}/api/repos/${selected}/runner`
   const runnerPoll = usePoll(runnerUrl, 4000)
   const status = pollOk(runnerPoll) ? (runnerPoll.body as RunnerStatus) : null
@@ -432,9 +609,9 @@ export function RunnerProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setOptions(null)
-    if (selected === null) return
+    if (optionsRepo === null) return
     let alive = true
-    fetch(`${base}/api/repos/${selected}/runner/options`)
+    fetch(`${base}/api/repos/${optionsRepo}/runner/options`)
       .then((r) => (r.ok ? (r.json() as Promise<RunOptionsInfo>) : null))
       .then((value) => {
         if (alive) setOptions(value)
@@ -445,29 +622,24 @@ export function RunnerProvider({ children }: { children: ReactNode }) {
     return () => {
       alive = false
     }
-  }, [selected])
+  }, [optionsRepo])
 
   const start = async (
-    taskId?: string,
-    opts?: RunOptions,
+    taskId: string,
+    opts: RunLaunch,
   ): Promise<{ ok: true; taskId: string } | { ok: false; error?: string }> => {
     if (selected === null) return { ok: false, error: 'select a repository first' }
     try {
       const res = await fetch(`${base}/api/repos/${selected}/runs`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          ...(taskId === undefined ? {} : { taskId }),
-          ...(opts?.workerId === undefined ? {} : { workerId: opts.workerId }),
-          ...(opts?.model === undefined ? {} : { model: opts.model }),
-          ...(opts?.effort === undefined ? {} : { effort: opts.effort }),
-        }),
+        body: JSON.stringify({ taskId, ...opts }),
       })
       refresh()
       // The launch lands in the store only after this request; if the event
       // stream is stale the new task's title/agent never arrive, so force a
       // resync instead of leaving the worker slot showing a bare task id.
-      resyncStream()
+      dashboard.resyncStream(selected)
       if (res.ok) {
         const body = (await res.json()) as { taskId?: string }
         return { ok: true, taskId: body.taskId ?? '' }
@@ -486,7 +658,7 @@ export function RunnerProvider({ children }: { children: ReactNode }) {
         method: 'POST',
       })
       refresh()
-      resyncStream()
+      dashboard.resyncStream(selected)
       if (res.ok) return { ok: true }
       const parsed = (await res.json().catch(() => null)) as { error?: string } | null
       return { ok: false, error: parsed?.error ?? `HTTP ${res.status}` }
@@ -507,7 +679,13 @@ export function useRunner(): RunnerApi {
 }
 
 export function useConnection(): StreamStatus {
-  return useContext(ConnectionContext)
+  const { scopedRepos } = useContext(ReposContext)
+  const snapshots = useRepoSnapshots()
+  const statuses = scopedRepos.map(({ key }) => snapshots.get(key)?.connection)
+  if (statuses.includes('reconnecting')) return 'reconnecting'
+  return statuses.length > 0 && statuses.every((status) => status === 'connected')
+    ? 'connected'
+    : 'connecting'
 }
 
 export type SeatState = {
@@ -523,7 +701,6 @@ export type SeatState = {
     since?: number | null
   } | null
   waiters: { repo: string; taskId: string; title: string; status: string; since: number | null }[]
-  eligible: { repo: string; taskId: string; title: string; status: string; since: number | null }[]
 }
 
 /** Global seat state is polled independently of the selected repository stream. */

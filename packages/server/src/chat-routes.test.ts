@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cacheHome, HARDCODED_MODELS, type Harness } from '@amagi/core'
+import { TaskWorkflow } from '@amagi/core/workflow'
 import type { Hono } from 'hono'
 import { createChatRoutes } from './chat-routes.ts'
 import { type TestWorkspaces, testWorkspaces } from './test-util.ts'
@@ -60,6 +61,46 @@ describe('chat model discovery', () => {
       JSON.stringify({ cachedAt: Date.now() - 48 * 60 * 60 * 1000, models }),
     )
   }
+
+  test('starts task drafts for any Task workflow', async () => {
+    const workflowPath = join(home, 'workflows.json')
+    const task = {
+      id: crypto.randomUUID(),
+      name: 'Hello Agent',
+      category: 'task',
+      workflow: TaskWorkflow.parse({
+        plan: 'Plan the change',
+        planReview: 'Review the plan',
+        implement: 'Implement the plan',
+        review: 'Review the change',
+        maxReviewRounds: 2,
+        demo: 'Demo the change',
+        pullRequest: 'Open a pull request',
+      }),
+    }
+    const chore = { ...task, id: crypto.randomUUID(), category: 'chore' }
+    writeFileSync(workflowPath, JSON.stringify([task, chore]))
+    const drafts = createChatRoutes({
+      workspaces: ws.workspaces,
+      liveTaskChats: new Map(),
+      workflowPath,
+    })
+    const request = (workflowId: string) =>
+      drafts.request('/api/repos/repo1/chat/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workflowId }),
+      })
+
+    const started = await request(task.id)
+    expect(started.status).toBe(201)
+    const { id } = await started.json()
+    expect(ws.store('repo1').chatConversation(id)).toMatchObject({
+      title: 'Hello Agent',
+      plan: { prompt: '', draft: null },
+    })
+    expect((await request(chore.id)).status).toBe(409)
+  })
 
   test('options expose curated, stale and configured models without launching any harness', async () => {
     const workspace = ws.workspaces.get('repo1')

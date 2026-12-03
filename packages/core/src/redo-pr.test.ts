@@ -178,7 +178,9 @@ const deps = (harness: Harness) => ({
 
 describe('redoPr', () => {
   test('squashes the branch under the agent message, force-pushes it and rewrites the PR', async () => {
-    await redoPr(deps(new FakeHarness(FINAL)), 'en-1')
+    const harness = new FakeHarness(FINAL)
+    await redoPr(deps(harness), 'en-1')
+    expect(harness.prompts[0]).toContain('change no files and run no checks')
 
     const log = await git(wt, ['log', '--format=%B%x00', 'origin/main..HEAD'])
     const messages = log.split('\0').filter((m) => m.trim() !== '')

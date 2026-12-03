@@ -1,5 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { sandboxProjectCommand } from './drivers/harness/sandbox.ts'
 import { CommandError, exec as defaultExec, type Exec, execOk } from './exec.ts'
 import { configHome, expandTilde, stateHome } from './paths.ts'
@@ -145,6 +152,22 @@ export async function applyRepoIdentity(
   }
   await execOk(run, ['git', 'config', 'extensions.worktreeConfig', 'true'], { cwd })
   await execOk(run, ['git', 'config', '--worktree', '--replace-all', 'include.path', file], { cwd })
+}
+
+/**
+ * Hides a worktree-root dir from git through the repo-local exclude, never the
+ * tracked .gitignore, so `git add -A` skips it. Idempotent.
+ */
+export async function excludeFromGit(run: Exec, cwd: string, dir: string): Promise<void> {
+  const path = resolve(
+    cwd,
+    (await execOk(run, ['git', 'rev-parse', '--git-path', 'info/exclude'], { cwd })).trim(),
+  )
+  const excludes = existsSync(path) ? readFileSync(path, 'utf8') : ''
+  const entry = `/${dir}/`
+  if (excludes.split('\n').includes(entry)) return
+  mkdirSync(dirname(path), { recursive: true })
+  appendFileSync(path, `${excludes === '' || excludes.endsWith('\n') ? '' : '\n'}${entry}\n`)
 }
 
 export async function branchExists(run: Exec, repoRoot: string, branch: string): Promise<boolean> {

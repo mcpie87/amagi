@@ -4,6 +4,7 @@ import {
   type UpdateTrackerTask,
   type Workspaces,
 } from '@amagi/core'
+import { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from '@amagi/core/beads-labels'
 import { Hono } from 'hono'
 import { beadsTracker, capabilityError, resolveWorkspace, valid } from './route-utils.ts'
 import {
@@ -14,8 +15,13 @@ import {
   RepoParam,
   RepoTaskIdParam,
 } from './schemas.ts'
+import type { WorkflowAutomation } from './workflow-automation.ts'
 
-export function createIssueRoutes(workspaces: Workspaces) {
+export function createIssueRoutes(
+  workspaces: Workspaces,
+  workflowAutomation: WorkflowAutomation | undefined,
+  busyChats: Set<string>,
+) {
   return new Hono()
     .get('/api/repos/:repo/issues/:id', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
@@ -61,17 +67,81 @@ export function createIssueRoutes(workspaces: Workspaces) {
         const ws = resolveWorkspace(workspaces, repo)
         const cap = capabilityError(ws.tracker, 'create')
         if (cap !== null) return c.json({ error: cap }, 501)
-        const body = c.req.valid('json')
-        const input = ws.config.difficulty.enabled
-          ? {
-              ...body,
-              difficulty: await classifyDifficulty(body.title, body.description, ws.config),
-            }
-          : body
-        const created: TrackerTask = await ws.tracker.createTask(input)
-        const beads = ws.beads
-        const issue = beads === null ? null : await beads.getIssue(created.id)
-        return c.json(issue ?? created, 201)
+        const { queue, planSessionId, ...body } = c.req.valid('json')
+        const target =
+          queue === undefined && planSessionId === undefined
+            ? null
+            : workflowAutomation?.filingTarget(repo)
+        const labels = body.labels.flatMap((label) => label.split(',').map((part) => part.trim()))
+        const conversation =
+          planSessionId === undefined ? null : ws.store.chatConversation(planSessionId)
+        const chatKey = planSessionId === undefined ? null : `${repo}/${planSessionId}`
+        if (chatKey !== null) {
+          if (busyChats.has(chatKey)) return c.json({ error: 'The plan session is busy.' }, 409)
+          if (!conversation?.plan || conversation.plan.tracker !== ws.tracker.kind) {
+            return c.json({ error: 'Plan session unavailable for this tracker.' }, 409)
+          }
+          if (conversation.plan.issueId !== undefined) {
+            return c.json(
+              { error: `This plan session already filed ${conversation.plan.issueId}.` },
+              409,
+            )
+          }
+          if (conversation.plan.draft === null) {
+            return c.json({ error: 'The plan session has no issue draft to file.' }, 409)
+          }
+          if (queue != null || (target && labels.includes(target.label))) {
+            return c.json({ error: 'Plan sessions can file issues without queueing only.' }, 409)
+          }
+        }
+        if (queue === null && target && labels.includes(target.label)) {
+          return c.json({ error: `Remove ${target.label} or choose File and queue.` }, 409)
+        }
+        let workflowInputs: Record<string, string> | undefined
+        if (queue != null) {
+          if (
+            ws.tracker.kind !== 'beads' ||
+            !target ||
+            target.workflowId !== queue.workflowId ||
+            target.label !== queue.label ||
+            target.inputs.length !== Object.keys(queue.inputs).length ||
+            target.inputs.some((name) => !Object.hasOwn(queue.inputs, name) || !queue.inputs[name])
+          ) {
+            return c.json(
+              { error: 'Review the trigger and its required inputs before queueing.' },
+              409,
+            )
+          }
+          if (labels.includes(HUMAN_ONLY_LABEL) || labels.includes(PROPOSED_LABEL)) {
+            return c.json({ error: 'Issues labeled human or proposed cannot be queued.' }, 409)
+          }
+          if (!labels.includes(target.label)) body.labels.push(target.label)
+          if (target.inputs.length > 0) workflowInputs = queue.inputs
+        }
+        if (chatKey !== null) busyChats.add(chatKey)
+        try {
+          const difficulty = ws.config.difficulty.enabled
+            ? await classifyDifficulty(body.title, body.description, ws.config)
+            : undefined
+          const input = {
+            ...body,
+            ...(difficulty === undefined ? {} : { difficulty }),
+            ...(workflowInputs === undefined ? {} : { workflowInputs }),
+          }
+          const created: TrackerTask = await ws.tracker.createTask(input)
+          if (conversation?.plan !== undefined) {
+            ws.store.saveChatConversation({
+              ...conversation,
+              plan: { ...conversation.plan, draft: null, issueId: created.id },
+            })
+            return c.json(created, 201)
+          }
+          const beads = ws.beads
+          const issue = beads === null ? null : await beads.getIssue(created.id)
+          return c.json(issue ?? created, 201)
+        } finally {
+          if (chatKey !== null) busyChats.delete(chatKey)
+        }
       },
     )
     .patch(

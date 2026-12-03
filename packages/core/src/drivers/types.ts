@@ -24,6 +24,9 @@ export type TrackerTask = {
   externalRef?: string | null
   /** Difficulty level assigned at creation (e.g. low/medium/high); absent when the tracker did not classify it. */
   difficulty?: string | null
+  /** Paths, relative to the main checkout, copied into the task's attachments when a run starts. */
+  attachments?: string[]
+  workflowInputs?: Record<string, string>
 }
 
 /** Opaque handle to whatever the tracker uses to block an issue on a human. */
@@ -65,6 +68,7 @@ export type CreateTrackerTask = {
   parent: string | null
   /** Difficulty level stamped at creation; trackers that cannot store it ignore it. */
   difficulty?: string | null
+  workflowInputs?: Record<string, string>
 }
 
 export type UpdateTrackerTask = Partial<{
@@ -96,6 +100,7 @@ export interface Tracker {
   readonly kind: string
   readonly capabilities: TrackerCapabilities
 
+  /** Pass 0 for all ready tasks. */
   ready(limit?: number): Promise<TrackerTask[]>
   /** Atomically take the next ready task, or null when the queue is empty. */
   claim(id?: string): Promise<TrackerTask | null>

@@ -1,5 +1,6 @@
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from 'react'
 import { apiBase } from '../api.ts'
+import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { useRunner } from '../store.tsx'
 import { ProcessCapSettings, SeatsSettings } from './seats-settings.tsx'
 import { card, secondary, send, Toggle } from './settings-ui.tsx'
@@ -543,6 +544,7 @@ function WorkerCard({
   onEdit: () => void
   onChanged: () => void
 }) {
+  const { confirm } = useAlertDialog()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -563,8 +565,16 @@ function WorkerCard({
     onChanged()
   }
 
-  const remove = () => {
-    if (window.confirm(`Delete worker ${worker.name}?`)) void act('DELETE')
+  const remove = async () => {
+    if (
+      await confirm({
+        title: `Delete worker ${worker.name}?`,
+        description: 'This removes the worker from the repository configuration.',
+        action: 'Delete worker',
+        destructive: true,
+      })
+    )
+      await act('DELETE')
   }
 
   return (
@@ -597,7 +607,7 @@ function WorkerCard({
           <Toggle
             on={worker.enabled}
             label="Enabled"
-            title="Persisted across restarts. A disabled worker refuses every dispatch, manual included."
+            title="Saved with this fleet profile. Manual workflow launches do not use workers."
             disabled={busy}
             onClick={() => void act('PATCH', { enabled: !worker.enabled })}
           />

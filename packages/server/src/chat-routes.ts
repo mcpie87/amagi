@@ -18,17 +18,39 @@ import {
 } from '@amagi/core'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
-import { resolveWorkspace, valid } from './route-utils.ts'
+import * as z from 'zod'
+import { capabilityError, resolveWorkspace, valid } from './route-utils.ts'
 import {
   ChatConversationBody,
   ChatPageBody,
+  IssueCreateBody,
   RepoChatIdParam,
   RepoHarnessParam,
   RepoParam,
 } from './schemas.ts'
+import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
 
 const SYSTEM_PROMPT =
   'You are a helpful assistant chatting about the selected repository. You may inspect its files, but do not modify files or run commands that change repository state. Answer directly and use Markdown when it helps.'
+
+const TaskDraftBody = z.strictObject({ workflowId: z.uuid() })
+const IssueDraft = IssueCreateBody.pick({ title: true }).extend({
+  description: z.string().trim().min(1),
+})
+const PLAN_PROMPT = `Help the operator turn their idea into a task for the issue tracker. Inspect the repository as needed and ask focused questions when scope or acceptance is unclear. Do not file an issue or implement the task. When the draft is ready or revised, end your reply with a fenced \`json\` block containing only {"title":"Short task title","description":"Markdown task spec with acceptance criteria"}.`
+
+function planDraft(reply: string): z.infer<typeof IssueDraft> | null {
+  const text = reply.trimEnd()
+  const start = text.lastIndexOf('\n```json') + 1
+  const block = text.slice(start).match(/^```json[ \t]*\r?\n([\s\S]*)\r?\n```$/)
+  if (!block?.[1]) return null
+  try {
+    const parsed = IssueDraft.safeParse(JSON.parse(block[1]))
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
+}
 
 type ChatHarnessConfig = Parameters<typeof makeHarness>[0]
 const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp'] as const
@@ -36,6 +58,8 @@ const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp'] as const
 export type ChatRouteDeps = {
   workspaces: Workspaces
   harnessFor?: (ws: Workspace, config: ChatHarnessConfig) => Harness
+  busy?: Set<string>
+  workflowPath?: string
   /** Kill switches for chat agents running in a task worktree, keyed by taskChatKey. */
   liveTaskChats: Map<string, () => Promise<void>>
 }
@@ -68,10 +92,41 @@ function chatEfforts(config: ChatHarnessConfig): string[] {
   ]
 }
 
-export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: ChatRouteDeps) {
-  const busy = new Set<string>()
-
+export function createChatRoutes({
+  workspaces,
+  harnessFor,
+  busy = new Set<string>(),
+  liveTaskChats,
+  workflowPath = workflowLibraryPath(),
+}: ChatRouteDeps) {
   return new Hono()
+    .post(
+      '/api/repos/:repo/chat/plan',
+      valid('param', RepoParam),
+      valid('json', TaskDraftBody),
+      (c) => {
+        const ws = resolveWorkspace(workspaces, c.req.valid('param').repo)
+        const { workflowId } = c.req.valid('json')
+        const saved = readWorkflowLibrary(workflowPath).find(({ id }) => id === workflowId)
+        if (saved === undefined) return c.json({ error: 'Saved workflow not found' }, 404)
+        if (saved.category !== 'task') {
+          return c.json({ error: 'Only Task workflows can start drafts' }, 409)
+        }
+        const capability = capabilityError(ws.tracker, 'create')
+        if (capability !== null) return c.json({ error: capability }, 501)
+        const { kind, model, effort } = ws.config.harness.implement
+        const conversation = ws.store.createChatConversation({
+          id: crypto.randomUUID(),
+          title: saved.name,
+          harness: kind,
+          model: model ?? '',
+          effort: effort ?? '',
+          messages: [],
+          plan: { prompt: '', tracker: ws.tracker.kind, draft: null },
+        })
+        return c.json({ id: conversation.id }, 201)
+      },
+    )
     .get('/api/repos/:repo/chat/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
@@ -163,6 +218,13 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
         ) {
           return c.json({ error: 'the harness cannot change after a conversation starts' }, 409)
         }
+        const plan = previous?.plan
+        if (plan?.issueId !== undefined) {
+          return c.json({ error: `This plan session already filed ${plan.issueId}.` }, 409)
+        }
+        if (plan !== undefined && body.taskId !== undefined) {
+          return c.json({ error: 'A plan session cannot be attached to a task' }, 409)
+        }
         const taskId = body.taskId ?? previous?.taskId
         const sessionId = body.sessionId ?? previous?.sessionId
         const customModel = body.customModel ?? previous?.customModel
@@ -230,6 +292,7 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
           ...(customModel === undefined ? {} : { customModel }),
           ...(taskId === undefined ? {} : { taskId }),
           ...(sessionId === undefined ? {} : { sessionId }),
+          ...(plan === undefined ? {} : { plan: { ...plan, draft: null } }),
           messages: [...priorMessages, userMessage, assistantMessage],
           updatedAt: previous?.updatedAt ?? Date.now(),
         }
@@ -237,6 +300,7 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
         return streamSSE(c, async (stream) => {
           let proc: ReturnType<Harness['start']> | undefined
           let reply = ''
+          let draft: z.infer<typeof IssueDraft> | null = null
           let finalSessionId = sessionId
           stream.onAbort(() => {
             if (proc !== undefined) void proc.kill()
@@ -257,7 +321,10 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
                 priorMessages.slice(-50).map(({ role, content }) => ({ role, content })),
                 body.message,
               ),
-              systemPrompt: SYSTEM_PROMPT,
+              systemPrompt:
+                plan === undefined
+                  ? SYSTEM_PROMPT
+                  : `${SYSTEM_PROMPT}\n\n${plan.prompt ? `${plan.prompt}\n\n` : ''}${PLAN_PROMPT}`,
               permissions: 'read-only',
             }
             if (taskId !== undefined) {
@@ -277,7 +344,6 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
                 taskId,
               )
               if (!hold.ok) throw new Error(hold.error)
-              const { format, lint, test, commands } = ws.config.checks
               const runState = runStateDir(taskId)
               mkdirSync(runState, { recursive: true })
               opts = {
@@ -296,9 +362,6 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
                   worktree: hold.cwd,
                   branch: hold.branch,
                   baseBranch: ws.config.repo.baseBranch,
-                  checks: [format, lint, test, ...commands].filter(
-                    (command): command is string => command !== null && command !== '',
-                  ),
                   prUrl: hold.prUrl,
                 }),
                 permissions: config.permissions,
@@ -324,12 +387,14 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
             const outcome = await proc.done
             finalSessionId = outcome.sessionId ?? finalSessionId
             if (!stream.aborted) {
+              if (plan !== undefined && outcome.ok) draft = planDraft(reply)
               await stream.writeSSE({
                 event: 'done',
                 data: JSON.stringify({
                   ok: outcome.ok,
                   error: outcome.ok ? undefined : (outcome.summary ?? outcome.stderr),
                   sessionId: outcome.sessionId,
+                  ...(plan === undefined ? {} : { draft }),
                 }),
               })
             }
@@ -345,6 +410,7 @@ export function createChatRoutes({ workspaces, harnessFor, liveTaskChats }: Chat
             ws.store.saveChatConversation({
               ...conversation,
               ...(finalSessionId === undefined ? {} : { sessionId: finalSessionId }),
+              ...(plan === undefined ? {} : { plan: { ...plan, draft } }),
               messages: conversation.messages.map((message) =>
                 message.id === assistantMessage.id ? { ...message, content: reply } : message,
               ),

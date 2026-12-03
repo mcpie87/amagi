@@ -1,7 +1,7 @@
 /**
  * The config keys the dashboard edits through the generic settings route, with
- * where each one is written. Keys with their own routes (checks format/lint/test,
- * autoQueue, autoRebase, notify ntfy/desktopFailureAlerts, review enabled/maxRounds,
+ * where each one is written. Keys with their own routes (autoRebase,
+ * notify ntfy/desktopFailureAlerts, review enabled/maxRounds,
  * forge kind/remote, epicClose, workers, seats, profiles, watcher harnesses) are
  * not listed here.
  */
@@ -29,15 +29,11 @@ export const EDITABLE_SETTINGS = [
   { path: 'services.ports', layer: 'repo' },
   { path: 'tracker.kind', layer: 'repo', idleOnly: true, restart: true },
   { path: 'forge.agentHandle', layer: 'repo' },
-  { path: 'checks.commands', layer: 'repo' },
-  { path: 'checks.before', layer: 'repo' },
-  { path: 'checks.timeoutSec', layer: 'repo' },
   { path: 'review.harness', layer: 'repo' },
   { path: 'review.threshold', layer: 'repo' },
   { path: 'review.finalPass', layer: 'repo' },
   { path: 'review.maxTokens', layer: 'repo' },
   { path: 'review.lenses', layer: 'repo' },
-  { path: 'loop.maxCheckRounds', layer: 'repo' },
   { path: 'loop.mentionWatchIntervalSec', layer: 'repo', restart: true },
   { path: 'loop.prCheckIntervalSec', layer: 'repo', restart: true },
   { path: 'loop.stallWatchIntervalSec', layer: 'repo', restart: true },
@@ -49,7 +45,6 @@ export const EDITABLE_SETTINGS = [
   { path: 'loop.doomEnabled', layer: 'repo' },
   { path: 'loop.doomToolWindowSec', layer: 'repo' },
   { path: 'loop.doomToolRepeat', layer: 'repo' },
-  { path: 'loop.doomCheckRounds', layer: 'repo' },
   { path: 'loop.doomDiffWindowSec', layer: 'repo' },
   { path: 'loop.questionTimeoutSec', layer: 'repo' },
   { path: 'loop.questionParkTimeoutSec', layer: 'repo' },
@@ -60,10 +55,8 @@ export const EDITABLE_SETTINGS = [
   { path: 'loop.contextMaxTokens', layer: 'repo' },
   { path: 'loop.contextMaxRestarts', layer: 'repo' },
   { path: 'loop.contextOverrides', layer: 'repo' },
-  { path: 'loop.autoQueueIdleSec', layer: 'repo' },
   { path: 'loop.maxRunMinutes', layer: 'repo' },
   { path: 'loop.maxCostUsd', layer: 'repo' },
-  { path: 'notify.idle', layer: 'repo' },
   { path: 'notify.desktop', layer: 'repo' },
   { path: 'watchers.mention.allowedAuthors', layer: 'global' },
   { path: 'watchers.beadsGc.enabled', layer: 'global' },

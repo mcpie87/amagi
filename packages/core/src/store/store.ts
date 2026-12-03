@@ -183,6 +183,12 @@ export type ChatConversation = {
   messages: { id: string; role: 'user' | 'assistant'; content: string }[]
   taskId?: string
   sessionId?: string
+  plan?: {
+    prompt: string
+    tracker: string
+    draft: { title: string; description: string } | null
+    issueId?: string
+  }
   updatedAt: number
 }
 

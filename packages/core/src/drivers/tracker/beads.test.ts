@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { readFile } from 'node:fs/promises'
 import type { Exec, ExecResult } from '../../exec.ts'
 import { BeadsTracker, gateTitle, HUMAN_ONLY_LABEL, PROPOSED_LABEL } from './beads.ts'
 
@@ -555,7 +556,7 @@ describe('BeadsTracker', () => {
     const call = calls[0]
     expect(call?.slice(0, 2)).toEqual(['bd', 'create'])
     expect(call).toContain('--title')
-    expect(call).toContain('--description')
+    expect(call).toContain('--stdin')
     expect(call).toContain('--acceptance')
     expect(call).toContain('--priority')
     expect(call).toContain('P1')
@@ -581,6 +582,35 @@ describe('BeadsTracker', () => {
     })
     const call = calls[0]
     expect(call?.[call.indexOf('--metadata') + 1]).toBe('{"difficulty":"high"}')
+  })
+
+  test('creates an issue with its routing label, difficulty, and full workflow inputs', async () => {
+    const workflowInputs = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`VALUE_${i}`, 'é'.repeat(8192)]),
+    )
+    const description = 'A description\nwith two lines.'
+    const exec: Exec = async (args, opts) => {
+      expect(args.slice(0, 2)).toEqual(['bd', 'create'])
+      expect(args[args.indexOf('--labels') + 1]).toBe('amagi:release')
+      expect(opts?.stdin).toBe(description)
+      const metadataArg = args[args.indexOf('--metadata') + 1] ?? ''
+      expect(metadataArg.startsWith('@')).toBe(true)
+      const metadata = JSON.parse(await readFile(metadataArg.slice(1), 'utf8'))
+      expect(metadata).toEqual({ difficulty: 'high', workflowInputs })
+      return ok(JSON.stringify({ id: 'tst-queued', title: 'Release', metadata }))
+    }
+    const task = await new BeadsTracker({ cwd: '/repo', exec }).createTask({
+      title: 'Release',
+      description,
+      acceptanceCriteria: null,
+      priority: null,
+      labels: ['amagi:release'],
+      dependencies: [],
+      parent: null,
+      difficulty: 'high',
+      workflowInputs,
+    })
+    expect(task.workflowInputs).toEqual(workflowInputs)
   })
 
   test('create omits unset fields instead of passing empties', async () => {

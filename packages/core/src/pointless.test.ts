@@ -13,8 +13,7 @@ import { Store } from './store/store.ts'
 
 type Call = readonly string[]
 
-const config = (): Config =>
-  Config.parse({ repo: { baseBranch: 'main', worktreeRoot: '/wt' }, checks: { commands: [] } })
+const config = (): Config => Config.parse({ repo: { baseBranch: 'main', worktreeRoot: '/wt' } })
 
 const pr = (over: Partial<PrInfo> = {}): PrInfo => ({
   number: 7,

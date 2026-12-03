@@ -1,8 +1,7 @@
 import { PROPOSED_LABEL } from '@amagi/core/beads-labels'
 import { errMsg } from '@amagi/core/errors'
-import { useNavigate } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { apiBase } from '../api.ts'
+import { apiBase, getTrackerList } from '../api.ts'
 import { Markdown } from '../markdown.tsx'
 import type { RepoInfo } from '../store.tsx'
 import type { Issue } from './issue-model.ts'
@@ -13,14 +12,13 @@ export function ProposalsInbox({
   repos,
   refresh,
   onChanged,
-  selectRepo,
+  openTask,
 }: {
   repos: RepoInfo[]
   refresh: number
   onChanged: () => void
-  selectRepo: (key: string) => void
+  openTask: (repo: string, taskId: string) => void
 }) {
-  const navigate = useNavigate()
   const [proposals, setProposals] = useState<Proposal[]>([])
   const [error, setError] = useState<string | null>(null)
 
@@ -29,17 +27,16 @@ export function ProposalsInbox({
     let active = true
     setError(null)
     // A repo whose config does not load already reports it in its readiness checks.
-    const loadable = repos.filter((repo) =>
-      repo.ready.every((check) => check.name !== 'config' || check.ok),
+    const loadable = repos.filter(
+      (repo) => repo.ready?.every((check) => check.name !== 'config' || check.ok) ?? true,
     )
     void Promise.allSettled(
       loadable.map(async (repo) => {
-        const response = await fetch(`${apiBase}/api/repos/${repo.key}/issues`)
-        if (!response.ok)
-          throw new Error(
-            `${repo.name}: ${(await response.json()).error ?? `HTTP ${response.status}`}`,
-          )
-        const issues = (await response.json()) as Issue[]
+        const issues = await getTrackerList<Issue>(`/api/repos/${repo.key}/issues`).catch(
+          (err: unknown) => {
+            throw new Error(`${repo.name}: ${errMsg(err)}`)
+          },
+        )
         return issues
           .filter((issue) => issue.status !== 'closed' && issue.labels.includes(PROPOSED_LABEL))
           .map((issue) => ({ ...issue, repo }))
@@ -94,8 +91,7 @@ export function ProposalsInbox({
               onSourceTask={() => {
                 const sourceTask = proposal.description.match(/^Source task: (.+)$/m)?.[1]
                 if (sourceTask === undefined) return
-                selectRepo(proposal.repo.key)
-                void navigate({ to: '/tasks', search: { issue: sourceTask } })
+                openTask(proposal.repo.key, sourceTask)
               }}
             />
           ))}

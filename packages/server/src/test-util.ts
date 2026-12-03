@@ -28,7 +28,7 @@ export type TestWorkspacesOptions = {
 /**
  * A Workspaces backed by a throwaway registry file and in-memory stores, so
  * server tests exercise the real repo resolution path without touching disk
- * state or real databases. Each entry declares the required project checks.
+ * state or real databases.
  */
 export function testWorkspaces(keys: string[], opts: TestWorkspacesOptions = {}): TestWorkspaces {
   const dir = mkdtempSync(join(tmpdir(), 'amagi-test-'))
@@ -37,10 +37,7 @@ export function testWorkspaces(keys: string[], opts: TestWorkspacesOptions = {})
   for (const key of keys) {
     const configDir = join(dir, key, '.amagi')
     mkdirSync(configDir, { recursive: true })
-    writeFileSync(
-      join(configDir, 'config.toml'),
-      '[checks]\nformat = "true"\nlint = "true"\ntest = "true"\n',
-    )
+    writeFileSync(join(configDir, 'config.toml'), '')
   }
   saveRegistry(
     keys.map((key) => ({

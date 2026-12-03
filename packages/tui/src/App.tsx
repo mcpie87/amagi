@@ -251,7 +251,6 @@ function OverviewScreen({
         ) : (
           <Text>
             {runner.available ? 'available' : 'busy'} · {runner.busySeats}/{runner.totalSeats} seats
-            {' · '}auto-queue {runner.autoQueue ? 'on' : 'off'}
           </Text>
         )}
         {resources.processes > 0 && (

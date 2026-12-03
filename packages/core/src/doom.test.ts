@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { checkFailureSignature, detectDoom, toolSignature } from './doom.ts'
+import { detectDoom, toolSignature } from './doom.ts'
 import type { StoredEvent } from './events.ts'
 
 const now = 1_700_000_000_000
-const OPTS = { toolWindowMs: 600_000, toolRepeat: 3, checkRounds: 3 }
+const OPTS = { toolWindowMs: 600_000, toolRepeat: 3 }
 
 const stream = (
   events: Array<{ kind: 'tool_use'; name: string; input: unknown } | { kind: 'text' }>,
@@ -17,15 +17,6 @@ const stream = (
     role: 'implement',
     event: e.kind === 'tool_use' ? e : { kind: 'text', text: 'hi' },
   })) as StoredEvent[]
-
-const checks = (results: Array<[command: string, exitCode: number]>, ts = now): StoredEvent => ({
-  seq: 1,
-  ts,
-  taskId: 'bd-1',
-  type: 'checks.finished',
-  ok: results.every(([, c]) => c === 0),
-  results: results.map(([command, exitCode]) => ({ command, exitCode, output: '' })),
-})
 
 describe('toolSignature', () => {
   test('keys on the primary operand, collapsing whitespace', () => {
@@ -43,25 +34,6 @@ describe('toolSignature', () => {
   test('rejects calls with no comparable operand', () => {
     expect(toolSignature('Task', { description: 'think' })).toBeNull()
     expect(toolSignature('Bash', {})).toBeNull()
-  })
-})
-
-describe('checkFailureSignature', () => {
-  test('is null when everything passes', () => {
-    expect(checkFailureSignature([{ command: 'just check', exitCode: 0, output: '' }])).toBeNull()
-  })
-
-  test('joins failing commands with their exit code, order independent', () => {
-    const a = checkFailureSignature([
-      { command: 'just lint', exitCode: 1, output: '' },
-      { command: 'bun test', exitCode: 2, output: '' },
-    ])
-    const b = checkFailureSignature([
-      { command: 'bun test', exitCode: 2, output: '' },
-      { command: 'just lint', exitCode: 1, output: '' },
-    ])
-    expect(a).toBe('bun test:2 | just lint:1')
-    expect(b).toBe(a)
   })
 })
 
@@ -110,36 +82,6 @@ describe('detectDoom', () => {
       { kind: 'tool_use', name: 'Bash', input: { command: 'bun test' } },
       { kind: 'tool_use', name: 'Bash', input: { command: 'bun test' } },
     ]).map((e) => ({ ...e, role: 'chat' }) as StoredEvent)
-    expect(detectDoom(events, now, OPTS)).toBeNull()
-  })
-
-  test('consecutive check rounds with the same failure signature trip the guard', () => {
-    const events = [
-      checks([['just check', 1]]),
-      checks([['just check', 1]]),
-      checks([['just check', 1]]),
-    ]
-    expect(detectDoom(events, now, OPTS)).toMatchObject({
-      kind: 'check_repeat',
-      detail: expect.stringContaining('just check:1'),
-    })
-  })
-
-  test('a passing round resets the check streak', () => {
-    const events = [
-      checks([['just check', 1]]),
-      checks([['just check', 0]]),
-      checks([['just check', 1]]),
-    ]
-    expect(detectDoom(events, now, OPTS)).toBeNull()
-  })
-
-  test('a different failure signature resets the check streak', () => {
-    const events = [
-      checks([['just check', 1]]),
-      checks([['bun test', 1]]),
-      checks([['bun test', 1]]),
-    ]
     expect(detectDoom(events, now, OPTS)).toBeNull()
   })
 

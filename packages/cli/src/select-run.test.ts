@@ -1,26 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Config } from '@amagi/core'
-import {
-  harnessChoices,
-  type Picker,
-  pickRunSelection,
-  pickWorkerSelection,
-  usageCounts,
-  workerChoices,
-} from './select-run.ts'
-
-const started = (seq: number, harness: string, model: string | null = null) => ({
-  seq,
-  ts: seq,
-  taskId: `am-${seq}`,
-  type: 'agent.started' as const,
-  role: 'implement' as const,
-  harness,
-  model,
-  effort: null,
-  cwd: '.',
-  resumed: false,
-})
+import { harnessChoices, type Picker, pickRunSelection } from './select-run.ts'
 
 const config = (over: Record<string, unknown> = {}) => Config.parse({ harness: { ...over } })
 
@@ -53,37 +33,6 @@ describe('harnessChoices', () => {
       kind: 'opencode',
       bin: 'opencode-unconfined',
       permissions: 'bypass',
-    })
-  })
-
-  test('sorts harness kinds by how often they were used', () => {
-    const counts = usageCounts([
-      started(1, 'claude', 'sonnet'),
-      started(2, 'claude', 'sonnet'),
-      started(3, 'opencode', 'local/x'),
-    ])
-    const labels = harnessChoices(config(), counts).map((o) => o.label)
-    expect(labels).toEqual(['claude', 'opencode', 'codex', 'omp'])
-  })
-
-  test('sorts the fallback kinds by usage, ties keep insertion order', () => {
-    const counts = usageCounts([started(1, 'codex'), started(2, 'codex'), started(3, 'claude')])
-    const labels = harnessChoices(config(), counts).map((o) => o.label)
-    expect(labels).toEqual(['codex', 'claude', 'opencode', 'omp'])
-  })
-})
-
-describe('usageCounts', () => {
-  test('counts started runs per harness kind and model', () => {
-    const counts = usageCounts([
-      started(1, 'claude', 'sonnet'),
-      started(2, 'claude', 'sonnet'),
-      started(3, 'codex', 'gpt-5.1-codex'),
-      started(4, 'opencode'),
-    ])
-    expect(counts).toEqual({
-      harness: { claude: 2, codex: 1, opencode: 1 },
-      model: { sonnet: 2, 'gpt-5.1-codex': 1 },
     })
   })
 })
@@ -166,31 +115,6 @@ describe('pickRunSelection', () => {
     expect(harness.model).toBe('local/deepseek-ai/DeepSeek-V4-Flash-0731')
   })
 
-  test('interactive: model options are sorted by how often each was used', async () => {
-    let modelLabels: string[] = []
-    const picker: Picker = {
-      select: async (title, options) => {
-        if (title === 'Which harness?') {
-          return options.find((o) => o.label === 'claude')?.value ?? null
-        }
-        if (title === 'Which model?') {
-          modelLabels = options.map((o) => o.label)
-          return null
-        }
-        return null
-      },
-      input: async () => null,
-    }
-    const counts = usageCounts([
-      started(1, 'claude', 'sonnet'),
-      started(2, 'claude', 'sonnet'),
-      started(3, 'claude', 'sonnet'),
-      started(4, 'claude', 'opus'),
-    ])
-    await pickRunSelection(config(), {}, picker, async () => ['opus', 'haiku', 'sonnet'], counts)
-    expect(modelLabels).toEqual(['sonnet', 'opus', 'haiku', '(custom model)'])
-  })
-
   test('interactive: cancelling the harness pick falls back to the configured default', async () => {
     const picker = scripted([null])
     const { harness } = await pickRunSelection(config(), {}, picker, listModels)
@@ -243,81 +167,5 @@ describe('pickRunSelection', () => {
     const { harness } = await pickRunSelection(config(), { effort: 'xhigh' }, null, listModels)
     expect(harness.kind).toBe('claude')
     expect(harness.effort).toBe('xhigh')
-  })
-})
-
-describe('pickWorkerSelection', () => {
-  const fleetConfig = () =>
-    Config.parse({
-      worker: [
-        {
-          id: 'primary',
-          name: 'Primary',
-          kind: 'opencode',
-          model: 'local/default',
-          seat: 'shared-seat',
-          enabled: true,
-        },
-        { id: 'off', name: 'Off', kind: 'claude', enabled: false },
-      ],
-      harness: {
-        implement: { kind: 'opencode', bin: 'opencode-unconfined', permissions: 'bypass' },
-      },
-    })
-
-  test('lists enabled workers with profile and seat, including off workers', () => {
-    const choices = workerChoices(fleetConfig())
-    expect(choices).toHaveLength(1)
-    expect(choices[0]?.label).toContain('Primary [primary]')
-    expect(choices[0]?.label).toContain('opencode')
-    expect(choices[0]?.label).toContain('model local/default')
-    expect(choices[0]?.label).toContain('seat shared-seat')
-  })
-
-  test('interactive selection uses the worker profile and preserves its configured harness bin', async () => {
-    const config = fleetConfig()
-    const label = workerChoices(config)[0]?.label ?? ''
-    const selection = await pickWorkerSelection(config, {}, scripted([label]))
-    expect(selection.worker.id).toBe('primary')
-    expect(selection.harness).toMatchObject({
-      kind: 'opencode',
-      model: 'local/default',
-      seat: 'shared-seat',
-      bin: 'opencode-unconfined',
-      permissions: 'bypass',
-    })
-    expect(selection.interactive).toBe(true)
-  })
-
-  test('--worker selects non-interactively and overrides only the run', async () => {
-    const config = fleetConfig()
-    const selection = await pickWorkerSelection(
-      config,
-      { worker: 'primary', harness: 'claude', model: 'opus', effort: 'high' },
-      null,
-    )
-    expect(selection.harness).toMatchObject({
-      kind: 'claude',
-      model: 'opus',
-      effort: 'high',
-      seat: 'shared-seat',
-    })
-    expect(config.worker[0]).toMatchObject({ kind: 'opencode', model: 'local/default' })
-    expect(selection.interactive).toBe(false)
-  })
-
-  test('unknown and disabled worker ids fail clearly', async () => {
-    await expect(pickWorkerSelection(fleetConfig(), { worker: 'missing' }, null)).rejects.toThrow(
-      'unknown worker "missing"',
-    )
-    await expect(pickWorkerSelection(fleetConfig(), { worker: 'off' }, null)).rejects.toThrow(
-      'worker "off" is disabled',
-    )
-  })
-
-  test('requires a worker id when there is no terminal', async () => {
-    await expect(pickWorkerSelection(fleetConfig(), {}, null)).rejects.toThrow(
-      'amagi run needs a terminal or --worker <id>',
-    )
   })
 })

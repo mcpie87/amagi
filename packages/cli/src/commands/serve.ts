@@ -6,7 +6,6 @@ import {
   killDescendantsSync,
   loadGlobalConfig,
   loadRegistry,
-  makeHarness,
   makeNotifiers,
   migrateFleet,
   operatorSessionPath,
@@ -15,7 +14,7 @@ import {
   requestTimingsPath,
   Workspaces,
 } from '@amagi/core'
-import { portInUse, serve, streamClientCount } from '@amagi/server'
+import { portInUse, serve } from '@amagi/server'
 import { defineCommand } from 'citty'
 import { bold, dim } from '../format.ts'
 
@@ -82,6 +81,7 @@ export const serveCommand = defineCommand({
       host: config.server.host,
       port: config.server.port,
       staticDir: join(dashboardDir, 'dist'),
+      workflowTriggers: true,
       timingsPath: requestTimingsPath(),
       onRunnerUnavailable: (repo, detail) => {
         // No repo config loads here, so the global channels carry the alert.
@@ -95,39 +95,27 @@ export const serveCommand = defineCommand({
         return new RunService({
           store: ws.store,
           tracker: ws.tracker,
-          harness: makeHarness(ws.config.harness.implement),
           config: ws.config,
           repoRoot: ws.root,
           repoName: ws.name,
-          readiness: () => workspaces.readiness(ws.key),
-          autoQueue:
-            ws.config.loop.autoQueue &&
-            (workspaces.list().find((entry) => entry.key === ws.key)?.workers ?? false),
-          seats,
-          onQueueDrained: async () => {
-            const title = 'Queue is idle'
-            const body = `No more tasks can be claimed in ${ws.name}`
-            if (streamClientCount(ws.store) > 0) {
-              ws.store.append(null, { type: 'notify.idle', title, body })
-            }
-            if (ws.config.notify.idle) {
-              for (const notifier of makeNotifiers(ws.config)) {
-                try {
-                  await notifier.notify(title, body)
-                } catch (err) {
-                  console.warn(`notify ${notifier.kind}: ${String(err)}`)
-                }
-                ws.store.append(null, { type: 'notify.sent', channel: notifier.kind, title })
-              }
-            }
+          readiness: async (implement) => {
+            const checks = await workspaces.readiness(ws.key)
+            const bin = [implement.bin ?? implement.kind].flat()[0] ?? implement.kind
+            const executable = Bun.which(bin)
+            return [
+              ...checks.filter((check) => !check.name.startsWith('harness ')),
+              {
+                name: `harness ${bin}`,
+                ok: executable !== null,
+                detail: executable ?? `${bin} not on PATH`,
+              },
+            ]
           },
+          seats,
           onTaskFinished: async ({ task }) => {
             if (task.state !== 'pr_open' || task.prUrl === null) return
-            const needsHuman =
-              task.reviewStopReason !== null && task.reviewStopReason !== 'acceptable'
-            const title = `${task.id} ${needsHuman ? 'needs human review' : 'done'}`
-            const reason = task.reviewStopReason ?? 'review disabled'
-            const body = `${task.title}\n${task.prUrl}\nReview stop reason: ${reason}`
+            const title = `${task.id} PR opened`
+            const body = `${task.title}\n${task.prUrl}`
             for (const notifier of makeNotifiers(ws.config)) {
               try {
                 await notifier.notify(title, body)

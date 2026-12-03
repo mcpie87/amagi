@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { errMsg } from './errors.ts'
+import type { CheckResult } from './events.ts'
 import type { Exec } from './exec.ts'
 
 const CHECK_TOOLING = /(?:^|\/)(?:justfile|bunfig\.toml|biome[^/]*\.jsonc?|tsconfig[^/]*\.json)$/i
@@ -60,4 +62,25 @@ export async function changedCheckTooling(
     }
   }
   return [...changed].sort()
+}
+
+export async function checkWorktreeTooling(
+  exec: Exec,
+  cwd: string,
+  baseRef: string,
+  preparedMerge = false,
+): Promise<CheckResult[]> {
+  try {
+    const changed = await changedCheckTooling(cwd, exec, baseRef, preparedMerge)
+    if (changed.length === 0) return []
+    return [
+      {
+        command: 'amagi check-tooling guard',
+        exitCode: 1,
+        output: `check tooling files changed:\n${changed.join('\n')}`,
+      },
+    ]
+  } catch (error) {
+    return [{ command: 'amagi check-tooling guard', exitCode: 1, output: errMsg(error) }]
+  }
 }

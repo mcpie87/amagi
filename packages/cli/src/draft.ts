@@ -110,7 +110,7 @@ export async function draftTask(
     ...(implement.seat === undefined ? {} : { seat: implement.seat }),
     ...(implement.model === undefined ? {} : { model: implement.model }),
     ...(implement.effort === undefined ? {} : { effort: implement.effort }),
-    permissions: implement.permissions,
+    permissions: 'read-only' as const,
     extraArgs: implement.extraArgs,
   }
 

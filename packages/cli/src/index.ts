@@ -4,6 +4,7 @@ import { defineCommand, runMain } from 'citty'
 import { addCommand } from './commands/add.ts'
 import { answerCommand } from './commands/answer.ts'
 import { askCommand } from './commands/ask.ts'
+import { attachCommand } from './commands/attach.ts'
 import { checkPrsCommand } from './commands/check-prs.ts'
 import { cleanCommand } from './commands/clean.ts'
 import { configCommand } from './commands/config.ts'
@@ -40,6 +41,7 @@ const main = defineCommand({
     serve: serveCommand,
     tui: tuiCommand,
     stop: stopCommand,
+    attach: attachCommand,
     continue: continueCommand,
     repos: reposCommand,
     add: addCommand,

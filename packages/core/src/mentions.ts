@@ -1,6 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import {
+  materializeAttachments,
+  removeWorktreeAttachments,
+  snapshotDeclaredAttachments,
+} from './attachments.ts'
+import { checkWorktreeTooling } from './check-tooling.ts'
 import { lintCommitMessage } from './commit-lint.ts'
 import { type Config, watcherHarnessConfig } from './config.ts'
 import type { PrComment, PrDriver } from './drivers/pr.ts'
@@ -11,7 +17,6 @@ import { exec as defaultExec, type Exec } from './exec.ts'
 import { harnessStartOpts, makeHarness } from './factory.ts'
 import { commitFooter, modelFooter } from './footer.ts'
 import { withHeadReflogBypassCheck } from './git-bypass.ts'
-import { configuredCheckCommands, runMandatoryWorkerChecks } from './mandatory-checks.ts'
 import { cacheHome } from './paths.ts'
 import { type PrBodyMeta, taskIdFromPrBody } from './pr-body.ts'
 import { type PrInfo, prepareConflictWorktree, pushConflictFix } from './pr-check.ts'
@@ -314,6 +319,9 @@ async function respondToFix(opts: RespondToMentionOptions, run: Exec, p: Progres
   const wt = await prWorktree(opts, run, mergeMessage)
   const outPath = join(tmpdir(), `amagi-fix-pr-${opts.pr.number}-${opts.mention.id}.md`)
   try {
+    if (task !== null) snapshotDeclaredAttachments(opts.root, task.id, task.attachments ?? [])
+    const attachments =
+      taskId === null ? [] : await materializeAttachments(run, wt.path, opts.root, taskId)
     p.phase('fixing in worktree')
     const { outcome, proc, checks } = await withHeadReflogBypassCheck(
       wt.path,
@@ -325,9 +333,9 @@ async function respondToFix(opts: RespondToMentionOptions, run: Exec, p: Progres
           worktree: wt.path,
           branch: wt.branch,
           baseBranch: opts.config.repo.baseBranch,
-          checks: configuredCheckCommands(opts.config.checks),
           outPath,
           conflicted: wt.conflicted,
+          attachments,
         }
         let prompt = respondToMentionPrompt(ctx)
         let checks: import('./events.ts').CheckResult[] = []
@@ -348,23 +356,14 @@ async function respondToFix(opts: RespondToMentionOptions, run: Exec, p: Progres
             cwd: wt.path,
           })
           if (!outcome.ok) return { outcome, proc, checks }
-          checks = await runMandatoryWorkerChecks(
-            run,
-            wt.path,
-            opts.config.checks,
-            wt.baseOid,
-            true,
-          )
+          checks = await checkWorktreeTooling(run, wt.path, wt.baseOid, true)
           if (taskId !== null)
             opts.store?.append(taskId, {
               type: 'checks.finished',
-              ok: checks.every((result) => result.exitCode === 0),
+              ok: checks.length === 0,
               results: checks,
             })
-          if (
-            checks.every((result) => result.exitCode === 0) ||
-            round >= opts.config.loop.maxCheckRounds
-          ) {
+          if (checks.length === 0 || round > 0) {
             return { outcome, proc, checks }
           }
           prompt = `${fixChecksPrompt(checks)}\n\n${respondToMentionPrompt(ctx)}`
@@ -373,9 +372,8 @@ async function respondToFix(opts: RespondToMentionOptions, run: Exec, p: Progres
       opts.onGitBypassed,
       true,
     )
-    if (!checks.every((result) => result.exitCode === 0)) {
+    if (checks.length > 0) {
       const detail = checks
-        .filter((result) => result.exitCode !== 0)
         .map((result) => `$ ${result.command}\nexit ${result.exitCode}\n${result.output.trim()}`)
         .join('\n')
       const taskRow = taskId === null ? null : (opts.store?.task(taskId) ?? null)
@@ -389,11 +387,11 @@ async function respondToFix(opts: RespondToMentionOptions, run: Exec, p: Progres
           type: 'task.state',
           from: taskRow.state,
           to: 'needs_human',
-          reason: `PR #${opts.pr.number} mention fix failed mandatory checks:\n${detail}${outcome.ok ? '' : `\nRepair agent failed: ${agentFailure(outcome)}`}`,
+          reason: `PR #${opts.pr.number} mention fix failed the check tooling guard:\n${detail}${outcome.ok ? '' : `\nRepair agent failed: ${agentFailure(outcome)}`}`,
         })
       }
       throw new Error(
-        `mandatory checks still fail after repair attempts:\n${detail}${outcome.ok ? '' : `\nRepair agent failed: ${agentFailure(outcome)}`}`,
+        `check tooling guard still fails after the repair attempt:\n${detail}${outcome.ok ? '' : `\nRepair agent failed: ${agentFailure(outcome)}`}`,
       )
     }
     if (!outcome.ok) {
@@ -422,6 +420,7 @@ async function respondToFix(opts: RespondToMentionOptions, run: Exec, p: Progres
     )
   } finally {
     rmSync(outPath, { force: true })
+    removeWorktreeAttachments(wt.path)
     // The PR worktree outlives this run, so its services must not.
     await stopServices(opts.root, wt.path, run).catch((err) =>
       console.warn(`services stop failed for ${wt.path}: ${errMsg(err)}`),

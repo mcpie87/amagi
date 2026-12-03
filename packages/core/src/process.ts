@@ -83,6 +83,24 @@ export function pidAlive(pid: number): boolean {
   return state !== 'Z' && state !== 'X'
 }
 
+/**
+ * When a process started (epoch ms, to the second), from `ps -o etime`, which
+ * Linux and macOS both print as `[[dd-]hh:]mm:ss`. Null when it is gone.
+ */
+export async function processStartedAt(
+  pid: number,
+  run: Exec = defaultExec,
+): Promise<number | null> {
+  const now = Date.now()
+  const r = await run(['ps', '-o', 'etime=', '-p', String(pid)])
+  const match = r.stdout.trim().match(/^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/)
+  if (r.exitCode !== 0 || match === null) return null
+  const [, days, hours, minutes, seconds] = match
+  const elapsed =
+    ((Number(days ?? 0) * 24 + Number(hours ?? 0)) * 60 + Number(minutes)) * 60 + Number(seconds)
+  return now - elapsed * 1000
+}
+
 export type ProcessTreeStats = {
   processes: number
   rssBytes: number

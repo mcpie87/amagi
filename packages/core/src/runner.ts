@@ -1,16 +1,13 @@
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import * as z from 'zod'
-import { changedCheckTooling } from './check-tooling.ts'
+import {
+  materializeAttachments,
+  snapshotDeclaredAttachments,
+  worktreeAttachments,
+} from './attachments.ts'
+import { checkWorktreeTooling } from './check-tooling.ts'
 import { stageAndCommit } from './commit.ts'
 import { activeReviewerConfig, type Config, reviewerHarnessConfig } from './config.ts'
 import { type ClaimWorker, claimEligible } from './difficulty.ts'
@@ -26,11 +23,13 @@ import {
   type AgentRole,
   type CheckResult,
   currentAttemptEvents,
+  type EventBody,
   Finding,
   FindingReply,
   findingSeverityAtOrAbove,
   isTerminal,
   type Finding as ReviewFinding,
+  type ReviewStopReason,
   type StoredEvent,
   SuggestedPriority,
   type TaskState,
@@ -38,7 +37,6 @@ import {
 import { exec as defaultExec, type Exec, execOk } from './exec.ts'
 import { harnessStartOpts, makeHarness } from './factory.ts'
 import { headReflog, headReflogEntriesSince } from './git-bypass.ts'
-import { beforeCheckCommands, configuredCheckCommands } from './mandatory-checks.ts'
 import { rejectedGitLogPath, runStateDir } from './paths.ts'
 import {
   changesSinceBase,
@@ -52,10 +50,10 @@ import { withPrWriteLock } from './pr-write-lock.ts'
 import {
   agentCommitMessage,
   answerPrompt,
+  attachmentsBlock,
   commitSummary,
   demoPrompt,
   demoSystemPrompt,
-  fixChecksPrompt,
   implementAfterVerifyPrompt,
   implementPrompt,
   implementSystemPrompt,
@@ -93,8 +91,22 @@ import {
 } from './usage-hold.ts'
 import { parseVerdict, type Verdict, withVerdictLine } from './verdict.ts'
 import {
+  isWorkflowPark,
+  type TaskWorkflow,
+  WORKFLOW_HUMAN_QUESTION_PREFIX,
+  WORKFLOW_PLAN_QUESTION_PREFIX,
+  type WorkflowAgentStep,
+  type WorkflowCustomRoute,
+  type WorkflowIntervention,
+  type WorkflowNode,
+  type WorkflowRoute,
+  workflowRouteDefault,
+  workflowRouteTarget,
+} from './workflow.ts'
+import {
   applyRepoIdentity,
   createWorktree,
+  excludeFromGit,
   type WorktreeSpec,
   worktreeDirName,
 } from './worktree.ts'
@@ -127,6 +139,9 @@ export type RunnerDeps = {
   /** Fleet worker `runOnce` claims for, so its difficulty levels gate the claim. */
   worker?: ClaimWorker | undefined
   worktreePool?: WorktreePool | undefined
+  workflow?: TaskWorkflow
+  workflowName?: string | undefined
+  approvePlan?: (proposal: string, signal: AbortSignal) => Promise<boolean>
 }
 
 export type RunOnceResult = {
@@ -143,6 +158,21 @@ type AgentRun = {
   summary: string | null
   model: string | null
   effort: string | null
+}
+
+type RunnerAgentOptions = Parameters<Harness['start']>[0] & {
+  customStep?: true
+}
+
+type ActiveWorkflowAgent = {
+  id: string
+  phase: string
+  process: AgentProcess
+  exited: boolean
+  stop: Promise<void> | null
+  pauseRequested: boolean
+  quiesced: boolean
+  guidance: string | null
 }
 
 /** Merge a newer run into the accumulated state, keeping the earlier value where the newer run is null. */
@@ -171,9 +201,6 @@ const SCRATCH_DIR = '.amagi-tmp'
 
 /** How often the parked runner re-checks the store for an answer. */
 const PARK_POLL_MS = 100
-
-/** Batching window for a running check's output into checks.output events. */
-const CHECK_OUTPUT_FLUSH_MS = 1000
 
 /**
  * Worker heartbeat cadence into the store, well under the default 1h stall
@@ -315,6 +342,9 @@ class TaskBudget {
   elapsedMs(): number {
     return (this.pausedAt ?? Date.now()) - this.startedAt
   }
+  remainingMs(): number | undefined {
+    return this.maxRunMs > 0 ? Math.max(1, this.maxRunMs - this.elapsedMs()) : undefined
+  }
 
   pause(): void {
     this.pausedAt ??= Date.now()
@@ -353,6 +383,7 @@ export type ReviewRoundOptions = {
   previousFindings?: readonly ReviewFinding[]
   replies?: readonly FindingReply[]
   reviewerSession?: string | null
+  approvedPlan?: string
 }
 
 export type ReviewRoundResult = {
@@ -425,6 +456,24 @@ export class Lease {
   }
 }
 
+const workflowTitles: Record<WorkflowNode, string> = {
+  start: 'Start',
+  plan: 'Draft plan',
+  planReview: 'Review plan',
+  approval: 'Approve plan?',
+  implement: 'Implement',
+  checks: 'Worktree safety',
+  review: 'Review code',
+  fix: 'Fix findings',
+  demo: 'Record demo',
+  pullRequest: 'Prepare PR',
+  publish: 'Publish PR',
+  parkPlan: 'Park plan',
+  parkChecks: 'Park worktree',
+  parkReview: 'Park review',
+}
+type WorkflowRunStatus = Extract<EventBody, { type: 'workflow.finished' }>['status']
+
 export class Runner {
   private readonly exec: Exec
   /** Set once the store flips the task to `cancelled`; guards the unwind. */
@@ -432,6 +481,12 @@ export class Runner {
   private retryNowRequested = false
   private readonly checksAbort = new AbortController()
   private currentProcess: AgentProcess | null = null
+  private workflowAgent: ActiveWorkflowAgent | null = null
+  private workflowLease: Lease | null = null
+  private workflowRunSeq: number | null = null
+  private workflowStepSeq: number | null = null
+  private workflowCompleted = false
+  private workflowFailed = false
   /** Running peak input context of a single model request in the current task run. */
   private peakContext = 0
   /** Whether the soft context limit has been flagged for the current task run. */
@@ -474,14 +529,24 @@ export class Runner {
     const openIssues = await this.deps.tracker.ready(200)
     const outputPath = join(runState, `review-${round}-${Date.now()}.json`)
     const schemaPath = join(runState, `review-${round}-${Date.now()}.schema.json`)
+    const workflow = this.deps.workflow
     const reviewerConfig =
-      this.deps.reviewerConfig ?? activeReviewerConfig(config) ?? reviewerHarnessConfig(config)
-    const harness = this.deps.reviewerHarness ?? makeHarness(reviewerConfig)
+      workflow === undefined
+        ? (this.deps.reviewerConfig ??
+          activeReviewerConfig(config) ??
+          reviewerHarnessConfig(config))
+        : config.harness.implement
+    const harness =
+      workflow === undefined
+        ? (this.deps.reviewerHarness ?? makeHarness(reviewerConfig))
+        : this.deps.harness
     writeFileSync(schemaPath, JSON.stringify(z.toJSONSchema(ReviewOutput), null, 2))
     const instructions = [
       `Task: ${task.id} ${task.title}`,
       `Description:\n${task.description}`,
       `Acceptance criteria:\n${task.acceptanceCriteria ?? '(none provided)'}`,
+      options.approvedPlan === undefined ? '' : `Approved scope:\n${options.approvedPlan}`,
+      workflow === undefined ? '' : `Code review instructions:\n${workflow.review}`,
       finalPass
         ? 'This is the final review pass. Start a fresh reviewer session.'
         : `Review round ${round}.`,
@@ -496,6 +561,7 @@ export class Runner {
         : '',
       `Open issue ids and titles for covers:\n${openIssues.map((issue) => `${issue.id}: ${issue.title}`).join('\n') || '(none)'}`,
       `Change under review:\n${diff || '(no diff)'}`,
+      attachmentsBlock(worktreeAttachments(cwd)).join('\n').trim(),
       `Return only a JSON object {"findings": [...]} holding the findings array. The runner stores your final response at ${outputPath} outside the worktree. Do not modify repository files, use git-request, create commits, or contact the tracker or forge.`,
     ]
       .filter(Boolean)
@@ -507,7 +573,8 @@ export class Runner {
     })
     const previousReviewerSession = finalPass
       ? null
-      : (options.reviewerSession ?? this.latestReviewerSession(task.id))
+      : (options.reviewerSession ??
+        (workflow === undefined ? this.latestReviewerSession(task.id) : null))
     store.append(task.id, {
       type: 'review.started',
       round,
@@ -622,14 +689,78 @@ export class Runner {
     }
   }
 
+  private async snapshotWorktree(cwd: string): Promise<string[]> {
+    return [
+      await execOk(this.exec, ['git', 'status', '--porcelain=v2', '--branch', '-z'], { cwd }),
+      await this.snapshotTree(cwd),
+    ]
+  }
+
   /**
    * Ask the run to stop: kill the owned agent or check process and unwind through the
    * next phase boundary into the cancelled state, keeping the worktree.
    */
   cancel(): void {
     this.cancelled = true
-    if (this.currentProcess !== null) void this.currentProcess.kill()
+    if (this.currentProcess !== null) {
+      void this.stopAgent(this.currentProcess).catch(() => undefined)
+    }
     this.checksAbort.abort()
+  }
+
+  currentWorkflowStep(): WorkflowAgentStep | null {
+    const step = this.workflowAgent
+    if (step === null || this.cancelled || step.guidance !== null) return null
+    if (!step.pauseRequested && (step.exited || step.stop !== null)) return null
+    return {
+      id: step.id,
+      phase: step.phase,
+      state: step.quiesced ? 'paused' : step.pauseRequested ? 'pausing' : 'running',
+    }
+  }
+
+  intervene(taskId: string, request: WorkflowIntervention): boolean {
+    const step = this.workflowAgent
+    if (
+      step === null ||
+      step.id !== request.stepId ||
+      this.isCancelled(taskId) ||
+      !this.workflowClaimActive(taskId)
+    ) {
+      return false
+    }
+    if (request.action === 'pause') {
+      if (step.exited || step.stop !== null) return false
+      step.pauseRequested = true
+      void this.stopAgent(step.process).catch(() => undefined)
+    } else {
+      if (!step.quiesced || step.guidance !== null) return false
+      step.guidance = request.guidance
+    }
+    return true
+  }
+
+  private stopAgent(proc: AgentProcess): Promise<void> {
+    const step = this.workflowAgent
+    if (step?.process !== proc) return proc.kill()
+    step.stop ??= Promise.resolve().then(() => proc.kill())
+    return step.stop
+  }
+
+  private workflowClaimActive(taskId: string): boolean {
+    const { store } = this.deps
+    const task = store.task(taskId)
+    return (
+      task !== null &&
+      !isTerminal(task.state) &&
+      !this.workflowLease?.isLost &&
+      (this.claimSeq === null || !store.claimReplaced(taskId, this.claimSeq))
+    )
+  }
+
+  private assertWorkflowClaim(taskId: string): void {
+    this.throwIfCancelled(taskId)
+    if (!this.workflowClaimActive(taskId)) throw new LeaseLostError(taskId)
   }
 
   /**
@@ -648,7 +779,7 @@ export class Runner {
   }
 
   private throwIfCancelled(taskId: string): void {
-    if (this.cancelled) throw new RunCancelledError(taskId)
+    if (this.isCancelled(taskId)) throw new RunCancelledError(taskId)
   }
 
   private throwIfBudgetExhausted(taskId: string, budget: TaskBudget): void {
@@ -699,6 +830,15 @@ export class Runner {
         : { difficulty: task.difficulty }),
     })
     this.claimSeq = claimEvent.seq
+    if (this.deps.workflow !== undefined) {
+      this.workflowRunSeq = store.append(task.id, {
+        type: 'workflow.started',
+        name: this.deps.workflowName ?? null,
+      }).seq
+      this.workflowCompleted = false
+      this.workflowFailed = false
+      this.startWorkflowStep(task.id, 'start')
+    }
     const { warnTokens, maxTokens } = this.contextLimits()
     store.append(task.id, {
       type: 'run.limits',
@@ -708,18 +848,32 @@ export class Runner {
       maxCostUsd: this.deps.config.loop.maxCostUsd,
     })
 
+    let workflowStatus: WorkflowRunStatus | undefined
     try {
+      if (this.deps.workflow !== undefined) {
+        for (const question of store.unansweredQuestions(task.id)) {
+          if (
+            question.id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX) &&
+            question.resolvedAt === null
+          ) {
+            store.append(task.id, { type: 'question.timedout', questionId: question.id })
+          }
+        }
+      }
       await this.drive(task)
     } catch (err) {
       if (err instanceof RunCancelledError) {
+        workflowStatus = 'cancelled'
         await this.finishCancelled(task.id)
       } else if (err instanceof LeaseLostError) {
+        workflowStatus = 'interrupted'
         // A reclaim outside this process (for example, `bd reclaim`) has no
         // event to clear the stale active state. Queue it only if no replacement
         // runner has claimed the task since this run started.
         store.recordLeaseLoss(task.id, claimEvent.seq, errMsg(err))
       } else {
         const message = errMsg(err)
+        workflowStatus = 'failed'
         store.append(task.id, { type: 'error', message, fatal: true })
         this.transition(task.id, 'needs_human', message)
       }
@@ -728,6 +882,21 @@ export class Runner {
       // run's own commit/pr events, so a rule-fighting agent is visible
       // without a chat session to discover it.
       await this.drainGitBlocked(task.id)
+      if (this.workflowRunSeq !== null) {
+        const row = store.task(task.id)
+        const status =
+          workflowStatus ??
+          (row?.state === 'cancelled'
+            ? 'cancelled'
+            : this.workflowFailed
+              ? 'failed'
+              : this.workflowCompleted
+                ? 'completed'
+                : 'parked')
+        this.finishWorkflowStep(task.id, status, row?.statusReason ?? undefined)
+        store.append(task.id, { type: 'workflow.finished', runSeq: this.workflowRunSeq, status })
+        this.workflowRunSeq = null
+      }
     }
 
     const row = store.task(task.id)
@@ -777,14 +946,52 @@ export class Runner {
     })
   }
 
+  private startWorkflowStep(taskId: string, nodeId: WorkflowNode): void
+  private startWorkflowStep(taskId: string, nodeId: string, title: string): void
+  private startWorkflowStep(taskId: string, nodeId: string, title?: string): void {
+    if (this.workflowRunSeq === null) return
+    const builtIn = nodeId as WorkflowNode
+    this.workflowStepSeq = this.deps.store.append(taskId, {
+      type: 'workflow.step.started',
+      runSeq: this.workflowRunSeq,
+      nodeId,
+      title: title ?? this.deps.workflow?.graph.titles?.[builtIn] ?? workflowTitles[builtIn],
+    }).seq
+  }
+
+  private finishWorkflowStep(taskId: string, outcome: string, message?: string): void {
+    const stepSeq = this.workflowStepSeq
+    if (stepSeq === null) return
+    this.workflowStepSeq = null
+    this.deps.store.append(taskId, { type: 'workflow.step.finished', stepSeq, outcome, message })
+  }
+
+  private parkWorkflow(taskId: string, target: string, reason: string): boolean {
+    if (!isWorkflowPark(target)) return false
+    this.startWorkflowStep(taskId, target)
+    const title = this.deps.workflow?.graph.titles?.[target] ?? workflowTitles[target]
+    this.transition(taskId, 'needs_human', `${reason} (${title})`)
+    this.finishWorkflowStep(taskId, 'Parked', reason)
+    return true
+  }
+
+  private parkOnOutcome(taskId: string, route: WorkflowRoute, reason: string): boolean {
+    const graph = this.deps.workflow?.graph
+    return (
+      graph !== undefined && this.parkWorkflow(taskId, workflowRouteTarget(graph, route), reason)
+    )
+  }
+
   private async reviewAndFix(
     task: TrackerTask,
     cwd: string,
     initialRun: AgentRun,
     lease: Lease,
     budget: TaskBudget,
+    approvedPlan: string | null,
   ): Promise<ReviewPrSummary | null> {
-    const { config, store } = this.deps
+    const { config, store, workflow } = this.deps
+    const maxRounds = workflow?.maxReviewRounds ?? config.review.maxRounds
     let run = initialRun
     let snapshot: string | undefined
     let priorFindings: ReviewFinding[] = []
@@ -801,7 +1008,7 @@ export class Runner {
     const withdrawnIds = new Set<string>()
     let unresolvedIds: string[] = []
     let failure: string | null = null
-    let stopReason: 'acceptable' | 'rounds' | 'tokens' | 'no-progress' | 'cost' | null = null
+    let stopReason: ReviewStopReason | null = null
 
     while (stopReason === null) {
       this.throwIfCancelled(task.id)
@@ -810,6 +1017,7 @@ export class Runner {
         break
       }
       round++
+      this.startWorkflowStep(task.id, 'review')
       this.transition(task.id, 'reviewing')
       const finalPass = finalPassPending
       finalPassPending = false
@@ -825,6 +1033,7 @@ export class Runner {
             ...(!finalPass && snapshot !== undefined ? { previousFindings: priorFindings } : {}),
             ...(!finalPass && priorReplies.length > 0 ? { replies: priorReplies } : {}),
             ...(reviewerSession === null ? {} : { reviewerSession }),
+            ...(approvedPlan === null ? {} : { approvedPlan }),
           },
           budget,
         )
@@ -876,9 +1085,10 @@ export class Runner {
       }
       if (blocking.length === 0) {
         // A clean round with no room left for the confirmation pass still ends acceptable.
-        if (config.review.finalPass && !finalPassUsed && round < config.review.maxRounds) {
+        if (config.review.finalPass && !finalPassUsed && round < maxRounds) {
           finalPassUsed = true
           finalPassPending = true
+          this.finishWorkflowStep(task.id, 'Confirmation pending')
           continue
         }
         stopReason = 'acceptable'
@@ -889,8 +1099,13 @@ export class Runner {
         stopReason = 'no-progress'
         break
       }
-      if (round >= config.review.maxRounds) {
+      if (round >= maxRounds) {
         stopReason = 'rounds'
+        break
+      }
+      if (workflow && isWorkflowPark(workflowRouteTarget(workflow.graph, 'canRetry'))) {
+        stopReason = 'workflow'
+        failure = 'the workflow parks retryable findings'
         break
       }
       previousBlocking = currentBlocking
@@ -901,35 +1116,27 @@ export class Runner {
           !findingSeverityAtOrAbove(finding.severity, config.review.threshold),
       )
       // The reply file lives in the worktree because a sandboxed implementer cannot write the
-      // state dir. The dir is hidden through the repo-local exclude, never the tracked .gitignore.
+      // state dir.
       const scratchDir = join(cwd, SCRATCH_DIR)
-      const excludePath = resolve(
-        cwd,
-        (
-          await execOk(this.exec, ['git', 'rev-parse', '--git-path', 'info/exclude'], { cwd })
-        ).trim(),
-      )
-      const excludes = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : ''
-      if (!excludes.split('\n').includes(`/${SCRATCH_DIR}/`)) {
-        mkdirSync(dirname(excludePath), { recursive: true })
-        appendFileSync(
-          excludePath,
-          `${excludes === '' || excludes.endsWith('\n') ? '' : '\n'}/${SCRATCH_DIR}/\n`,
-        )
-      }
+      await excludeFromGit(this.exec, cwd, SCRATCH_DIR)
       mkdirSync(scratchDir, { recursive: true })
       const replyPath = join(scratchDir, `review-replies-${round}-${Date.now()}.json`)
       const schemaPath = `${replyPath}.schema.json`
       writeFileSync(schemaPath, JSON.stringify(z.toJSONSchema(z.array(FindingReply)), null, 2))
-      const prompt = [
-        'Fix the blocking review findings below. Resume this implementer session and preserve the existing work.',
-        `Blocking findings, each must be answered as fixed or wont-fix with a reason:\n${JSON.stringify(blocking, null, 2)}`,
-        `Below-threshold in-scope findings are optional; consider these while fixing:\n${JSON.stringify(optional, null, 2)}`,
-        `Write only a JSON array of FindingReply objects to ${replyPath}\nRequired schema: ${JSON.stringify(z.toJSONSchema(z.array(FindingReply)))}`,
-        'Every blocking finding id must appear exactly once. Do not omit a finding. A wont-fix reply needs a specific reason.',
-        `${SCRATCH_DIR}/ is runner scratch: write only that reply file there and touch nothing else in it.`,
-        WHOLE_TASK_FINAL_MESSAGE.join('\n'),
-      ].join('\n\n')
+      const prompt = this.scopeImplementation(
+        [
+          'Fix the blocking review findings below. Resume this implementer session and preserve the existing work.',
+          `Blocking findings, each must be answered as fixed or wont-fix with a reason:\n${JSON.stringify(blocking, null, 2)}`,
+          `Below-threshold in-scope findings are optional; consider these while fixing:\n${JSON.stringify(optional, null, 2)}`,
+          `Write only a JSON array of FindingReply objects to ${replyPath}\nRequired schema: ${JSON.stringify(z.toJSONSchema(z.array(FindingReply)))}`,
+          'Every blocking finding id must appear exactly once. Do not omit a finding. A wont-fix reply needs a specific reason.',
+          `${SCRATCH_DIR}/ is runner scratch: write only that reply file there and touch nothing else in it.`,
+          WHOLE_TASK_FINAL_MESSAGE.join('\n'),
+        ].join('\n\n'),
+        approvedPlan,
+      )
+      this.finishWorkflowStep(task.id, 'Can retry', `${blocking.length} blocking findings`)
+      this.startWorkflowStep(task.id, 'fix')
       this.transition(task.id, 'fixing')
       // A fix killed by the budget can leave half an edit behind, so its BudgetExhaustedError
       // parks the task instead of ending review with the unchecked tree.
@@ -948,7 +1155,14 @@ export class Runner {
       )
       if (fix.stopped) return null
       run = mergeFixRun(run, fix)
-      const resumed = await this.parkAndResume(task.id, run.sessionId, cwd, lease, budget)
+      const resumed = await this.parkAndResume(
+        task.id,
+        run.sessionId,
+        cwd,
+        lease,
+        budget,
+        approvedPlan,
+      )
       if (resumed === null) return null
       run = mergeFixRun(run, resumed)
       let replies: FindingReply[]
@@ -971,12 +1185,18 @@ export class Runner {
       }
       rmSync(scratchDir, { recursive: true, force: true })
       store.append(task.id, { type: 'review.fixed', round, replies })
+      this.finishWorkflowStep(task.id, 'Fixed')
       priorReplies = replies
       for (const reply of replies) if (reply.outcome === 'fixed') fixedIds.add(reply.id)
-
-      const checked = await this.runCheckRounds(task, cwd, run, lease, budget, 'needs-human')
-      if (checked === null) return null
-      run = checked
+      const notes = await this.runCustomWorkflowSteps(
+        task.id,
+        cwd,
+        'fixed',
+        `Task ${task.id}: ${task.title}\n${task.description}\n\nApproved scope:\n${approvedPlan ?? ''}`,
+        budget,
+        'Review fix finished',
+      )
+      if (notes === null || !(await this.verifyWorktree(task.id, cwd, budget))) return null
       const sinceReview = store
         .events({ taskId: task.id, limit: 1_000_000 })
         .filter((event) => event.seq > reviewStartSeq)
@@ -1002,18 +1222,20 @@ export class Runner {
       findings: latestFindings,
     })
     if (stopReason !== 'acceptable') {
-      this.transition(
-        task.id,
-        'needs_human',
-        [
-          `review ended unresolved (${stopReason ?? 'rounds'})${unresolvedIds.length > 0 ? `: ${unresolvedIds.join(', ')}` : ''}`,
-          failure,
-        ]
-          .filter(Boolean)
-          .join('; '),
-      )
+      const reason = [
+        `review ended unresolved (${stopReason ?? 'rounds'})${unresolvedIds.length > 0 ? `: ${unresolvedIds.join(', ')}` : ''}`,
+        failure,
+      ]
+        .filter(Boolean)
+        .join('; ')
+      const outcome = stopReason === 'workflow' ? 'canRetry' : 'reviewBlocked'
+      this.finishWorkflowStep(task.id, stopReason === 'workflow' ? 'Can retry' : 'Blocked', reason)
+      if (!this.parkOnOutcome(task.id, outcome, reason)) {
+        this.transition(task.id, 'needs_human', reason)
+      }
       return null
     }
+    this.finishWorkflowStep(task.id, 'No blockers')
     this.transition(task.id, 'checks')
     const minorFindings = latestFindings.filter(
       (finding) =>
@@ -1060,6 +1282,13 @@ export class Runner {
 
   private async drive(task: TrackerTask): Promise<void> {
     const { store, config } = this.deps
+    const graph = this.deps.workflow?.graph
+    const target = graph === undefined ? 'plan' : workflowRouteTarget(graph, 'start')
+    if (isWorkflowPark(target)) {
+      this.finishWorkflowStep(task.id, 'Started')
+      this.parkWorkflow(task.id, target, 'Workflow started')
+      return
+    }
 
     const prior = taskCost(
       currentAttemptEvents(store.events({ taskId: task.id, limit: 1_000_000 }), task.id),
@@ -1173,18 +1402,397 @@ export class Runner {
     }
     this.throwIfCancelled(task.id)
 
-    if (!resume) await this.preflight(task.id, worktree.path)
+    snapshotDeclaredAttachments(this.deps.repoRoot, task.id, task.attachments ?? [])
+    await materializeAttachments(this.exec, worktree.path, this.deps.repoRoot, task.id)
+    this.finishWorkflowStep(task.id, 'Ready')
 
     const lease = new Lease(this.deps.tracker, this.deps.store, task.id, this.deps.leaseHeartbeatMs)
+    if (this.deps.workflow !== undefined) this.workflowLease = lease
     lease.start()
     try {
-      await this.implementAndCheck(task, worktree.path, worktree.branch, lease, budget, resume)
+      await this.implementAndReview(task, worktree.path, worktree.branch, lease, budget, resume)
     } finally {
       lease.stop()
+      this.workflowLease = null
     }
   }
 
-  private async implementAndCheck(
+  private async workflowSummary(
+    taskId: string,
+    cwd: string,
+    prompt: string,
+    nodeId: 'plan' | 'planReview' | 'pullRequest',
+    phase: string,
+    budget: TaskBudget,
+  ): Promise<string> {
+    this.startWorkflowStep(taskId, nodeId)
+    this.throwIfBudgetExhausted(taskId, budget)
+    const run = await this.runAgent(
+      taskId,
+      null,
+      {
+        cwd,
+        prompt,
+        permissions: 'read-only',
+        systemPrompt:
+          'Inspect the task worktree without modifying files. Do not write to git or contact the tracker or forge. Return your work in the final response.',
+      },
+      phase,
+      budget,
+      'verify',
+    )
+    this.throwIfCancelled(taskId)
+    this.throwIfBudgetExhausted(taskId, budget)
+    if (!run.ok || run.contextExceeded) {
+      throw new Error(`${phase} failed: ${run.detail ?? 'agent stopped'}`)
+    }
+    const summary = run.summary?.trim()
+    if (!summary) throw new Error(`${phase} produced no summary`)
+    this.finishWorkflowStep(taskId, 'Completed')
+    return summary
+  }
+
+  private async runCustomWorkflowSteps(
+    taskId: string,
+    cwd: string,
+    route: WorkflowCustomRoute,
+    context: string,
+    budget: TaskBudget,
+    reason = 'Workflow step finished',
+  ): Promise<string | null> {
+    const graph = this.deps.workflow?.graph
+    if (graph === undefined) return ''
+    const to = workflowRouteDefault(route)
+    let target = workflowRouteTarget(graph, route)
+    if (this.parkWorkflow(taskId, target, reason)) return null
+    let notes = ''
+    while (target !== to) {
+      const step = graph.steps?.find((item) => item.id === target)
+      if (step === undefined) throw new Error(`Unknown workflow step ${target}`)
+      if (step.next === undefined && (route !== 'start' || step.kind !== 'terminal'))
+        throw new Error(`Connect the completed outcome of ${step.title}`)
+      this.startWorkflowStep(taskId, step.id, step.title)
+      target = step.next ?? to
+      const fail = (reason: string): boolean => {
+        this.finishWorkflowStep(taskId, 'Failed', reason)
+        if (step.failed === undefined) throw new Error(reason)
+        target = step.failed
+        if (this.parkWorkflow(taskId, target, reason)) return true
+        this.deps.store.append(taskId, { type: 'error', message: reason, fatal: false })
+        return false
+      }
+      this.throwIfBudgetExhausted(taskId, budget)
+      this.assertWorkflowClaim(taskId)
+      if (step.kind === 'human') {
+        const { store, config } = this.deps
+        const questionId = `${WORKFLOW_HUMAN_QUESTION_PREFIX}${crypto.randomUUID()}`
+        const initialState = store.task(taskId)?.state
+        const canPark = initialState === 'implementing'
+        if (canPark) this.transition(taskId, 'awaiting_answer')
+        store.append(taskId, {
+          type: 'question.asked',
+          questionId,
+          question: `${step.title}\n\n${step.prompt ?? ''}\n\n${context}${notes}`,
+          options: [],
+          gateRef: null,
+        })
+        store.append(taskId, { type: 'question.parked', questionId })
+        const deadline = Date.now() + config.loop.questionParkTimeoutSec * 1000
+        try {
+          while (Date.now() < deadline) {
+            this.throwIfCancelled(taskId)
+            this.throwIfBudgetExhausted(taskId, budget)
+            this.assertWorkflowClaim(taskId)
+            const answer = store.question(questionId)?.answer
+            if (answer !== null && answer !== undefined) {
+              if (canPark) this.transition(taskId, 'implementing')
+              notes += `\n\n### ${step.title}\n\n${answer}`
+              break
+            }
+            await Bun.sleep(PARK_POLL_MS)
+          }
+          if (store.question(questionId)?.answer == null) {
+            if (store.question(questionId)?.resolvedAt === null) {
+              store.append(taskId, { type: 'question.timedout', questionId })
+            }
+            if (fail(`${step.title} timed out waiting for an answer`)) return null
+            if (canPark) this.transition(taskId, 'implementing')
+            continue
+          }
+        } finally {
+          if (store.question(questionId)?.resolvedAt === null) {
+            store.append(taskId, { type: 'question.timedout', questionId })
+          }
+        }
+        this.finishWorkflowStep(taskId, 'Answered')
+        if (this.parkWorkflow(taskId, target, `${step.title} answered`)) return null
+        continue
+      }
+      if (step.kind === 'terminal') {
+        const log = (text: string) =>
+          this.deps.store.append(taskId, { type: 'checks.output', text })
+        if (!step.command) throw new Error(`${step.title} needs a terminal command`)
+        log(`$ ${step.command}\n`)
+        const [unsafe] = await this.worktreeToolingFailures(cwd)
+        if (unsafe) throw new Error(unsafe.output)
+        this.throwIfCancelled(taskId)
+        this.assertWorkflowClaim(taskId)
+        const leaseAbort = new AbortController()
+        const leaseCheck = setInterval(() => {
+          if (this.isCancelled(taskId) || !this.workflowClaimActive(taskId)) leaseAbort.abort()
+        }, PARK_POLL_MS)
+        let output = ''
+        let exitCode = 0
+        let streamed = false
+        let logged = 0
+        try {
+          const isolated = await sandboxProjectCommand(step.command, cwd)
+          if (isolated.servicesLog) log(isolated.servicesLog)
+          const timeoutMs = budget.remainingMs()
+          const result = await this.exec(isolated.command, {
+            cwd,
+            env: isolated.env,
+            ...(timeoutMs === undefined ? {} : { timeoutMs }),
+            signal: AbortSignal.any([this.checksAbort.signal, leaseAbort.signal]),
+            onOutput: (text) => {
+              const remaining = 64 * 1024 - logged
+              logged += text.length
+              streamed = true
+              if (remaining < 0) return
+              if (remaining > 0) log(text.slice(0, remaining))
+              if (text.length > remaining) log('\n[Step output truncated]\n')
+            },
+          })
+          if (!streamed && (result.stdout || result.stderr)) {
+            log(`${result.stdout}${result.stderr}`.slice(-8000))
+          }
+          output = `${isolated.servicesLog}${result.stdout}${result.stderr}`.trim()
+          exitCode = result.exitCode
+        } finally {
+          clearInterval(leaseCheck)
+        }
+        this.throwIfCancelled(taskId)
+        this.assertWorkflowClaim(taskId)
+        if (exitCode !== 0) {
+          const reason = `${step.title} failed: command exited ${exitCode}${output ? `\n${output}` : ''}`
+          if (fail(reason)) return null
+          continue
+        }
+        this.finishWorkflowStep(taskId, 'Completed')
+        if (step.next === undefined) {
+          this.workflowCompleted = true
+          this.transition(
+            taskId,
+            'needs_human',
+            `${step.title} completed${output ? `\n${output}` : ''}`,
+          )
+          return null
+        }
+        notes += `\n\n### ${step.title}${output ? `\n\n${output}` : ''}`
+        if (this.parkWorkflow(taskId, target, `${step.title} completed`)) return null
+        continue
+      }
+      const readOnly = route !== 'implemented' && route !== 'fixed'
+      const run = await this.runAgent(
+        taskId,
+        null,
+        {
+          cwd,
+          prompt: `${context}${notes}\n\nInstructions for ${step.title}:\n${step.prompt ?? ''}`,
+          permissions: readOnly ? 'read-only' : 'workspace-write',
+          systemPrompt: [
+            readOnly
+              ? 'Inspect the task worktree without modifying files.'
+              : 'Make any requested edits within the approved scope. Leave them uncommitted for the runner to check and review.',
+            'Do not write to git or contact the tracker or forge. Return your findings in the final response.',
+          ].join(' '),
+          customStep: true,
+        },
+        step.title,
+        budget,
+        readOnly ? 'verify' : 'implement',
+      )
+      this.throwIfCancelled(taskId)
+      this.throwIfBudgetExhausted(taskId, budget)
+      if (!run.ok || run.contextExceeded) {
+        if (fail(`${step.title} failed: ${run.detail ?? 'agent stopped'}`)) return null
+        continue
+      }
+      const summary = run.summary?.trim()
+      if (summary) notes += `\n\n### ${step.title}\n\n${summary}`
+      this.finishWorkflowStep(taskId, 'Completed')
+      if (this.parkWorkflow(taskId, target, `${step.title} completed`)) return null
+    }
+    return notes
+  }
+
+  private async approveWorkflowPlan(
+    ctx: PromptContext,
+    workflow: TaskWorkflow,
+    lease: Lease,
+    budget: TaskBudget,
+  ): Promise<{ scope: string; notes: string } | null> {
+    const { store, config, approvePlan } = this.deps
+    const { task, worktree } = ctx
+    let taskContext = [
+      `Task ${task.id}: ${task.title}`,
+      task.description,
+      task.acceptanceCriteria ? `Acceptance criteria:\n${task.acceptanceCriteria}` : '',
+      task.notes ? `Issue notes:\n${task.notes}` : '',
+      task.comments?.length ? `Issue comments:\n${task.comments.join('\n')}` : '',
+      attachmentsBlock(ctx.attachments).join('\n').trim(),
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    this.transition(task.id, 'implementing', 'preparing a plan for operator approval')
+    const startNotes = await this.runCustomWorkflowSteps(
+      task.id,
+      worktree,
+      'start',
+      taskContext,
+      budget,
+    )
+    if (startNotes === null) return null
+    taskContext += startNotes
+    const plan = await this.workflowSummary(
+      task.id,
+      worktree,
+      `${taskContext}\n\nPlanning instructions:\n${workflow.plan}\n\nReturn the proposed plan.`,
+      'plan',
+      'plan',
+      budget,
+    )
+    if (lease.isLost) throw new LeaseLostError(task.id)
+    if (this.parkOnOutcome(task.id, 'planned', 'Plan drafted')) return null
+    const review = await this.workflowSummary(
+      task.id,
+      worktree,
+      `${taskContext}\n\nProposed plan:\n${plan}\n\nPlan review instructions:\n${workflow.planReview}\n\nReturn the plan review.`,
+      'planReview',
+      'plan review',
+      budget,
+    )
+    if (lease.isLost) throw new LeaseLostError(task.id)
+    const proposal = `Proposed plan:\n${plan}\n\nPlan review:\n${review}`
+    const notes = await this.runCustomWorkflowSteps(
+      task.id,
+      worktree,
+      'planReviewed',
+      `${taskContext}\n\n${proposal}`,
+      budget,
+    )
+    if (notes === null) return null
+    const approvalProposal = proposal + notes
+    const questionId = `${WORKFLOW_PLAN_QUESTION_PREFIX}${crypto.randomUUID()}`
+    const localApproval = approvePlan === undefined ? null : new AbortController()
+    let localAnswer: 'Approve' | 'Reject' | null = null
+    const deadline = Date.now() + config.loop.questionParkTimeoutSec * 1000
+    this.startWorkflowStep(task.id, 'approval')
+    try {
+      this.transition(task.id, 'awaiting_answer')
+      store.append(task.id, {
+        type: 'question.asked',
+        questionId,
+        question: `Approve this plan?\n\n${approvalProposal}`,
+        options: ['Approve', 'Reject'],
+        gateRef: null,
+      })
+      store.append(task.id, { type: 'question.parked', questionId })
+      if (approvePlan !== undefined && localApproval !== null) {
+        void approvePlan(approvalProposal, localApproval.signal).then(
+          (approved) => {
+            localAnswer = approved === true ? 'Approve' : 'Reject'
+          },
+          () => {
+            localAnswer = 'Reject'
+          },
+        )
+      }
+      while (Date.now() < deadline) {
+        this.throwIfCancelled(task.id)
+        this.throwIfBudgetExhausted(task.id, budget)
+        if (
+          lease.isLost ||
+          (this.claimSeq !== null && store.claimReplaced(task.id, this.claimSeq))
+        ) {
+          throw new LeaseLostError(task.id)
+        }
+        if (store.task(task.id)?.state !== 'awaiting_answer') {
+          throw new Error('plan approval is no longer active')
+        }
+        const question = store.question(questionId)
+        if (
+          question === null ||
+          (question.resolvedAt !== null && (approvePlan !== undefined || question.answer === null))
+        ) {
+          break
+        }
+        const answer = approvePlan === undefined ? question.answer : localAnswer
+        if (answer !== null) {
+          if (approvePlan !== undefined) {
+            store.append(task.id, { type: 'question.answered', questionId, answer, via: 'cli' })
+          }
+          if (answer === 'Approve') {
+            this.finishWorkflowStep(task.id, 'Approved')
+            if (this.parkOnOutcome(task.id, 'approved', 'Operator approved the plan')) return null
+            this.transition(task.id, 'implementing', 'operator approved the plan')
+            const approvedNotes = await this.runCustomWorkflowSteps(
+              task.id,
+              worktree,
+              'approved',
+              approvalProposal,
+              budget,
+            )
+            return approvedNotes === null ? null : { scope: approvalProposal, notes: approvedNotes }
+          }
+          this.finishWorkflowStep(task.id, 'Rejected')
+          await this.runCustomWorkflowSteps(
+            task.id,
+            worktree,
+            'rejected',
+            approvalProposal,
+            budget,
+            'operator did not approve the plan',
+          )
+          return null
+        }
+        await Bun.sleep(PARK_POLL_MS)
+      }
+      this.throwIfCancelled(task.id)
+      if (store.question(questionId)?.resolvedAt === null) {
+        store.append(task.id, { type: 'question.timedout', questionId })
+      }
+      this.finishWorkflowStep(task.id, 'Timed out')
+      await this.runCustomWorkflowSteps(
+        task.id,
+        worktree,
+        'rejected',
+        approvalProposal,
+        budget,
+        'no plan approval within the parking window',
+      )
+      return null
+    } finally {
+      localApproval?.abort()
+      if (store.question(questionId)?.resolvedAt === null) {
+        store.append(task.id, { type: 'question.timedout', questionId })
+      }
+    }
+  }
+
+  private scopeImplementation(
+    prompt: string,
+    approvedPlan: string | null,
+    postApprovalNotes = '',
+  ): string {
+    const { workflow } = this.deps
+    if (workflow === undefined || approvedPlan === null) return prompt
+    const notes =
+      postApprovalNotes === '' ? '' : `\n\nContext from steps after approval:${postApprovalNotes}`
+    return `${prompt}\n\nThe operator approved this scope:\n${approvedPlan}${notes}\n\nImplementation instructions:\n${workflow.implement}\n\nStay within the approved plan. Do not expand the scope to address the plan review or the post-approval context.`
+  }
+
+  private async implementAndReview(
     task: TrackerTask,
     cwd: string,
     branch: string,
@@ -1192,7 +1800,7 @@ export class Runner {
     budget: TaskBudget,
     resume = false,
   ): Promise<void> {
-    const { config } = this.deps
+    const { config, workflow } = this.deps
     // The claimed task is a lite ready row without notes or comments; re-read the
     // full issue so the agent sees the tracker context (and never needs bd inside
     // the worktree, where it has no database). Best effort, like the PR-body re-read.
@@ -1211,35 +1819,75 @@ export class Runner {
       ...(this.deps.channel ? { askCommand: 'amagi ask "<question>"' } : {}),
       ...(this.deps.channel ? { gitRequestCommand: 'amagi git-request commit' } : {}),
       baseBranch: config.repo.baseBranch,
-      checks: this.checkCommands(),
+      attachments: worktreeAttachments(cwd),
     }
 
     this.throwIfCancelled(task.id)
     this.throwIfBudgetExhausted(task.id, budget)
-    const recoveredRun = resume ? this.recoverableImplementRun(task.id) : null
+    // A reclaimed workflow gets a new approval even when its old worktree and edits survive.
+    const approval =
+      workflow === undefined
+        ? null
+        : await this.approveWorkflowPlan(promptCtx, workflow, lease, budget)
+    if (workflow !== undefined && approval === null) return
+    const approvedPlan = approval?.scope ?? null
+    const recoverImplementation = workflow === undefined && resume
+    const recoveredRun = recoverImplementation ? this.recoverableImplementRun(task.id) : null
     let current: AgentRun
     if (recoveredRun !== null) {
       current = recoveredRun
       this.transition(
         task.id,
         'checks',
-        'resumed completed implementation; checking preserved work',
+        'resumed completed implementation; inspecting preserved work',
       )
     } else {
-      const implemented = await this.implement(task, cwd, branch, promptCtx, lease, budget, resume)
+      this.startWorkflowStep(task.id, 'implement')
+      const implemented = await this.implement(
+        task,
+        cwd,
+        branch,
+        promptCtx,
+        lease,
+        budget,
+        recoverImplementation,
+        approvedPlan,
+        approval?.notes,
+      )
       if (implemented === null) return
+      this.finishWorkflowStep(task.id, 'Completed')
       current = implemented
     }
 
-    const checked = await this.runCheckRounds(task, cwd, current, lease, budget)
-    if (checked === null) return
-    current = checked
+    if (approvedPlan !== null) {
+      const notes = await this.runCustomWorkflowSteps(
+        task.id,
+        cwd,
+        'implemented',
+        `Task ${currentTask.id}: ${currentTask.title}\n${currentTask.description}\n\nApproved scope:\n${approvedPlan}`,
+        budget,
+      )
+      if (notes === null) return
+    }
+
+    if (!(await this.verifyWorktree(task.id, cwd, budget))) return
 
     let reviewSummary: ReviewPrSummary | null = null
-    if ((this.deps.reviewerConfig ?? activeReviewerConfig(config)) !== undefined) {
-      reviewSummary = await this.reviewAndFix(task, cwd, current, lease, budget)
+    if (
+      workflow !== undefined ||
+      (this.deps.reviewerConfig ?? activeReviewerConfig(config)) !== undefined
+    ) {
+      reviewSummary = await this.reviewAndFix(
+        currentTask,
+        cwd,
+        current,
+        lease,
+        budget,
+        approvedPlan,
+      )
       if (reviewSummary === null) return
       current = reviewSummary.run
+      if (this.parkOnOutcome(task.id, 'clean', 'Code review passed')) return
     } else {
       this.deps.store.append(task.id, {
         type: 'review.skipped',
@@ -1247,13 +1895,13 @@ export class Runner {
       })
     }
 
-    // Without the agent's own message the commit falls back to the raw final
-    // reply, so a run that skipped it is asked once more before committing.
-    const dirty = (await execOk(this.exec, ['git', 'status', '--porcelain'], { cwd })).trim()
+    // Legacy runs ask again for a missing commit message. An explicit workflow
+    // must not resume a write-capable session after its final review.
     if (
+      workflow === undefined &&
       agentCommitMessage(current.summary) === null &&
-      dirty !== '' &&
-      current.sessionId !== null
+      current.sessionId !== null &&
+      (await execOk(this.exec, ['git', 'status', '--porcelain'], { cwd })).trim() !== ''
     ) {
       this.transition(task.id, 'implementing', 'final message has no commit message')
       const rewritten = await this.runAgentWithRetry(
@@ -1278,6 +1926,8 @@ export class Runner {
       this.transition(task.id, 'checks', 'final message rewritten')
     }
 
+    this.throwIfCancelled(task.id)
+    if (workflow !== undefined) this.assertWorkflowClaim(task.id)
     const committed = await this.commit(task, cwd, config.repo.baseBranch, {
       summary: commitSummary(current.summary),
       authored: agentCommitMessage(current.summary),
@@ -1291,7 +1941,12 @@ export class Runner {
       const repeatedViability = reason !== null && parseViabilityDecision(reason) !== null
       // The verdict is what the operator acts on for a task with no PR, so a
       // summary that skipped it sends the agent back to classify the outcome.
-      if (!repeatedViability && parseVerdict(reason) === null && current.sessionId !== null) {
+      if (
+        workflow === undefined &&
+        !repeatedViability &&
+        parseVerdict(reason) === null &&
+        current.sessionId !== null
+      ) {
         this.transition(task.id, 'implementing')
         const why = await this.runAgentWithRetry(
           task.id,
@@ -1351,6 +2006,8 @@ export class Runner {
     lease: Lease,
     budget: TaskBudget,
     resume: boolean,
+    approvedPlan: string | null,
+    postApprovalNotes?: string,
   ): Promise<AgentRun | null> {
     const { config } = this.deps
     this.transition(task.id, 'implementing')
@@ -1366,7 +2023,7 @@ export class Runner {
     let resumeFrom: string | null = null
     if (resume) {
       resumeFrom = this.interruptedImplementSession(task.id)
-    } else {
+    } else if (approvedPlan === null) {
       const verified = await this.verifyViability(task, cwd, branch, budget)
       if (verified === null) return null
       if (this.deps.harness.replacesSystemPromptOnResume === true) {
@@ -1382,7 +2039,7 @@ export class Runner {
           ? reclaimPrompt(promptCtx)
           : resumeFrom !== null
             ? implementAfterVerifyPrompt(promptCtx)
-            : implementPrompt(promptCtx),
+            : this.scopeImplementation(implementPrompt(promptCtx), approvedPlan, postApprovalNotes),
         systemPrompt: implementSystemPrompt(promptCtx),
         ...harnessStartOpts(config.harness.implement),
       },
@@ -1391,6 +2048,10 @@ export class Runner {
       budget,
     )
     if (first.stopped) return null
+    if (approvedPlan !== null && !first.summary?.trim()) {
+      this.transition(task.id, 'needs_human', 'implementation produced no summary')
+      return null
+    }
     let current: AgentRun = {
       sessionId: first.sessionId,
       summary: first.summary,
@@ -1400,11 +2061,22 @@ export class Runner {
 
     if (lease.isLost) throw new LeaseLostError(task.id)
 
-    const parked = await this.parkAndResume(task.id, current.sessionId, cwd, lease, budget)
+    const parked = await this.parkAndResume(
+      task.id,
+      current.sessionId,
+      cwd,
+      lease,
+      budget,
+      approvedPlan,
+    )
     if (parked === null) return null
     current = mergeAgentRuns(current, parked)
 
-    if (current.summary !== null && parseViabilityDecision(current.summary) !== null) {
+    if (
+      approvedPlan === null &&
+      current.summary !== null &&
+      parseViabilityDecision(current.summary) !== null
+    ) {
       const status = await execOk(this.exec, ['git', 'status', '--porcelain'], { cwd })
       const base = await diffBase(this.exec, cwd, config.forge.remote, config.repo.baseBranch)
       const commits = await execOk(this.exec, ['git', 'rev-list', '--count', `${base}..HEAD`], {
@@ -1537,7 +2209,13 @@ export class Runner {
       null,
       {
         cwd,
-        prompt: verifyViabilityPrompt({ task, worktree: cwd, branch, askCommand: null }),
+        prompt: verifyViabilityPrompt({
+          task,
+          worktree: cwd,
+          branch,
+          askCommand: null,
+          attachments: worktreeAttachments(cwd),
+        }),
         systemPrompt: verifyViabilitySystemPrompt(),
         ...harnessStartOpts(config.harness.implement),
       },
@@ -1719,9 +2397,16 @@ export class Runner {
         }
       }
     }
-    // Without an upload API the videos would only stay on disk, so the run is not spent on them.
-    const demo =
-      forge.uploadFile === undefined ? [] : await this.recordDemo(current, cwd, budget, forge)
+    this.throwIfCancelled(task.id)
+    const { workflow } = this.deps
+    const record =
+      workflow === undefined
+        ? forge.uploadFile !== undefined
+        : workflowRouteTarget(workflow.graph, 'clean') === 'demo'
+    if (record) this.startWorkflowStep(task.id, 'demo')
+    const demo = record ? await this.recordDemo(current, cwd, budget, forge, workflow?.demo) : null
+    if (record) this.finishWorkflowStep(task.id, 'Completed')
+    if (record && this.parkOnOutcome(task.id, 'demoDone', 'Demo step finished')) return
     const opts: CreatePrOptions = {
       cwd,
       branch,
@@ -1747,14 +2432,44 @@ export class Runner {
               proposalCreationSupported: reviewSummary.proposalCreationSupported,
               history: reviewSummary.history,
             },
-        demo,
+        demo?.clips,
       ),
       labels: amagiLabels(current.type),
     }
+    if (workflow !== undefined) {
+      if (demo?.summary) opts.body += `\n\n### Demo notes\n\n${demo.summary}`
+      const notes = await this.workflowSummary(
+        task.id,
+        cwd,
+        [
+          `Pull request preparation instructions:\n${workflow.pullRequest}`,
+          `Draft for ${opts.title}:\n${opts.body}`,
+          'Return only additional Markdown for the pull request body. The runner will publish it.',
+        ].join('\n\n'),
+        'pullRequest',
+        'pull request preparation',
+        budget,
+      )
+      opts.body += `\n\n### Pull request notes\n\n${notes}`
+      const customNotes = await this.runCustomWorkflowSteps(
+        task.id,
+        cwd,
+        'prPrepared',
+        `Draft for ${opts.title}:\n${opts.body}`,
+        budget,
+      )
+      if (customNotes === null) return
+      opts.body += customNotes
+    }
+    this.throwIfCancelled(task.id)
+    if (workflow !== undefined) this.assertWorkflowClaim(task.id)
+    this.startWorkflowStep(task.id, 'publish')
     try {
       const pr = await forge.createPr(opts)
       store.append(task.id, { type: 'pr.created', url: pr.url, number: pr.number })
       this.transition(task.id, 'pr_open')
+      this.workflowCompleted = true
+      this.finishWorkflowStep(task.id, 'Published', pr.url)
       await this.updateProposalPrLinks(task.id, reviewSummary, pr.url)
     } catch (err) {
       const message = errMsg(err)
@@ -1766,6 +2481,12 @@ export class Runner {
         message: `pull request: ${message}${hint}`,
         fatal: false,
       })
+      if (workflow !== undefined) {
+        this.workflowFailed = true
+        this.finishWorkflowStep(task.id, 'Failed', `${message}${hint}`)
+        this.transition(task.id, 'needs_human', `${message}${hint}`)
+        return
+      }
       let reason: string | null = null
       try {
         const recovery = await this.runAgent(
@@ -1818,14 +2539,14 @@ export class Runner {
     cwd: string,
     budget: TaskBudget,
     forge: PrDriver,
-  ): Promise<{ name: string; url: string }[]> {
+    instructions?: string,
+  ): Promise<{ clips: { name: string; url: string }[]; summary: string | null }> {
     const { store, config } = this.deps
     const outputDir = join(runStateDir(task.id), 'demo')
     rmSync(outputDir, { recursive: true, force: true })
     mkdirSync(outputDir, { recursive: true })
-    const fail = (message: string): [] => {
+    const report = (message: string): void => {
       store.append(task.id, { type: 'error', message: `demo: ${message}`, fatal: false })
-      return []
     }
     let summary: string | null = null
     try {
@@ -1837,21 +2558,34 @@ export class Runner {
         null,
         {
           cwd,
-          prompt: demoPrompt({
-            task,
-            outputDir,
-            services,
-          }),
-          systemPrompt: demoSystemPrompt(),
+          prompt:
+            instructions === undefined
+              ? demoPrompt({ task, outputDir, services })
+              : [
+                  `Task ${task.id}: ${task.title}\n${task.description}`,
+                  `Acceptance criteria:\n${task.acceptanceCriteria ?? '(none provided)'}`,
+                  `Demo instructions:\n${instructions}`,
+                  `Save requested videos as .webm or .mp4 in ${outputDir}.`,
+                  `Running services (container port to host port): ${services.map(({ port, hostPort }) => `${port} -> ${hostPort}`).join(', ') || 'none'}.`,
+                ].join('\n\n'),
+          systemPrompt:
+            instructions === undefined
+              ? demoSystemPrompt()
+              : 'Demonstrate the committed change as instructed and report what you showed or the steps to reproduce it. Do not fake a result, modify tracked files, commit, push, or contact the tracker or forge. Stop any processes you start.',
           ...harnessStartOpts(config.harness.implement),
         },
         'demo',
         budget,
       )
+      if (instructions !== undefined && (!run.ok || run.contextExceeded)) {
+        throw new Error(`demo failed: ${run.detail ?? 'agent stopped'}`)
+      }
       summary = run.summary?.trim() || null
     } catch (err) {
       this.throwIfCancelled(task.id)
-      return fail(errMsg(err))
+      if (instructions !== undefined) throw err
+      report(errMsg(err))
+      return { clips: [], summary: null }
     } finally {
       // The commit left the worktree clean, so anything here is the demo agent's.
       await this.exec(['git', 'checkout', '--', '.'], { cwd }).catch(() => undefined)
@@ -1861,7 +2595,13 @@ export class Runner {
     const files = readdirSync(outputDir)
       .filter((name) => /\.(webm|mp4)$/i.test(name))
       .sort()
-    if (files.length === 0) return fail(`no video recorded${summary ? `: ${summary}` : ''}`)
+    if (files.length === 0) {
+      if (instructions !== undefined && summary === null) {
+        throw new Error('demo produced neither a summary nor a video')
+      }
+      if (instructions === undefined) report(`no video recorded${summary ? `: ${summary}` : ''}`)
+      return { clips: [], summary }
+    }
     const clips: { name: string; url: string | null }[] = []
     for (const name of files) {
       let url: string | null = null
@@ -1869,16 +2609,19 @@ export class Runner {
         try {
           url = await forge.uploadFile(cwd, join(outputDir, name))
         } catch (err) {
-          fail(`uploading ${name}: ${errMsg(err)}`)
+          report(`uploading ${name}: ${errMsg(err)}`)
         }
       }
       clips.push({ name, url })
     }
     store.append(task.id, { type: 'demo.recorded', clips })
     if (forge.uploadFile === undefined) {
-      fail(`${config.forge.kind} has no upload API; the videos stay in ${outputDir}`)
+      report(`${config.forge.kind} has no upload API; the videos stay in ${outputDir}`)
     }
-    return clips.flatMap(({ name, url }) => (url === null ? [] : [{ name, url }]))
+    return {
+      clips: clips.flatMap(({ name, url }) => (url === null ? [] : [{ name, url }])),
+      summary,
+    }
   }
 
   /**
@@ -1887,7 +2630,7 @@ export class Runner {
    * which must not take the operator's uncommitted work with it. An open PR
    * gets the uploaded videos in its description.
    */
-  async recordDemoNow(taskId: string): Promise<void> {
+  async recordDemoNow(taskId: string, instructions?: string): Promise<void> {
     const { store, tracker, config, repoRoot } = this.deps
     const forge = this.deps.forge ?? makePrDriver(config.forge.kind, config.forge.remote, this.exec)
     const stored = store.task(taskId)
@@ -1903,7 +2646,14 @@ export class Runner {
       config.loop.maxRunMinutes * 60_000,
       config.loop.maxCostUsd,
     )
-    const clips = await this.recordDemo(issue, cwd, budget, forge)
+    const { clips, summary } = await this.recordDemo(issue, cwd, budget, forge, instructions)
+    if (instructions !== undefined && clips.length === 0 && summary !== null) {
+      store.append(taskId, {
+        type: 'agent.stream',
+        role: 'implement',
+        event: { kind: 'text', text: `Demo notes:\n${summary}` },
+      })
+    }
     const { prNumber, branch } = stored
     if (clips.length === 0 || prNumber === null || branch === null) return
     await withPrWriteLock(repoRoot, config.forge.remote, branch, async () => {
@@ -1930,6 +2680,7 @@ export class Runner {
     cwd: string,
     lease: Lease,
     budget: TaskBudget,
+    approvedPlan: string | null = null,
   ): Promise<AgentRun | null> {
     const { store, config } = this.deps
     if (store.task(taskId)?.state !== 'awaiting_answer') {
@@ -1938,7 +2689,10 @@ export class Runner {
 
     // An earlier run of this attempt can leave a question unanswered; the
     // newest one is the one that parked this run.
-    const question = store.unansweredQuestions(taskId).at(-1)
+    const question = store
+      .unansweredQuestions(taskId)
+      .filter((item) => !item.id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX))
+      .at(-1)
     if (question === undefined) return { sessionId, summary: null, model: null, effort: null }
     store.append(taskId, { type: 'question.parked', questionId: question.id })
 
@@ -1964,7 +2718,10 @@ export class Runner {
           sessionId,
           {
             cwd,
-            prompt: answerPrompt(question.question, q.answer),
+            prompt: this.scopeImplementation(
+              answerPrompt(question.question, q.answer),
+              approvedPlan,
+            ),
             permissions: config.harness.implement.permissions,
             extraArgs: config.harness.implement.extraArgs,
           },
@@ -1990,11 +2747,69 @@ export class Runner {
   private async runAgent(
     taskId: string,
     resumeFrom: string | null,
-    opts: Parameters<Harness['start']>[0],
+    opts: RunnerAgentOptions,
     phase: string,
     budget: TaskBudget | null,
     role: AgentRole = 'implement',
     harness: Harness = this.deps.harness,
+  ) {
+    const { store, workflow } = this.deps
+    let guided = false
+    try {
+      for (;;) {
+        const run = await this.runAgentProcess(
+          taskId,
+          resumeFrom,
+          opts,
+          phase,
+          budget,
+          role,
+          harness,
+        )
+        if (workflow !== undefined) this.assertWorkflowClaim(taskId)
+        const step = this.workflowAgent
+        if (step === null || !step.pauseRequested || run.ok || run.contextExceeded) {
+          if (guided && resumeFrom !== null && isMissingSession(run.detail ?? '')) {
+            resumeFrom = null
+            continue
+          }
+          return { ...run, resumedFrom: resumeFrom, prompt: opts.prompt, guided }
+        }
+
+        if (budget !== null) this.throwIfBudgetExhausted(taskId, budget)
+        budget?.pause()
+        try {
+          step.quiesced = true
+          store.append(taskId, { type: 'workflow.intervention', phase, action: 'paused' })
+          while (step.guidance === null) {
+            await Bun.sleep(PARK_POLL_MS)
+            this.assertWorkflowClaim(taskId)
+          }
+          this.assertWorkflowClaim(taskId)
+          store.append(taskId, { type: 'workflow.intervention', phase, action: 'resumed' })
+        } finally {
+          budget?.resume()
+        }
+        resumeFrom = run.sessionId
+        guided = true
+        opts = {
+          ...opts,
+          prompt: `${opts.prompt}\n\nThe operator paused this step. Continue this same step using the preserved worktree and follow the original scope and output requirements.\n\nOperator guidance:\n${step.guidance}`,
+        }
+      }
+    } finally {
+      this.workflowAgent = null
+    }
+  }
+
+  private async runAgentProcess(
+    taskId: string,
+    resumeFrom: string | null,
+    opts: RunnerAgentOptions,
+    phase: string,
+    budget: TaskBudget | null,
+    role: AgentRole,
+    harness: Harness,
   ): Promise<{
     sessionId: string | null
     ok: boolean
@@ -2004,18 +2819,27 @@ export class Runner {
     effort: string | null
     contextExceeded: boolean
   }> {
-    const { store } = this.deps
+    const { store, config, workflow } = this.deps
+    const implement = config.harness.implement
+    const workflowReadOnly = workflow !== undefined && opts.permissions === 'read-only'
+    const { customStep, ...startOpts } = opts
+    const before = customStep && workflowReadOnly ? await this.snapshotWorktree(opts.cwd) : null
     const runState = runStateDir(taskId)
     mkdirSync(runState, { recursive: true })
     const spawn = {
-      ...opts,
+      ...startOpts,
+      ...(workflow === undefined ? {} : { model: implement.model, effort: implement.effort }),
+      ...(workflowReadOnly ? { extraArgs: [] } : {}),
       ...(opts.seat !== undefined
         ? {}
-        : role === 'review' || this.deps.config.harness.implement.seat === undefined
+        : role === 'review' || implement.seat === undefined
           ? {}
-          : { seat: this.deps.config.harness.implement.seat }),
+          : { seat: implement.seat }),
       env: {
-        AMAGI_TASK_TOKEN: store.token(taskId),
+        AMAGI_TASK_TOKEN:
+          workflowReadOnly || customStep || (workflow !== undefined && phase === 'demo')
+            ? ''
+            : store.token(taskId),
         // The git shim scopes itself to the task worktree and the main
         // checkout, and logs rejected calls into the run state dir.
         AMAGI_WORKTREE: opts.cwd,
@@ -2024,20 +2848,35 @@ export class Runner {
       },
     }
     const reflogBefore = await headReflog(opts.cwd, this.exec)
+    if (customStep && reflogBefore === null) {
+      throw new Error(`${phase} cannot verify the worktree HEAD before starting`)
+    }
     this.throwIfCancelled(taskId)
+    if (workflow !== undefined) this.assertWorkflowClaim(taskId)
     const seqBefore = store.recentEvents(taskId, 1)[0]?.seq ?? 0
     const proc: AgentProcess =
       resumeFrom === null ? harness.start(spawn) : harness.resume(resumeFrom, spawn)
     this.currentProcess = proc
+    const step: ActiveWorkflowAgent | null =
+      workflow === undefined
+        ? null
+        : {
+            id: crypto.randomUUID(),
+            phase,
+            process: proc,
+            exited: false,
+            stop: null,
+            pauseRequested: false,
+            quiesced: false,
+            guidance: null,
+          }
+    this.workflowAgent = step
     let exited = false
-    void proc.done.then(
-      () => {
-        exited = true
-      },
-      () => {
-        exited = true
-      },
-    )
+    const markExited = () => {
+      exited = true
+      if (step !== null) step.exited = true
+    }
+    void proc.done.then(markExited, markExited)
     let budgetPausedForSeat = false
 
     // The store is the shared interrupt channel: `amagi stop` or the API parks
@@ -2048,10 +2887,10 @@ export class Runner {
         budget?.resume()
         budgetPausedForSeat = false
       }
-      if (store.task(taskId)?.state !== 'cancelled') return
-      this.cancelled = true
+      if (store.task(taskId)?.state === 'cancelled') this.cancelled = true
+      if (!this.cancelled && (step === null || this.workflowClaimActive(taskId))) return
       clearInterval(cancelWatch)
-      void proc.kill()
+      void this.stopAgent(proc).catch(() => undefined)
     }, 500)
 
     // The stream is persisted anyway, so a failure is mined from what the
@@ -2065,8 +2904,8 @@ export class Runner {
     try {
       // The resolved model only exists once the harness reports it (claude's
       // init line), so the started event lands on the first stream event.
-      const effort = proc.effort ?? null
-      let model = opts.model ?? null
+      const effort = proc.effort ?? (workflow === undefined ? null : (spawn.effort ?? null))
+      let model = spawn.model ?? null
       let started = false
       let reportedSession: string | null = null
       let contextExceeded = false
@@ -2081,7 +2920,7 @@ export class Runner {
         }
         if (!started && event.kind !== 'status') {
           started = true
-          model = proc.model ?? opts.model ?? null
+          model = proc.model ?? spawn.model ?? null
           store.append(taskId, {
             type: 'agent.started',
             role,
@@ -2125,14 +2964,14 @@ export class Runner {
         if (this.observeContext(taskId, event, role)) {
           // Hard limit reached: stop the agent now rather than let it degrade.
           contextExceeded = true
-          await proc.kill()
+          await this.stopAgent(proc)
           break
         }
         const spent = budget?.spentReason() ?? null
         if (spent !== null) {
           budgetSpent = spent
           try {
-            await proc.kill()
+            await this.stopAgent(proc)
           } catch {
             // The budget stop stands even when the kill races the process's own exit.
           }
@@ -2144,16 +2983,29 @@ export class Runner {
       if (budgetPausedForSeat) budget?.resume()
 
       const outcome = await proc.done
+      const sessionId =
+        outcome.sessionId ??
+        (step?.pauseRequested ? (proc.sessionId ?? reportedSession ?? resumeFrom) : null)
       store.append(taskId, {
         type: 'agent.exited',
         role,
         exitCode: outcome.exitCode,
-        sessionId: outcome.sessionId,
+        sessionId,
       })
+      await step?.stop
       if (budgetSpent !== null) throw new BudgetExhaustedError(taskId, budgetSpent)
+      if (before !== null && !sameStrings(before, await this.snapshotWorktree(opts.cwd))) {
+        throw new Error(`${phase} modified the worktree during a read-only step`)
+      }
+      if (customStep && reflogBefore !== null) {
+        const reflogAfter = await headReflog(opts.cwd, this.exec)
+        if (reflogAfter === null || !sameStrings(reflogBefore, reflogAfter)) {
+          throw new Error(`${phase} changed the worktree HEAD outside the runner's commit path`)
+        }
+      }
 
       let detail: string | null = null
-      if (!outcome.ok && !this.cancelled && !contextExceeded) {
+      if (!outcome.ok && !this.cancelled && !contextExceeded && !step?.pauseRequested) {
         detail =
           outcome.stderr.trim() ||
           resultSummary ||
@@ -2164,7 +3016,7 @@ export class Runner {
         store.append(taskId, { type: 'error', message: `agent failed: ${detail}`, fatal: false })
       }
       return {
-        sessionId: outcome.sessionId,
+        sessionId,
         ok: outcome.ok,
         detail,
         summary: outcome.summary,
@@ -2178,11 +3030,12 @@ export class Runner {
       // the agent editing the worktree and holding its seat.
       if (!exited) {
         try {
-          await proc.kill()
+          await this.stopAgent(proc)
         } catch {
           // The original error matters more than a kill racing the process's own exit.
         }
       }
+      if (step !== null) await proc.done.catch(() => undefined)
       if (this.currentProcess === proc) this.currentProcess = null
       clearInterval(cancelWatch)
       await this.recordGitBypass(taskId, opts.cwd, reflogBefore, seqBefore)
@@ -2311,6 +3164,7 @@ export class Runner {
     let model: string | null = null
     let effort: string | null = null
     let runOpts = opts
+    let retryPrompt = opts.prompt
     const implement = config.harness.implement
     const holdKey = usageHoldKey(
       harness.kind,
@@ -2325,8 +3179,8 @@ export class Runner {
       const releaseProbe = await acquireUsageProbe(holdKey, () => this.isCancelled(taskId))
       if (waitingOnUsageHold && !this.isCancelled(taskId)) this.transition(taskId, retryState)
       let run: Awaited<ReturnType<Runner['runAgent']>>
-      const resumedFrom = sessionId
       try {
+        if (lease?.isLost) throw new LeaseLostError(taskId)
         run = await this.runAgent(taskId, sessionId, runOpts, phase, budget, role, harness)
       } catch (err) {
         releaseProbe?.()
@@ -2337,6 +3191,10 @@ export class Runner {
       } catch (err) {
         releaseProbe?.()
         throw err
+      }
+      if (run.guided) {
+        retryPrompt = run.prompt
+        runOpts = { ...runOpts, prompt: retryPrompt }
       }
       sessionId = run.sessionId
       summary = run.summary
@@ -2371,7 +3229,7 @@ export class Runner {
         sessionId = null
         this.peakContext = 0
         this.contextWarned = false
-        runOpts = { ...runOpts, prompt: withRestartHandoff(opts.prompt, handoff) }
+        runOpts = { ...runOpts, prompt: withRestartHandoff(retryPrompt, handoff) }
         if (retryState !== 'fixing') this.transition(taskId, retryState)
         releaseProbe?.()
         continue
@@ -2387,7 +3245,7 @@ export class Runner {
       }
       // A reclaimed run resumes the interrupted session, which the harness may
       // have dropped since; the work is in the worktree, so start fresh on it.
-      if (resumedFrom !== null && isMissingSession(run.detail ?? '')) {
+      if (run.resumedFrom !== null && isMissingSession(run.detail ?? '')) {
         store.append(taskId, {
           type: 'retry.scheduled',
           attempt,
@@ -2460,272 +3318,31 @@ export class Runner {
     }
   }
 
-  private checkCommands(): string[] {
-    return configuredCheckCommands(this.deps.config.checks)
-  }
-
-  private async preflight(taskId: string, cwd: string): Promise<void> {
-    const commands = beforeCheckCommands(this.deps.config.checks)
-    const results: CheckResult[] = []
-    for (const command of commands) {
-      const result = await this.runCheckCommand(taskId, cwd, command)
-      if (this.isCancelled(taskId)) throw new RunCancelledError(taskId)
-      const check = {
-        command,
-        exitCode: result.exitCode,
-        output: `${result.stdout}${result.stderr}`.slice(-8000),
-      }
-      results.push(check)
-      if (result.exitCode !== 0) {
-        this.deps.store.append(taskId, { type: 'checks.finished', ok: false, results })
-        throw new Error(
-          `preflight failed before implementation: ${command}\n${check.output}`.trim(),
-        )
-      }
-    }
-  }
-
-  private async runChecks(taskId: string, cwd: string): Promise<CheckResult[]> {
-    let changedTooling: string[]
+  private async worktreeToolingFailures(cwd: string): Promise<CheckResult[]> {
     try {
       const { forge, repo } = this.deps.config
       const base = await diffBase(this.exec, cwd, forge.remote, repo.baseBranch)
-      changedTooling = await changedCheckTooling(cwd, this.exec, base)
+      return await checkWorktreeTooling(this.exec, cwd, base)
     } catch (error) {
-      return [
-        {
-          command: 'amagi check-tooling guard',
-          exitCode: 1,
-          output: errMsg(error),
-        },
-      ]
-    }
-    if (changedTooling.length > 0) {
-      return [
-        {
-          command: 'amagi check-tooling guard',
-          exitCode: 1,
-          output: `check tooling files changed in the task worktree:\n${changedTooling.join('\n')}`,
-        },
-      ]
-    }
-    const results: CheckResult[] = []
-    for (const command of this.checkCommands()) {
-      const r = await this.runCheckCommand(taskId, cwd, command)
-      results.push({
-        command,
-        exitCode: r.exitCode,
-        output: `${r.stdout}${r.stderr}`.slice(-8000),
-      })
-      if (r.exitCode !== 0) break
-    }
-    return results
-  }
-
-  private async runCheckCommand(taskId: string, cwd: string, command: string) {
-    const cancelWatch = setInterval(() => {
-      if (this.deps.store.task(taskId)?.state === 'cancelled') this.checksAbort.abort()
-    }, 500)
-    let pending = `$ ${command}\n`
-    const flush = (all: boolean) => {
-      const end = all ? pending.length : pending.lastIndexOf('\n') + 1
-      if (end === 0) return
-      this.deps.store.append(taskId, { type: 'checks.output', text: pending.slice(0, end) })
-      pending = pending.slice(end)
-    }
-    flush(false)
-    const flushTimer = setInterval(() => flush(false), CHECK_OUTPUT_FLUSH_MS)
-    try {
-      const isolated = await sandboxProjectCommand(command, cwd)
-      pending += isolated.servicesLog
-      const result = await this.exec(isolated.command, {
-        cwd,
-        env: isolated.env,
-        timeoutMs: this.deps.config.checks.timeoutSec * 1000,
-        signal: this.checksAbort.signal,
-        onOutput: (text) => {
-          pending += text
-        },
-      })
-      return { ...result, stdout: `${isolated.servicesLog}${result.stdout}` }
-    } finally {
-      clearInterval(cancelWatch)
-      clearInterval(flushTimer)
-      flush(true)
+      return [{ command: 'amagi check-tooling guard', exitCode: 1, output: errMsg(error) }]
     }
   }
 
-  private async runCheckRounds(
-    task: TrackerTask,
-    cwd: string,
-    initialRun: AgentRun,
-    lease: Lease,
-    budget: TaskBudget,
-    onExhausted: 'recover' | 'needs-human' = 'recover',
-  ): Promise<AgentRun | null> {
-    const { config, store } = this.deps
-    let run = initialRun
-    let recoveryGiven = false
-    let recoveryRetry = false
-    for (let round = 0; round <= config.loop.maxCheckRounds; round++) {
-      this.throwIfCancelled(task.id)
-      this.transition(task.id, 'checks')
-      const results = await this.runChecks(task.id, cwd)
-      if (this.isCancelled(task.id)) throw new RunCancelledError(task.id)
-      this.throwIfBudgetExhausted(task.id, budget)
-      const ok = results.every((result) => result.exitCode === 0)
-      store.append(task.id, { type: 'checks.finished', ok, results })
-      if (ok) return run
-
-      if (round === config.loop.maxCheckRounds || (run.sessionId === null && !recoveryRetry)) {
-        if (onExhausted === 'needs-human') {
-          this.transition(task.id, 'needs_human', 'project checks still failing after review fix')
-          return null
-        }
-        if (!recoveryGiven) {
-          recoveryGiven = true
-          const action = await this.recoverFailingChecks(task.id, results, lease, budget)
-          if (action === null) return null
-          if (action === 'park') {
-            this.transition(task.id, 'needs_human', 'project checks still failing')
-            return null
-          }
-          if (action === 'rebase') {
-            const result = await this.updateFromBase(cwd)
-            if (result !== 'updated') {
-              const reason =
-                result === 'autostash-conflict'
-                  ? 'project checks still failing; local changes conflicted while updating the worktree to the latest base'
-                  : 'project checks still failing; updating the worktree to the latest base failed'
-              this.transition(task.id, 'needs_human', reason)
-              return null
-            }
-          }
-          recoveryRetry = true
-          round = -1
-          continue
-        }
-        this.transition(task.id, 'needs_human', 'project checks still failing')
-        return null
-      }
-
-      this.transition(task.id, 'implementing')
-      const fix = await this.runAgentWithRetry(
-        task.id,
-        run.sessionId,
-        {
-          cwd,
-          prompt: fixChecksPrompt(results),
-          permissions: config.harness.implement.permissions,
-          extraArgs: config.harness.implement.extraArgs,
-        },
-        'fix checks',
-        lease,
-        budget,
-      )
-      if (fix.stopped) return null
-      run = mergeFixRun(run, fix)
-      if (lease.isLost) throw new LeaseLostError(task.id)
-
-      const resumed = await this.parkAndResume(task.id, run.sessionId, cwd, lease, budget)
-      if (resumed === null) return null
-      run = mergeFixRun(run, resumed)
-    }
-    return null
-  }
-
-  /**
-   * Checks failed at the end of the fix rounds. Instead of parking the task
-   * silently, ask the operator how to proceed and apply the answer. Returns
-   * the chosen action, or null when the run must stop (cancelled, budget
-   * spent, or no answer within the parking window).
-   */
-  private async recoverFailingChecks(
-    taskId: string,
-    results: CheckResult[],
-    lease: Lease,
-    budget: TaskBudget,
-  ): Promise<'retry' | 'rebase' | 'park' | null> {
-    const { store, config } = this.deps
-    const failed = results.filter((r) => r.exitCode !== 0)
-    const detail = failed
-      .map((r) => `$ ${r.command}\nexit ${r.exitCode}\n${r.output.trim()}`)
-      .join('\n')
-    const question = [
-      'Project checks still failing. The agent could not fix them.',
-      '',
-      detail,
-      '',
-      'How should I proceed?',
-    ].join('\n')
-    const options = [
-      'retry: run another fix round',
-      'rebase: update the worktree from the latest base and retry',
-      'park: park the task for manual attention',
-    ]
-
-    const questionId = crypto.randomUUID()
-    this.transition(taskId, 'implementing')
-    store.append(taskId, { type: 'question.asked', questionId, question, options, gateRef: null })
-    this.transition(taskId, 'awaiting_answer')
-
-    const deadline = Date.now() + config.loop.questionParkTimeoutSec * 1000
-    while (Date.now() < deadline) {
-      this.throwIfCancelled(taskId)
-      this.throwIfBudgetExhausted(taskId, budget)
-      if (lease.isLost) throw new LeaseLostError(taskId)
-      if (this.isCancelled(taskId)) return null
-      const q = store.question(questionId)
-      if (q !== null && q.answer !== null) {
-        this.transition(taskId, 'implementing')
-        if (/^rebase\b/.test(q.answer)) return 'rebase'
-        if (/^retry\b/.test(q.answer)) return 'retry'
-        return 'park'
-      }
-      await new Promise((resolve) => setTimeout(resolve, PARK_POLL_MS))
-    }
-
-    this.transition(taskId, 'needs_human', 'no answer within the parking window')
-    return null
-  }
-
-  /**
-   * Brings the worktree up to date with the latest base branch, preserving the
-   * agent's uncommitted changes. A stale worktree (checks that pass on a fresh
-   * base, or a recipe the base added after this worktree was created) is the
-   * usual reason checks fail that a fresh base would pass.
-   */
-  private async updateFromBase(cwd: string): Promise<'updated' | 'failed' | 'autostash-conflict'> {
-    const { config } = this.deps
-    const tokenCfg = await gitTokenConfig(
-      this.exec,
-      this.deps.repoRoot,
-      config.forge.remote,
-      forgeToken(config.forge.kind, this.deps.repoRoot),
-      config.forge.kind,
-    )
-    const fetch = await this.exec(['git', 'fetch', config.forge.remote, config.repo.baseBranch], {
-      cwd,
-      env: tokenCfg,
-    })
-    if (fetch.exitCode !== 0) return 'failed'
-
-    const rebase = await this.exec(
-      ['git', 'rebase', '--autostash', `${config.forge.remote}/${config.repo.baseBranch}`],
-      { cwd },
-    )
-    if (
-      /(?:applying autostash resulted in conflicts|local changes are stashed, however applying them\s+resulted in conflicts)/i.test(
-        `${rebase.stdout}\n${rebase.stderr}`,
-      )
-    ) {
-      return 'autostash-conflict'
-    }
-    if (rebase.exitCode !== 0) {
-      await this.exec(['git', 'rebase', '--abort'], { cwd })
-      return 'failed'
-    }
-    return 'updated'
+  private async verifyWorktree(taskId: string, cwd: string, budget: TaskBudget): Promise<boolean> {
+    this.throwIfCancelled(taskId)
+    this.startWorkflowStep(taskId, 'checks')
+    this.transition(taskId, 'checks')
+    const results = await this.worktreeToolingFailures(cwd)
+    this.throwIfCancelled(taskId)
+    this.throwIfBudgetExhausted(taskId, budget)
+    const ok = results.length === 0
+    this.deps.store.append(taskId, { type: 'checks.finished', ok, results })
+    this.finishWorkflowStep(taskId, ok ? 'Passed' : 'Failed', results[0]?.output)
+    if (ok) return !this.parkOnOutcome(taskId, 'checksPassed', 'Worktree safety passed')
+    const reason = `Worktree safety failed: ${results[0]?.output}`
+    if (!this.parkOnOutcome(taskId, 'checksFailed', reason))
+      this.transition(taskId, 'needs_human', reason)
+    return false
   }
 
   /** Returns false when the agent changed nothing, which is a failure worth surfacing. */

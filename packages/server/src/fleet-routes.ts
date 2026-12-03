@@ -1,8 +1,6 @@
 import {
   addForgeCredential,
-  beforeCheckCommands,
   Config,
-  configuredCheckCommands,
   errMsg,
   ForgeKind,
   forgeTokenStates,
@@ -17,7 +15,6 @@ import {
   newWorkerId,
   pickForgeCredential,
   type RunServiceApi,
-  readRepoChecks,
   removeForgeCredential,
   updateForgeCredential,
   WorkerConfig,
@@ -29,7 +26,6 @@ import { Hono } from 'hono'
 import * as z from 'zod'
 import { resolveSetup, resolveWorkspace, valid } from './route-utils.ts'
 import {
-  ChecksBody,
   ForgeCredentialCreateBody,
   ForgeCredentialParam,
   ForgeCredentialUpdateBody,
@@ -69,56 +65,11 @@ export function createFleetRoutes({
   validateGitIdentity,
 }: FleetRouteDeps) {
   return new Hono()
-    .get('/api/repos/:repo/checks', valid('param', RepoParam), (c) => {
-      const { repo } = c.req.valid('param')
-      const entry = workspaces.list().find((candidate) => candidate.key === repo)
-      if (entry === undefined) return c.json({ error: `unknown repository ${repo}` }, 404)
-      const checks = readRepoChecks(entry.path)
-      let configured = true
-      try {
-        loadConfig(entry.path)
-      } catch {
-        configured = false
-      }
-      return c.json({
-        before: beforeCheckCommands(checks),
-        commands: configuredCheckCommands(checks),
-        timeoutSec: checks.timeoutSec,
-        configured,
-      })
-    })
-    .patch('/api/repos/:repo/checks', valid('param', RepoParam), valid('json', ChecksBody), (c) => {
-      const { repo } = c.req.valid('param')
-      const checks = c.req.valid('json')
-      const patch =
-        'commands' in checks
-          ? {
-              commands: checks.commands,
-              ...(checks.before === undefined ? {} : { before: checks.before }),
-              ...(checks.timeoutSec === undefined ? {} : { timeoutSec: checks.timeoutSec }),
-              format: null,
-              lint: null,
-              test: null,
-            }
-          : checks
-      if (!workspaces.updateChecks(repo, patch)) {
-        return c.json({ error: `unknown repository ${repo}` }, 404)
-      }
-      const entry = workspaces.list().find((candidate) => candidate.key === repo)
-      if (entry === undefined) return c.json({ error: `unknown repository ${repo}` }, 404)
-      const saved = readRepoChecks(entry.path)
-      return c.json({
-        before: beforeCheckCommands(saved),
-        commands: configuredCheckCommands(saved),
-        timeoutSec: saved.timeoutSec,
-        configured: true,
-      })
-    })
     .get('/api/repos/:repo/settings', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
       const ws = resolveSetup(workspaces, repo)
       return c.json({
-        autoQueue: ws.config.loop.autoQueue,
+        autoQueue: false,
         autoRebase: ws.config.loop.autoRebase,
         epicCloseEnabled: ws.config.watchers.epicClose.enabled,
         epicCloseAvailable: ws.config.tracker.kind === 'beads',
@@ -144,7 +95,6 @@ export function createFleetRoutes({
         const { repo } = c.req.valid('param')
         const ws = resolveSetup(workspaces, repo)
         const {
-          autoQueue,
           autoRebase,
           epicCloseEnabled,
           ntfyTopic,
@@ -156,17 +106,6 @@ export function createFleetRoutes({
           forgeRemote,
           forgeCredentials,
         } = c.req.valid('json')
-        if (reviewEnabled !== undefined || reviewMaxRounds !== undefined) {
-          const parsed = Config.safeParse({
-            ...ws.config,
-            review: {
-              ...ws.config.review,
-              ...(reviewEnabled === undefined ? {} : { enabled: reviewEnabled }),
-              ...(reviewMaxRounds === undefined ? {} : { maxRounds: reviewMaxRounds }),
-            },
-          })
-          if (!parsed.success) return c.json({ error: z.prettifyError(parsed.error) }, 400)
-        }
         const remotes = gitRemotes(ws.root)
         if (forgeRemote != null && !remotes.includes(forgeRemote)) {
           return c.json({ error: `no git remote named ${forgeRemote}` }, 400)
@@ -194,14 +133,7 @@ export function createFleetRoutes({
                   remote: forgeRemote ?? null,
                 },
               }),
-          ...(autoQueue === undefined && autoRebase === undefined
-            ? {}
-            : {
-                loop: {
-                  ...(autoQueue === undefined ? {} : { autoQueue }),
-                  ...(autoRebase === undefined ? {} : { autoRebase }),
-                },
-              }),
+          ...(autoRebase === undefined ? {} : { loop: { autoRebase } }),
           ...(ntfyTopic === undefined &&
           ntfyServer === undefined &&
           desktopFailureAlerts === undefined
@@ -236,21 +168,12 @@ export function createFleetRoutes({
           forgeRemote !== undefined ||
           forgeCredentials !== undefined
         ) {
-          const { kind, remote } = loadConfig(ws.root, { allowIncompleteChecks: true }).config.forge
+          const { kind, remote } = loadConfig(ws.root).config.forge
           ws.config.forge.kind = kind
           ws.config.forge.remote = remote
         }
-        if (autoQueue !== undefined) {
-          ws.config.loop.autoQueue = autoQueue
-          const service = runnerFor(repo)
-          if (service !== undefined) {
-            const workersEnabled =
-              workspaces.list().find((entry) => entry.key === repo)?.workers === true
-            service.setAutoQueue(autoQueue && workersEnabled)
-          }
-        }
         return c.json({
-          autoQueue: ws.config.loop.autoQueue,
+          autoQueue: false,
           autoRebase: ws.config.loop.autoRebase,
           epicCloseEnabled: ws.config.watchers.epicClose.enabled,
           epicCloseAvailable: ws.config.tracker.kind === 'beads',
@@ -349,12 +272,6 @@ export function createFleetRoutes({
         if (!workspaces.updateParticipation(repo, participation)) {
           return c.json({ error: `unknown repository ${repo}` }, 404)
         }
-        const service = runnerFor(repo)
-        if (body.workers !== undefined && service !== undefined) {
-          service.setAutoQueue(
-            resolveWorkspace(workspaces, repo).config.loop.autoQueue && body.workers,
-          )
-        }
         const entry = workspaces.list().find((e) => e.key === repo)
         return c.json({ workers: entry?.workers ?? false, watchers: entry?.watchers ?? false })
       },
@@ -438,8 +355,7 @@ export function createFleetRoutes({
           }
         }
         writeConfig(ws.root, { worker: workers })
-        ws.config.worker = loadConfig(ws.root, { allowIncompleteChecks: true }).config.worker
-        runnerFor(repo)?.fleetChanged()
+        ws.config.worker = loadConfig(ws.root).config.worker
         return c.json({ workers: ws.config.worker })
       },
     )

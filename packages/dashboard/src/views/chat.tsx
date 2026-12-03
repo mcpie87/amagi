@@ -1,4 +1,5 @@
 import type { StoredEvent } from '@amagi/core/events'
+import type { ChatConversation } from '@amagi/core/store/store'
 import { taskEvents } from '@amagi/core/view'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { SquarePen } from 'lucide-react'
@@ -34,23 +35,13 @@ import {
 } from '../components/ui/sidebar.tsx'
 import { Markdown } from '../markdown.tsx'
 import { chatRoute } from '../routes.tsx'
-import { useDashboard } from '../store.tsx'
+import { useDashboard, useRepoState } from '../store.tsx'
 import { Icon } from '../ui.tsx'
+import { IssueForm, IssueFormModal } from './issue-form.tsx'
+import { secondary } from './settings-ui.tsx'
 
 type ChatMessage = { id: string; role: 'user' | 'assistant'; content: string }
-type ChatThread = {
-  id: string
-  title: string
-  updatedAt: number
-  harness: string
-  model: string
-  customModel?: boolean
-  effort: string
-  messages: ChatMessage[]
-  /** Binds the thread to a task: the agent works in its worktree and asks amagi for git writes. */
-  taskId?: string
-  /** The harness session a task thread resumes on its next message. */
-  sessionId?: string
+type ChatThread = ChatConversation & {
   /** This thread is stored on the server and kept in the page URL. */
   shared?: boolean
 }
@@ -110,6 +101,9 @@ function sameChatThread(a: ChatThread, b: ChatThread): boolean {
     a.effort === b.effort &&
     a.taskId === b.taskId &&
     a.sessionId === b.sessionId &&
+    a.plan?.issueId === b.plan?.issueId &&
+    a.plan?.draft?.title === b.plan?.draft?.title &&
+    a.plan?.draft?.description === b.plan?.draft?.description &&
     a.messages.length === b.messages.length &&
     a.messages.every((message, index) => {
       const other = b.messages[index]
@@ -666,13 +660,18 @@ const SUGGESTIONS = ['Summarize this repository', 'Explain a file', 'Help me deb
 
 export function ChatView() {
   const { selected, repos, selectRepo } = useDashboard()
-  const { repo: linkedRepo, chat, thread: legacyThread } = useSearch({ from: chatRoute.id })
+  const { repo: linkedRepo, chat, thread: legacyThread, triage } = useSearch({ from: chatRoute.id })
   const thread = chat ?? legacyThread
   useEffect(() => {
-    if (linkedRepo !== undefined && repos?.some((repo) => repo.key === linkedRepo)) {
+    if (
+      selected !== null &&
+      linkedRepo !== undefined &&
+      selected !== linkedRepo &&
+      repos?.some((repo) => repo.key === linkedRepo)
+    ) {
       selectRepo(linkedRepo)
     }
-  }, [linkedRepo, repos, selectRepo])
+  }, [selected, linkedRepo, repos, selectRepo])
 
   if (
     linkedRepo !== undefined &&
@@ -682,18 +681,31 @@ export function ChatView() {
     return <p className="p-6 text-sm text-fg-muted">Repository “{linkedRepo}” is unavailable.</p>
   }
   const repo = linkedRepo ?? selected
-  return <ChatWorkspace key={repo ?? ''} repo={repo} threadTarget={thread} />
+  if (repo === null)
+    return <p className="p-6 text-sm text-fg-muted">Select a repository to start a chat.</p>
+  return <ChatWorkspace key={repo} repo={repo} threadTarget={thread} triageTarget={triage} />
 }
 
 // Keyed by repo: threads load from that repo's storage on mount, so a stale write can't cross repos.
-function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarget?: string }) {
-  const { state, resyncStream } = useDashboard()
-  const { triage: triageTarget } = useSearch({ from: chatRoute.id })
+export function ChatWorkspace({
+  repo,
+  threadTarget,
+  triageTarget,
+  onIssueFiled,
+}: {
+  repo: string | null
+  threadTarget: string | undefined
+  triageTarget?: string | undefined
+  onIssueFiled?: (id: string) => void
+}) {
+  const embedded = onIssueFiled !== undefined
+  const { resyncStream } = useDashboard()
+  const state = useRepoState(repo)
   const navigate = useNavigate()
   // StrictMode replays effects; one click must open exactly one triage thread.
   const startedTriage = useRef<string | null>(null)
   const [threads, setThreads] = useState<ChatThread[]>(() =>
-    repo === null ? [] : readThreads(repo),
+    embedded || repo === null ? [] : readThreads(repo),
   )
   const [activeId, setActiveId] = useState<string | null>(null)
   const activeIdRef = useRef<string | null>(null)
@@ -708,6 +720,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
   const sendingRef = useRef(false)
   const [activity, setActivity] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [reviewing, setReviewing] = useState(false)
   const [showJump, setShowJump] = useState(false)
   const [sharedLoaded, setSharedLoaded] = useState<string | null>(null)
   const sharedSnapshots = useRef(new Map<string, ChatThread>())
@@ -717,6 +730,9 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
   // Follow the stream only while the reader is at the bottom; scrolling up pins the view.
   const stickToBottom = useRef(true)
   const activeThread = threads.find((thread) => thread.id === activeId)
+  const plan = activeThread?.plan
+  const draft = plan?.draft
+  const filedIssue = plan?.issueId
   const activeHarness = activeThread?.harness
   const activeMessages = activeThread?.messages ?? []
   const lastMessage = activeMessages.at(-1)
@@ -726,9 +742,11 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
     activeTaskId === undefined ? [] : pendingGitRequests(taskEvents(state, activeTaskId))
   const needsThread = options !== null && activeThread === undefined && threadTarget === undefined
   const loadingShared = threadTarget !== undefined && sharedLoaded !== threadTarget
-  const history = threads
-    .filter((thread) => thread.messages.length > 0)
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+  const history = embedded
+    ? []
+    : threads
+        .filter((thread) => thread.messages.length > 0)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
   const groups: { label: string; threads: ChatThread[] }[] = []
   for (const thread of history) {
     const label = groupLabel(thread.updatedAt)
@@ -803,7 +821,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
 
   // Written once a turn ends, not on every streamed chunk.
   useEffect(() => {
-    if (repo === null || sending) return
+    if (embedded || repo === null || sending) return
     try {
       localStorage.setItem(
         storageKey(repo),
@@ -812,7 +830,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
     } catch {
       // The conversation remains available for this page visit if storage is full.
     }
-  }, [repo, threads, sending])
+  }, [embedded, repo, threads, sending])
 
   useEffect(() => {
     if (repo === null || threadTarget === undefined) return
@@ -828,6 +846,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
         })
         .then((thread) => {
           if (!active) return
+          if (embedded && thread.plan === undefined) throw new Error('This is not a task draft.')
           const sharedThread = { ...thread, shared: true }
           sharedSnapshots.current.set(thread.id, sharedThread)
           setThreads((current) => [
@@ -837,7 +856,9 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
           activeIdRef.current = thread.id
           setActiveId(thread.id)
           setError(null)
-          void navigate({ to: '/chat', search: { repo, chat: thread.id }, replace: true })
+          if (!embedded) {
+            void navigate({ to: '/chat', search: { repo, chat: thread.id }, replace: true })
+          }
         })
         .catch((err: unknown) => {
           if (active) setError(err instanceof Error ? err.message : 'could not load chat session')
@@ -851,7 +872,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
     return () => {
       active = false
     }
-  }, [repo, threadTarget, navigate])
+  }, [embedded, repo, threadTarget, navigate])
 
   useEffect(() => {
     if (
@@ -942,15 +963,15 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
   }, [needsThread, options, triageTarget])
 
   useEffect(() => {
-    if (activeId !== null) textareaRef.current?.focus()
-  }, [activeId])
+    if (activeId !== null && !reviewing) textareaRef.current?.focus()
+  }, [activeId, reviewing])
 
   useEffect(() => {
     const el = scrollRef.current
-    if (lastMessage !== undefined && el !== null && stickToBottom.current) {
+    if (lastMessage !== undefined && el !== null && !reviewing && stickToBottom.current) {
       el.scrollTop = el.scrollHeight
     }
-  }, [lastMessage])
+  }, [lastMessage, reviewing])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure on every value change, including the reset after send.
   useLayoutEffect(() => {
@@ -980,6 +1001,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
     stickToBottom.current = true
     setShowJump(false)
     activeIdRef.current = id
+    setReviewing(false)
     setActiveId(id)
     setError(null)
     if (repo === null) {
@@ -1101,6 +1123,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
               ...item,
               title: item.messages.length === 0 ? chatTitle(message) : item.title,
               updatedAt: Date.now(),
+              ...(item.plan === undefined ? {} : { plan: { ...item.plan, draft: null } }),
               messages: [...item.messages, userMessage, assistantMessage],
             }
           : item,
@@ -1134,7 +1157,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
         current.map((item) => (item.id === thread.id ? { ...item, shared: true } : item)),
       )
       sharedSnapshots.current.set(thread.id, { ...thread, shared: true })
-      if (activeIdRef.current === thread.id) {
+      if (!embedded && activeIdRef.current === thread.id) {
         void navigate({ to: '/chat', search: { repo, chat: thread.id }, replace: true })
       }
       if (response.body === null) throw new Error('chat response has no stream')
@@ -1166,9 +1189,20 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
           const result = JSON.parse(packet.data) as {
             ok?: boolean
             error?: string
+            draft?: NonNullable<ChatConversation['plan']>['draft']
             sessionId?: string | null
           }
           if (result.ok === false) setError(result.error ?? 'chat run failed')
+          if (result.draft !== undefined) {
+            const draft = result.draft
+            setThreads((current) =>
+              current.map((item) =>
+                item.id === thread.id && item.plan !== undefined
+                  ? { ...item, plan: { ...item.plan, draft } }
+                  : item,
+              ),
+            )
+          }
           const sessionId = result.sessionId
           if (thread.taskId !== undefined && typeof sessionId === 'string') {
             setThreads((current) =>
@@ -1217,7 +1251,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
         setActivity(null)
       }
       // A task turn may have asked for git writes; a stale event stream would hide the cards.
-      if (thread.taskId !== undefined) resyncStream()
+      if (thread.taskId !== undefined) resyncStream(repo)
     }
   }
 
@@ -1237,7 +1271,7 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
         result?: string
         error?: string
       } | null
-      resyncStream()
+      resyncStream(repo)
       if (!res.ok || body?.result === undefined) {
         setError(body?.error ?? `HTTP ${res.status}`)
         return
@@ -1258,104 +1292,76 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
     }
   }
 
-  return (
-    <SidebarProvider
-      shortcut={false}
-      className="relative -mx-4 -my-6 h-[100dvh] min-h-0 overflow-hidden bg-app sm:-mx-6"
-    >
-      <Sidebar collapsible="offcanvas">
-        <SidebarHeader className="pl-12">
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton
-                onClick={createThread}
-                disabled={options === null || options.harnesses.length === 0}
-              >
-                <span className="flex w-full items-center justify-between gap-2">
-                  <span className="group-data-[collapsible=icon]:hidden">New chat</span>
-                  <SquarePen aria-hidden="true" className="size-4 shrink-0" />
-                </span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarHeader>
-        <SidebarContent>
-          {groups.length === 0 && (
-            <p className="px-3 text-xs leading-5 text-fg-faint">
-              Your conversations will appear here.
-            </p>
-          )}
-          {groups.map((group) => (
-            <SidebarGroup key={group.label}>
-              <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
-              <SidebarMenu>
-                {group.threads.map((thread) => (
-                  <SidebarMenuItem key={thread.id}>
-                    <SidebarMenuButton
-                      isActive={thread.id === activeId}
-                      onClick={() => selectThread(thread)}
-                      title={thread.title}
-                    >
-                      <span>{thread.title}</span>
-                    </SidebarMenuButton>
-                    <SidebarMenuAction
-                      showOnHover
-                      aria-label={`Delete ${thread.title}`}
-                      title="Delete"
-                      onClick={() => deleteThread(thread.id)}
-                    >
-                      <Icon name="close" size={13} />
-                    </SidebarMenuAction>
-                  </SidebarMenuItem>
-                ))}
-              </SidebarMenu>
-            </SidebarGroup>
-          ))}
-        </SidebarContent>
-        <SidebarFooter>
-          <p className="truncate px-2 text-[11px] text-fg-faint">
-            {repo ?? 'No repository selected'}
-          </p>
-        </SidebarFooter>
-        <SidebarRail />
-      </Sidebar>
+  const issueForm =
+    reviewing && activeThread !== undefined && repo !== null && plan !== undefined && draft != null
+      ? {
+          repo,
+          mode: 'create' as const,
+          initial: draft,
+          planSessionId: activeThread.id,
+          onClose: () => setReviewing(false),
+          onSaved: (id: string) => {
+            setReviewing(false)
+            updateActive({ plan: { ...plan, draft: null, issueId: id } })
+            onIssueFiled?.(id)
+          },
+        }
+      : null
 
-      <SidebarTrigger
-        aria-label="Toggle chat sidebar"
-        title="Toggle chat sidebar"
-        className="absolute left-2 top-2.5 z-30"
-      />
+  if (embedded && issueForm !== null) {
+    return (
+      <div className="rounded-lg border border-line bg-surface p-4 sm:p-6">
+        <IssueForm {...issueForm} heading="Review issue draft" />
+      </div>
+    )
+  }
 
+  const ConversationTitle = embedded ? 'p' : 'h1'
+  const conversation = (
+    <>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-12 shrink-0 items-center gap-3 px-4 sm:px-6">
-          <h1 className="ml-20 min-w-0 flex-1 truncate text-sm font-medium text-fg md:ml-10">
-            {isEmpty ? '' : activeThread?.title}
-          </h1>
-          {activeTaskId !== undefined && (
+          <ConversationTitle
+            className={`min-w-0 flex-1 truncate text-sm font-medium text-fg ${embedded ? '' : 'ml-20 md:ml-10'}`}
+          >
+            {isEmpty && plan === undefined ? '' : activeThread?.title}
+          </ConversationTitle>
+          {activeTaskId !== undefined && repo !== null && (
             <Link
               to="/tasks/$id"
               params={{ id: activeTaskId }}
+              search={{ repo }}
               className="shrink-0 text-xs text-sky-ink hover:underline"
             >
               Open task {activeTaskId}
             </Link>
+          )}
+          {plan !== undefined && (
+            <span className="shrink-0 text-xs text-fg-muted">
+              {repo} · {plan.tracker}
+            </span>
           )}
         </header>
 
         <div className="relative flex min-h-0 flex-1 flex-col">
           {isEmpty ? (
             <div className="flex flex-1 flex-col items-center justify-end px-4 pb-8 text-center">
-              <img src={logoGlyph} alt="Amagi" className="mb-5 h-12 w-auto" />
+              {!embedded && <img src={logoGlyph} alt="Amagi" className="mb-5 h-12 w-auto" />}
               {loadingShared ? (
-                <h2 className="text-lg font-medium text-fg-strong">Opening chat…</h2>
-              ) : (
+                <p role="status" className="text-lg font-medium text-fg-strong">
+                  {embedded ? 'Opening task draft…' : 'Opening chat…'}
+                </p>
+              ) : embedded && plan === undefined ? null : (
                 <>
                   <h2 className="text-3xl font-normal tracking-tight text-fg-strong">
-                    What can I help with?
+                    {plan === undefined
+                      ? 'What can I help with?'
+                      : 'What task do you want to plan?'}
                   </h2>
                   <p className="mt-2 max-w-md text-sm text-fg-faint">
-                    Ask anything about {repo ?? 'this repository'}. The assistant can read it but
-                    not change it.
+                    {plan === undefined
+                      ? `Ask anything about ${repo ?? 'this repository'}. The assistant can read it but not change it.`
+                      : 'Describe the idea. Review and file the draft when it is ready. This will not start implementation.'}
                   </p>
                 </>
               )}
@@ -1433,8 +1439,38 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
                 {error}
               </p>
             )}
+            {filedIssue !== undefined ? (
+              <p role="status" className="mb-2 text-sm text-emerald-ink">
+                Filed {filedIssue}.
+                {embedded && (
+                  <>
+                    {' '}
+                    <Link
+                      to="/tasks/$id"
+                      params={{ id: filedIssue }}
+                      search={{ repo }}
+                      className="text-sky-ink hover:underline"
+                    >
+                      Open task
+                    </Link>
+                  </>
+                )}
+              </p>
+            ) : (
+              !sending &&
+              draft != null && (
+                <button
+                  type="button"
+                  className={`${secondary} mb-2`}
+                  onClick={() => setReviewing(true)}
+                >
+                  Review issue draft
+                </button>
+              )
+            )}
             <form
               onSubmit={send}
+              hidden={filedIssue !== undefined || (embedded && plan === undefined)}
               className="rounded-3xl border border-line-strong bg-surface shadow-[0_6px_24px_-12px_var(--shadow-color)] transition-colors focus-within:border-fg-dim"
             >
               <textarea
@@ -1446,7 +1482,13 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
                 rows={1}
                 maxLength={4000}
                 aria-label="Message"
-                placeholder={isEmpty ? 'How can I help you today?' : 'Reply…'}
+                placeholder={
+                  isEmpty
+                    ? plan === undefined
+                      ? 'How can I help you today?'
+                      : 'Describe the task…'
+                    : 'Reply…'
+                }
                 className="block max-h-60 w-full resize-none border-0 bg-transparent px-4 pt-3.5 pb-1 text-[15px] leading-6 text-fg-strong outline-none placeholder:text-fg-faint focus-visible:outline-none!"
               />
               <div className="flex items-center gap-2 px-2.5 pt-1 pb-2.5">
@@ -1485,13 +1527,16 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
                 )}
               </div>
             </form>
-            <p className="mt-2 text-center text-[11px] text-fg-faint">
-              Enter to send, Shift+Enter for a new line. Chats are kept in this browser.
-            </p>
+            {filedIssue === undefined && (!embedded || plan !== undefined) && (
+              <p className="mt-2 text-center text-[11px] text-fg-faint">
+                Enter to send, Shift+Enter for a new line.
+                {!embedded && ' Chats are kept in this browser.'}
+              </p>
+            )}
           </div>
         </div>
 
-        {isEmpty && (
+        {!embedded && isEmpty && plan === undefined && (
           <div className="flex flex-1 flex-wrap content-start justify-center gap-2 px-4 pt-3">
             {SUGGESTIONS.map((suggestion) => (
               <button
@@ -1510,6 +1555,87 @@ function ChatWorkspace({ repo, threadTarget }: { repo: string | null; threadTarg
           </div>
         )}
       </div>
+    </>
+  )
+
+  if (embedded) {
+    return (
+      <div className="flex h-[min(44rem,75dvh)] min-h-96 overflow-hidden rounded-lg border border-line bg-surface">
+        {conversation}
+      </div>
+    )
+  }
+
+  return (
+    <SidebarProvider
+      shortcut={false}
+      className="relative -mx-4 -my-6 h-[100dvh] min-h-0 overflow-hidden bg-app sm:-mx-6"
+    >
+      <Sidebar collapsible="offcanvas">
+        <SidebarHeader className="pl-12">
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                onClick={createThread}
+                disabled={options === null || options.harnesses.length === 0}
+              >
+                <span className="flex w-full items-center justify-between gap-2">
+                  <span className="group-data-[collapsible=icon]:hidden">New chat</span>
+                  <SquarePen aria-hidden="true" className="size-4 shrink-0" />
+                </span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarHeader>
+        <SidebarContent>
+          {groups.length === 0 && (
+            <p className="px-3 text-xs leading-5 text-fg-faint">
+              Your conversations will appear here.
+            </p>
+          )}
+          {groups.map((group) => (
+            <SidebarGroup key={group.label}>
+              <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+              <SidebarMenu>
+                {group.threads.map((thread) => (
+                  <SidebarMenuItem key={thread.id}>
+                    <SidebarMenuButton
+                      isActive={thread.id === activeId}
+                      onClick={() => selectThread(thread)}
+                      title={thread.title}
+                    >
+                      <span>{thread.title}</span>
+                    </SidebarMenuButton>
+                    <SidebarMenuAction
+                      showOnHover
+                      aria-label={`Delete ${thread.title}`}
+                      title="Delete"
+                      onClick={() => deleteThread(thread.id)}
+                    >
+                      <Icon name="close" size={13} />
+                    </SidebarMenuAction>
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            </SidebarGroup>
+          ))}
+        </SidebarContent>
+        <SidebarFooter>
+          <p className="truncate px-2 text-[11px] text-fg-faint">
+            {repo ?? 'No repository selected'}
+          </p>
+        </SidebarFooter>
+        <SidebarRail />
+      </Sidebar>
+
+      <SidebarTrigger
+        aria-label="Toggle chat sidebar"
+        title="Toggle chat sidebar"
+        className="absolute left-2 top-2.5 z-30"
+      />
+
+      {conversation}
+      {issueForm !== null && <IssueFormModal {...issueForm} />}
     </SidebarProvider>
   )
 }

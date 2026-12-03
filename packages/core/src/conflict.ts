@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { checkWorktreeTooling } from './check-tooling.ts'
 import { lintCommitMessage } from './commit-lint.ts'
 import { type Config, watcherHarnessConfig } from './config.ts'
 import type { PrDriver } from './drivers/pr.ts'
@@ -11,7 +12,6 @@ import { exec as defaultExec, type Exec, execOk } from './exec.ts'
 import { harnessStartOpts, makeHarness } from './factory.ts'
 import { commitFooter } from './footer.ts'
 import { withHeadReflogBypassCheck } from './git-bypass.ts'
-import { configuredCheckCommands, runMandatoryWorkerChecks } from './mandatory-checks.ts'
 import { cacheHome } from './paths.ts'
 import { type PointlessVerdict, parsePointlessVerdict } from './pointless.ts'
 import type { PrBodyMeta } from './pr-body.ts'
@@ -233,7 +233,6 @@ async function resolveConflictLocked(opts: ResolveConflictOptions): Promise<Reso
     iteration = iterationsFromLabels(opts.pr.labels)
     startIteration = iteration
     const verdictPath = join(tmpdir(), `amagi-conflict-${opts.pr.number}-${randomUUID()}.md`)
-    let checkRound = 0
     let checkResults: import('./events.ts').CheckResult[] | undefined
 
     if (!wt.conflicted) {
@@ -247,32 +246,24 @@ async function resolveConflictLocked(opts: ResolveConflictOptions): Promise<Reso
     for (;;) {
       const unmerged = await unmergedPaths(run, wt.path)
       if (unmerged.length === 0) {
-        const results = await runMandatoryWorkerChecks(
-          run,
-          wt.path,
-          opts.config.checks,
-          wt.baseOid,
-          true,
-        )
-        const ok = results.every((result) => result.exitCode === 0)
+        const results = await checkWorktreeTooling(run, wt.path, wt.baseOid, true)
+        const ok = results.length === 0
         if (taskId !== null) opts.store?.append(taskId, { type: 'checks.finished', ok, results })
-        if (ok) {
-          checkResults = results
-          break
-        }
-        checkRound++
-        checkResults = results
-        const detail = results
-          .filter((result) => result.exitCode !== 0)
-          .map((result) => `$ ${result.command}\nexit ${result.exitCode}\n${result.output.trim()}`)
-          .join('\n')
-        if (checkRound > opts.config.loop.maxCheckRounds) {
-          const reason = `PR #${opts.pr.number} conflict resolution failed mandatory checks:\n${detail}`
+        if (ok) break
+        if (checkResults !== undefined) {
+          const detail = results
+            .map(
+              (result) => `$ ${result.command}\nexit ${result.exitCode}\n${result.output.trim()}`,
+            )
+            .join('\n')
+          const reason = `PR #${opts.pr.number} conflict resolution failed the check tooling guard:\n${detail}`
           const parked = parkAtNeedsHuman(opts, reason)
           const message = `${reason}${parked ? '; parked the task at needs_human' : ''}`
           log('error', message)
+          rmSync(verdictPath, { force: true })
           return { ok: false, message, iteration }
         }
+        checkResults = results
       }
       if (
         unmerged.length > 0 &&
@@ -291,7 +282,6 @@ async function resolveConflictLocked(opts: ResolveConflictOptions): Promise<Reso
         worktree: wt.path,
         branch: wt.branch,
         baseBranch: opts.config.repo.baseBranch,
-        checks: configuredCheckCommands(opts.config.checks),
         conflictFiles: unmerged,
         ...(checkResults === undefined ? {} : { checkResults }),
         outPath: verdictPath,
@@ -343,14 +333,13 @@ async function resolveConflictLocked(opts: ResolveConflictOptions): Promise<Reso
         true,
       )
       if (!outcome.ok) {
-        const failedChecks = checkResults?.filter((result) => result.exitCode !== 0) ?? []
-        const checkDetail = failedChecks
+        const checkDetail = (checkResults ?? [])
           .map((result) => `$ ${result.command}\nexit ${result.exitCode}\n${result.output.trim()}`)
           .join('\n')
         const reason =
-          failedChecks.length === 0
+          checkResults === undefined
             ? null
-            : `PR #${opts.pr.number} conflict resolution failed mandatory checks:\n${checkDetail}\nRepair agent failed: ${agentError || agentFailure(outcome)}`
+            : `PR #${opts.pr.number} conflict resolution failed the check tooling guard:\n${checkDetail}\nRepair agent failed: ${agentError || agentFailure(outcome)}`
         const parked = reason === null ? false : parkAtNeedsHuman(opts, reason)
         const message =
           reason === null
@@ -404,15 +393,12 @@ async function resolveConflictLocked(opts: ResolveConflictOptions): Promise<Reso
       verdict?.verdict && verdict.verdict !== 'RESOLVED'
         ? `; agent verdict: ${verdict.verdict}`
         : ''
-    const verification = checkResults?.length
-      ? `. Verification: ${checkResults.map((result) => `${result.command} passed`).join('; ')}`
-      : ''
     const message =
       !wt.conflicted && ok
-        ? `base merges cleanly; pushed the merge to update the PR${verification}`
+        ? 'base merges cleanly; pushed the merge to update the PR'
         : ok
-          ? `resolved and pushed; PR is mergeable${classification}${verification}`
-          : `pushed; the forge reports ${status}${classification}${verification}`
+          ? `resolved and pushed; PR is mergeable${classification}`
+          : `pushed; the forge reports ${status}${classification}`
     const level =
       ok && (verdict?.verdict === undefined || verdict.verdict === 'RESOLVED') ? 'ok' : 'warn'
     log(level, message)

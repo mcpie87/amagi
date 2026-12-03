@@ -31,7 +31,7 @@ type Group =
   | 'Repository'
   | 'Tracker'
   | 'Review'
-  | 'Checks and run limits'
+  | 'Run limits'
   | 'Watcher intervals'
   | 'Stall and doom-loop guard'
   | 'Questions and retries'
@@ -61,7 +61,7 @@ const FIELDS: Record<EditableSettingPath, Field> = {
   'services.start': {
     group: 'Repository',
     label: 'Services start command',
-    help: 'Runs on the host from the repository checkout before setup and checks, with COMPOSE_PROJECT_NAME per worktree and AMAGI_PORT_<port> host ports to publish on.',
+    help: 'Runs on the host from the repository checkout before setup, with COMPOSE_PROJECT_NAME per worktree and AMAGI_PORT_<port> host ports to publish on.',
     kind: 'optionalText',
   },
   'services.stop': {
@@ -73,7 +73,7 @@ const FIELDS: Record<EditableSettingPath, Field> = {
   'services.ports': {
     group: 'Repository',
     label: 'Service ports',
-    help: 'Ports setup and checks reach on 127.0.0.1; each forwards to its AMAGI_PORT_<port> host port.',
+    help: 'Ports setup and workflow Terminal steps reach on 127.0.0.1; each forwards to its AMAGI_PORT_<port> host port.',
     kind: 'ports',
   },
   'repo.persona': {
@@ -94,51 +94,23 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     help: 'Forge user (without @) whose mentions trigger responses.',
     kind: 'text',
   },
-  'checks.commands': {
-    group: 'Checks and run limits',
-    label: 'After checks',
-    help: 'Run in order after agent work and each fix.',
-    kind: 'list',
-  },
-  'checks.before': {
-    group: 'Checks and run limits',
-    label: 'Before checks',
-    help: 'Run in order on the untouched worktree before agent work.',
-    kind: 'list',
-  },
-  'checks.timeoutSec': {
-    group: 'Checks and run limits',
-    label: 'Check timeout, seconds',
-    help: 'A check still running after this is killed and counts as failed.',
-    kind: 'int',
-  },
-  'loop.maxCheckRounds': {
-    group: 'Checks and run limits',
-    label: 'Check fix rounds',
-    kind: 'int',
-  },
   'loop.maxRunMinutes': {
-    group: 'Checks and run limits',
+    group: 'Run limits',
     label: 'Max run minutes (0 = unbounded)',
     kind: 'int',
   },
   'loop.maxCostUsd': {
-    group: 'Checks and run limits',
+    group: 'Run limits',
     label: 'Max cost per task, USD (0 = unbounded)',
     kind: 'number',
   },
-  'loop.autoQueueIdleSec': {
-    group: 'Checks and run limits',
-    label: 'Auto queue idle poll, seconds',
-    kind: 'int',
-  },
   'loop.conflictMaxIterations': {
-    group: 'Checks and run limits',
+    group: 'Run limits',
     label: 'Conflict resolutions per PR',
     kind: 'int',
   },
   'loop.mergeTreeCheck': {
-    group: 'Checks and run limits',
+    group: 'Run limits',
     label: 'Merge-tree audit',
     help: 'Logs local merge-tree verdicts next to the forge’s; changes no behaviour.',
     kind: 'bool',
@@ -204,11 +176,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     label: 'Repeated tool calls that trip it',
     kind: 'int',
   },
-  'loop.doomCheckRounds': {
-    group: 'Stall and doom-loop guard',
-    label: 'Same-failure check rounds that trip it',
-    kind: 'int',
-  },
   'loop.doomDiffWindowSec': {
     group: 'Stall and doom-loop guard',
     label: 'Unchanged diff window, seconds',
@@ -239,7 +206,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     label: 'Per-harness overrides',
     kind: 'contextOverrides',
   },
-  'notify.idle': { group: 'Notifications', label: 'Idle notifications', kind: 'bool' },
   'notify.desktop': { group: 'Notifications', label: 'Desktop notifications', kind: 'bool' },
   'watchers.mention.allowedAuthors': {
     group: 'Mentions and difficulty (all repositories)',
@@ -338,10 +304,7 @@ export function ConfigSettings({
         (group) =>
           (groups === undefined || groups.includes(group)) &&
           (Object.keys(FIELDS) as EditableSettingPath[]).some(
-            (path) =>
-              FIELDS[path].group === group &&
-              RULES.get(path)?.layer === scope &&
-              !path.startsWith('checks.'),
+            (path) => FIELDS[path].group === group && RULES.get(path)?.layer === scope,
           ),
       ).map((group) => (
         <GroupCard
@@ -384,10 +347,7 @@ function GroupCard({
   onSaved: (view: ConfigView) => void
 }) {
   const paths = (Object.keys(FIELDS) as EditableSettingPath[]).filter(
-    (path) =>
-      FIELDS[path].group === group &&
-      RULES.get(path)?.layer === scope &&
-      !path.startsWith('checks.'),
+    (path) => FIELDS[path].group === group && RULES.get(path)?.layer === scope,
   )
   const [draft, setDraft] = useState<Partial<Values>>({})
   const [busy, setBusy] = useState(false)

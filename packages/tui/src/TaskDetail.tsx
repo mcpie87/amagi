@@ -316,7 +316,13 @@ export function TaskDetail({
 
       {task.checks !== null && (
         <Box flexDirection="column" marginTop={1}>
-          <Text bold>checks {task.checksOk ? '(passed)' : '(failed)'}</Text>
+          <Text bold>
+            {task.checksOk
+              ? task.checks.length === 0
+                ? 'worktree safe'
+                : 'checks passed'
+              : 'verification failed'}
+          </Text>
           {task.checks.map((c) => (
             <Text key={c.command} color={c.exitCode === 0 ? 'green' : 'red'}>
               exit {c.exitCode} {c.command}

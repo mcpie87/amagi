@@ -4,21 +4,21 @@ import type { ReadyTask, RunnerStatus } from '@amagi/core/run-service'
 import { type ProjectedTask, reviewBadge, type Stage } from '@amagi/core/view'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { apiBase } from '../api.ts'
+import { apiBase, getTrackerList } from '../api.ts'
 import { Badge, PrStatusChip } from '../badges.tsx'
 import { fmtAgo, fmtElapsed, fmtRetryIn } from '../format.ts'
 import { tasksRoute } from '../routes.tsx'
-import { type RepoInfo, useDashboard, useReadyQueue } from '../store.tsx'
+import { type RepoInfo, useDashboard, useRepoSnapshots } from '../store.tsx'
 import { EmptyState } from '../ui.tsx'
 import { IssueCloseButton } from './issue-close.tsx'
-import { IssueFormModal } from './issue-form.tsx'
 import type { Issue } from './issue-model.ts'
+import { NewTaskView } from './new-task.tsx'
 import { ProposalsInbox } from './proposals.tsx'
 import { type BoardCard, type BoardSource, buildBoard, type EpicChip } from './task-board.ts'
 import { TaskDetail } from './task-detail.tsx'
 import { WorkersPanel } from './workers.tsx'
 
-/** Every repo's tracker and runs are re-read at this cadence; the selected repo's runs also stream. */
+/** Re-read the visible repositories at this cadence; the current repository also streams its runs. */
 const POLL_MS = 5000
 /** Done shows this many of its most recent tasks until "show all". */
 const DONE_RECENT = 8
@@ -46,8 +46,13 @@ const LIST_ORDER: readonly Stage[] = [
 
 const REVIEW_TONE = { ok: 'text-emerald-ink', warn: 'text-amber-ink', active: 'text-violet-ink' }
 
-type TasksSearch = { issue?: string; repo?: string; epic?: string }
-
+type TasksSearch = {
+  issue?: string
+  taskRepo?: string
+  repo?: string
+  epic?: string
+  taskWorkflow?: string
+}
 /** Sets or clears keys; exactOptionalPropertyTypes rules out writing `undefined` into them. */
 function withSearch(
   prev: TasksSearch,
@@ -83,8 +88,8 @@ async function getJson<T>(path: string): Promise<T> {
 
 async function loadRepo(key: string): Promise<RepoLoad> {
   const [issues, ready, tasks, runner, eligible] = await Promise.all([
-    getJson<Issue[]>(`/api/repos/${key}/issues`),
-    getJson<ReadyTask[]>(`/api/repos/${key}/ready-queue`),
+    getTrackerList<Issue>(`/api/repos/${key}/issues`),
+    getTrackerList<ReadyTask>(`/api/repos/${key}/ready-queue`),
     getJson<ProjectedTask[]>(`/api/repos/${key}/tasks?limit=1000`),
     // Without a runner service the repo still shows its issues, just without worker and seat.
     getJson<RunnerStatus>(`/api/repos/${key}/runner`).catch(() => null),
@@ -94,15 +99,15 @@ async function loadRepo(key: string): Promise<RepoLoad> {
   return { issues, ready, tasks, runner, eligibleEpics: eligible.map((epic) => epic.id) }
 }
 
-/** Every loadable repo's issues, queue, runs and epics, re-read each POLL_MS and on `refresh`. */
+/** Re-read the requested repositories' issues, queue, runs and epics on each poll and refresh. */
 function useRepoLoads(repos: RepoInfo[] | null, refresh: number): Record<string, Load> {
   const [loads, setLoads] = useState<Record<string, Load>>({})
   useEffect(() => {
     void refresh
     if (repos === null) return
     // A repo whose config does not load is reported by its readiness checks instead.
-    const loadable = repos.filter((repo) =>
-      repo.ready.every((check) => check.name !== 'config' || check.ok),
+    const loadable = repos.filter(
+      (repo) => repo.ready?.every((check) => check.name !== 'config' || check.ok) ?? true,
     )
     let active = true
     const load = () => {
@@ -255,19 +260,15 @@ function TaskRow({
           </a>
           {task.checks !== null && task.checksOk !== null && (
             <span className={task.checksOk ? 'text-emerald-ink' : 'text-red-ink'}>
-              {task.checksOk ? 'checks passed' : 'checks failed'}
+              {task.checksOk
+                ? task.checks.length === 0
+                  ? 'worktree safe'
+                  : 'checks passed'
+                : 'verification failed'}
             </span>
           )}
           {task.prMergeStatus !== null && task.prMergeStatus !== 'unknown' && (
             <PrStatusChip status={task.prMergeStatus} />
-          )}
-          {!repo.watchers && task.state.startsWith('pr_') && (
-            <span
-              className="text-orange-ink"
-              title="The PR poller only runs for repositories with watchers on, so this task stays here after its PR is merged or closed."
-            >
-              watchers off: merge not tracked
-            </span>
           )}
         </div>
       )}
@@ -315,18 +316,35 @@ function EpicChipView({
   )
 }
 
-/** Every repo's tasks as a mail-style list grouped by stage, with the selected task in a reading pane. */
 export function TasksView() {
-  const { repos, selected, selectRepo, state } = useDashboard()
-  const readyQueue = useReadyQueue()
-  const { issue: openId, repo: repoFilter, epic: epicFilter } = useSearch({ from: tasksRoute.id })
+  const { tab } = useSearch({ from: tasksRoute.id })
+  return tab === undefined ? <TaskList /> : <NewTaskView />
+}
+
+/** Tasks grouped by stage, with the selected task in a reading pane. */
+function TaskList() {
+  const { repos, selected, selectRepo } = useDashboard()
+  const snapshots = useRepoSnapshots()
+  const {
+    issue: openId,
+    taskRepo,
+    repo: repoParam,
+    epic: epicFilter,
+    taskWorkflow,
+  } = useSearch({ from: tasksRoute.id })
+  const repoFilter = repoParam ?? selected ?? ''
+  const detailRepo = taskRepo ?? (repoFilter || selected)
+  const routeRepo = repos?.find(({ key }) => key === detailRepo)?.key ?? null
+  const scopedRepos = useMemo(
+    () => (repoFilter === '' ? repos : (repos?.filter((repo) => repo.key === repoFilter) ?? null)),
+    [repos, repoFilter],
+  )
   const navigate = useNavigate()
   const [refresh, setRefresh] = useState(0)
-  const loads = useRepoLoads(repos, refresh)
+  const loads = useRepoLoads(scopedRepos, refresh)
   const [query, setQuery] = useState('')
   const [showAllDone, setShowAllDone] = useState(false)
   const [stageFilter, setStageFilter] = useState<'All' | Stage>('All')
-  const [creating, setCreating] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -337,50 +355,45 @@ export function TasksView() {
   const { cards, epics, errors } = useMemo(() => {
     const sources: BoardSource[] = []
     const failures: string[] = []
-    for (const repo of repos ?? []) {
+    for (const repo of scopedRepos ?? []) {
       const load = loads[repo.key]
       if (load === undefined) continue
       if (!load.ok) {
         failures.push(`${repo.name}: ${load.error}`)
         continue
       }
-      // The selected repo's runs and queue stream live; the other repos are polled.
-      const live = repo.key === selected
+      const snapshot = snapshots.get(repo.key)
       sources.push({
         repo: { key: repo.key, name: repo.name, watchers: repo.watchers },
         issues: load.data.issues,
-        ready: live ? readyQueue : load.data.ready,
-        tasks: live ? Object.values(state.tasks) : load.data.tasks,
+        ready: snapshot?.readyQueue ?? load.data.ready,
+        tasks: snapshot === undefined ? load.data.tasks : Object.values(snapshot.state.tasks),
         runner: load.data.runner,
         eligibleEpics: load.data.eligibleEpics,
       })
     }
     return { ...buildBoard(sources), errors: failures }
-  }, [repos, loads, selected, readyQueue, state.tasks])
+  }, [scopedRepos, loads, snapshots])
 
   const needle = query.trim().toLowerCase()
   const shown = cards.filter(
     (card) =>
-      (repoFilter === undefined || card.repo.key === repoFilter) &&
       (epicFilter === undefined || card.epicId === epicFilter) &&
       (needle === '' ||
         card.issue.title.toLowerCase().includes(needle) ||
         card.issue.id.toLowerCase().includes(needle)),
-  )
-  const visibleEpics = epics.filter(
-    (epic) => repoFilter === undefined || epic.repo.key === repoFilter,
   )
   const byPriority = (a: BoardCard, b: BoardCard) =>
     (a.issue.priority ?? 5) - (b.issue.priority ?? 5)
   const byRecent = (a: BoardCard, b: BoardCard) =>
     (b.task?.updatedAt ?? 0) - (a.task?.updatedAt ?? 0)
 
-  const openCard = (card: BoardCard) => {
-    // The run stream belongs to the selected repo, so the panel follows the card's repo.
-    if (card.repo.key !== selected) selectRepo(card.repo.key)
+  const openTask = (repo: string, issue: string) => {
+    if (selected !== null && selected !== repo) selectRepo(repo)
     void navigate({
       to: '/tasks',
-      search: (prev: TasksSearch) => withSearch(prev, { issue: card.issue.id }),
+      search: (prev: TasksSearch) =>
+        withSearch(prev, { issue, taskRepo: repo, taskWorkflow: undefined }),
     })
   }
   const pickEpic = (epic: EpicChip) => {
@@ -407,14 +420,14 @@ export function TasksView() {
           />
           {repos !== null && repos.length > 1 && (
             <select
-              aria-label="Repository"
-              value={repoFilter ?? ''}
+              aria-label="Filter tasks by repository"
+              value={repoFilter}
               onChange={(e) =>
                 void navigate({
                   to: '/tasks',
                   search: (prev: TasksSearch) =>
                     withSearch(prev, {
-                      repo: e.target.value === '' ? undefined : e.target.value,
+                      repo: e.target.value === selected ? undefined : e.target.value,
                       epic: undefined,
                     }),
                   replace: true,
@@ -433,30 +446,29 @@ export function TasksView() {
           <span className="text-sm text-fg-faint">
             {shown.length} {shown.length === 1 ? 'task' : 'tasks'}
           </span>
-          {selected !== null && (
-            <button
-              type="button"
-              onClick={() => setCreating(true)}
-              className="rounded bg-accent px-3 py-1 text-sm font-medium text-on-solid hover:bg-accent/90"
-            >
-              New task
-            </button>
-          )}
+          <Link
+            to="/tasks"
+            search={(prev: TasksSearch) => ({ ...prev, tab: 'new' })}
+            className="rounded bg-accent px-3 py-1 text-sm font-medium text-on-solid hover:bg-accent/90"
+          >
+            New task
+          </Link>
         </div>
       </div>
       {errors.length > 0 && (
         <p className="mb-4 text-sm text-red-ink">Could not load tasks: {errors.join('; ')}</p>
       )}
       <ProposalsInbox
-        repos={repos ?? []}
+        key={repoFilter}
+        repos={scopedRepos ?? []}
         refresh={refresh}
         onChanged={refreshAll}
-        selectRepo={selectRepo}
+        openTask={openTask}
       />
       <WorkersPanel />
-      {visibleEpics.length > 0 && (
+      {epics.length > 0 && (
         <section className="mb-4 flex flex-wrap gap-2" aria-label="Epics">
-          {visibleEpics.map((epic) => (
+          {epics.map((epic) => (
             <EpicChipView
               key={`${epic.repo.key}/${epic.id}`}
               epic={epic}
@@ -523,9 +535,9 @@ export function TasksView() {
                           key={`${card.repo.key}/${card.issue.id}`}
                           card={card}
                           now={now}
-                          active={card.issue.id === openId && card.repo.key === selected}
+                          active={card.issue.id === openId && card.repo.key === routeRepo}
                           live={card.repo.key === selected}
-                          onOpen={() => openCard(card)}
+                          onOpen={() => openTask(card.repo.key, card.issue.id)}
                         />
                       ))}
                       {stage === 'Done' && inStage.length > DONE_RECENT && (
@@ -549,12 +561,13 @@ export function TasksView() {
           </div>
         </div>
         <div className="min-w-0 flex-1 rounded-lg border border-line bg-surface p-4">
-          {openId !== undefined && selected !== null ? (
+          {openId !== undefined && routeRepo !== null ? (
             <>
               <div className="mb-3 flex items-center justify-end gap-3 text-sm">
                 <Link
                   to="/tasks/$id"
                   params={{ id: openId }}
+                  search={{ repo: routeRepo }}
                   className="text-sky-ink hover:underline"
                 >
                   Open full page
@@ -564,7 +577,8 @@ export function TasksView() {
                   onClick={() =>
                     void navigate({
                       to: '/tasks',
-                      search: (prev: TasksSearch) => withSearch(prev, { issue: undefined }),
+                      search: (prev: TasksSearch) =>
+                        withSearch(prev, { issue: undefined, taskRepo: undefined }),
                       replace: true,
                     })
                   }
@@ -573,7 +587,13 @@ export function TasksView() {
                   Close
                 </button>
               </div>
-              <TaskDetail key={openId} repo={selected} id={openId} onChanged={refreshAll} />
+              <TaskDetail
+                key={`${routeRepo}/${openId}`}
+                repo={routeRepo}
+                id={openId}
+                taskWorkflow={taskWorkflow}
+                onChanged={refreshAll}
+              />
             </>
           ) : (
             <EmptyState icon="runs" title="No task selected">
@@ -582,18 +602,6 @@ export function TasksView() {
           )}
         </div>
       </div>
-      {creating && selected !== null && (
-        <IssueFormModal
-          repo={selected}
-          mode="create"
-          initial={null}
-          onClose={() => setCreating(false)}
-          onSaved={() => {
-            setCreating(false)
-            refreshAll()
-          }}
-        />
-      )}
     </section>
   )
 }

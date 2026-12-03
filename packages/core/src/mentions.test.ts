@@ -38,8 +38,6 @@ import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
 
 type Call = readonly string[]
-const shellCommand = (cmd: Call): string | undefined =>
-  cmd.at(-3) === 'sh' && cmd.at(-2) === '-c' ? cmd.at(-1) : undefined
 
 function fake(routes: (cmd: Call) => ExecResult | undefined): {
   exec: Exec
@@ -291,7 +289,6 @@ function quickTaskHarness(
 const config = () =>
   Config.parse({
     repo: { baseBranch: 'main', worktreeRoot: '/wt' },
-    checks: { commands: ['just check', 'just fresh-check'], format: null, lint: null },
   })
 
 describe('parseMentionKinds', () => {
@@ -511,14 +508,14 @@ describe('respondToMention', () => {
     expect(bypassed).toEqual([])
   })
 
-  test('a fix-pr mention with failing mandatory checks parks the task without committing or pushing', async () => {
+  test('a fix-pr mention blocked by the tooling guard parks without committing or pushing', async () => {
     const { exec, calls } = fake((command) => {
-      if (shellCommand(command) === 'just check') return fail('typecheck failed')
+      if (command[1] === 'diff' && command[2] === '--name-only') {
+        return { exitCode: 0, stdout: 'justfile\n', stderr: '' }
+      }
       if (command[1] === 'status') return { exitCode: 0, stdout: ' M src/fix.ts\n', stderr: '' }
       return command.includes('rev-parse') ? fail('') : undefined
     })
-    const cfg = config()
-    cfg.loop.maxCheckRounds = 0
     const store = new Store(openDatabase(':memory:'))
     store.append('am-1', { type: 'task.claimed', title: 'Do the thing', tracker: 'fake' })
     for (const to of [
@@ -538,7 +535,7 @@ describe('respondToMention', () => {
         repoName: 'amagi',
         pr: pr({ body: '**Task:** `am-1`' }),
         mention: { id: 'failed-checks', user: 'bob', body: 'please fix this' },
-        config: cfg,
+        config: config(),
         driver,
         tracker: new FakeTracker(),
         store,
@@ -550,15 +547,24 @@ describe('respondToMention', () => {
           ),
       }),
     ).rejects.toThrow(
-      'mandatory checks still fail after repair attempts:\n$ just check\nexit 1\ntypecheck failed',
+      'check tooling guard still fails after the repair attempt:\n$ amagi check-tooling guard\nexit 1\ncheck tooling files changed:\njustfile',
     )
 
     expect(store.task('am-1')?.state).toBe('needs_human')
     expect(
       store
         .events({ taskId: 'am-1' })
-        .some((event) => event.type === 'task.state' && event.reason?.includes('just check')),
+        .some((event) => event.type === 'task.state' && event.reason?.includes('justfile')),
     ).toBe(true)
+    const checks = store
+      .events({ taskId: 'am-1' })
+      .filter((event) => event.type === 'checks.finished')
+    expect(checks).toHaveLength(2)
+    for (const event of checks) {
+      expect(event.ok).toBe(false)
+      expect(event.results[0]?.command).toBe('amagi check-tooling guard')
+    }
+    expect(calls).toContainEqual(['git', 'diff', '--name-only', 'base-oid'])
     expect(calls.some((command) => command[1] === 'commit')).toBe(false)
     expect(calls.some((command) => command[1] === 'push')).toBe(false)
     expect(driver.posted).toHaveLength(0)

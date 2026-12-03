@@ -12,7 +12,7 @@ import { resolve } from 'node:path'
 import {
   ChatService,
   type Config,
-  claimGate,
+  compactReplayEvent,
   errMsg,
   expandTilde,
   expandWorkers,
@@ -39,7 +39,6 @@ import {
   type Store,
   setHarnessProcessCap,
   type Tracker,
-  type TrackerTask,
   type WorkerActivity,
   type WorkerConfig,
   type Workspace,
@@ -49,6 +48,7 @@ import {
   writeConfig,
   writeGlobalConfig,
 } from '@amagi/core'
+import { isMissingBeadsDatabase } from '@amagi/core/drivers/tracker/beads'
 import type { Harness } from '@amagi/core/drivers/types'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
@@ -63,6 +63,7 @@ import {
   SESSION_HEADER,
   sameSecret,
 } from './access.ts'
+import { createAttachmentRoutes } from './attachment-routes.ts'
 import { createChatRoutes } from './chat-routes.ts'
 import { createConfigRoutes } from './config-routes.ts'
 import { createFleetRoutes } from './fleet-routes.ts'
@@ -85,6 +86,8 @@ import {
 } from './schemas.ts'
 import { eventStream } from './stream.ts'
 import { createTaskRoutes } from './task-routes.ts'
+import type { WorkflowAutomation } from './workflow-automation.ts'
+import { createWorkflowRoutes } from './workflow-routes.ts'
 
 export type ServerDeps = {
   workspaces: Workspaces
@@ -119,6 +122,7 @@ export type ServerDeps = {
   loginExpiresAt?: number
   /** Dashboard interaction timings; serve shares the diagnostics file with `timings`. */
   interactions?: InteractionTimings
+  workflowAutomation?: WorkflowAutomation
 }
 
 const SLOW_REQUEST_MS = 1000
@@ -156,9 +160,8 @@ function validateGitIdentity(identity: GitIdentity | null): GitIdentity | null {
 }
 
 /**
- * The operator's secret, from the session header (CLI and TUI) or the dashboard
- * cookie. A cookie is ambient, so it also needs a same-origin Origin: a page on
- * another port of localhost carries it and must not pass.
+ * The operator's secret comes from the session header or the dashboard cookie.
+ * Cookie-authenticated writes also need a same-origin Origin.
  */
 const operatorSession = (c: Context, secret: string): boolean => {
   const header = c.req.header(SESSION_HEADER)
@@ -167,7 +170,8 @@ const operatorSession = (c: Context, secret: string): boolean => {
   return (
     cookie !== undefined &&
     sameSecret(cookie, secret) &&
-    originMatchesHost(c.req.header('origin'), c.req.header('host') ?? new URL(c.req.url).host)
+    (SAFE_METHODS.has(c.req.method) ||
+      originMatchesHost(c.req.header('origin'), c.req.header('host') ?? new URL(c.req.url).host))
   )
 }
 
@@ -254,12 +258,13 @@ export function createApp({
   loginToken,
   loginExpiresAt = Date.now() + 10 * 60_000,
   interactions = new InteractionTimings(),
+  workflowAutomation,
 }: ServerDeps) {
   const authorized = (c: Context, store: Store, id: string): boolean =>
     operatorSession(c, secret) || c.req.header('X-Amagi-Token') === store.token(id)
   // One ChatService per workspace, so the in-flight guard survives requests.
   const chats = new Map<string, ChatService>()
-  const seatQueueErrors = new Map<string, string>()
+  const busyChats = new Set<string>()
   const liveTaskChats = new Map<string, () => Promise<void>>()
   const chatFor = (ws: Workspace): ChatService => {
     let chat = chats.get(ws.key)
@@ -285,13 +290,10 @@ export function createApp({
   // own workspace's copy, so a save has to replace those copies too to live-apply.
   const saveFleet = (fleet: WorkerConfig[]): void => {
     writeGlobalConfig({ worker: fleet })
-    for (const { repo, service } of servedRunners()) {
+    for (const { repo } of servedRunners()) {
       const lookup = workspaces.lookup(repo)
       if (lookup.status !== 'ready') continue
-      lookup.workspace.config.worker = loadConfig(lookup.workspace.root, {
-        allowIncompleteChecks: true,
-      }).config.worker
-      service.fleetChanged()
+      lookup.workspace.config.worker = loadConfig(lookup.workspace.root).config.worker
     }
   }
   const fleetView = async () => {
@@ -388,7 +390,8 @@ export function createApp({
     })
 
     .use('/api/*', async (c, next) => {
-      if (SAFE_METHODS.has(c.req.method) || operatorSession(c, secret)) return next()
+      if (SAFE_METHODS.has(c.req.method) && !c.req.path.startsWith('/api/workflows')) return next()
+      if (operatorSession(c, secret)) return next()
       // An agent's per-task token is checked by the handler itself, so it only gets through here.
       if (AGENT_ROUTE.test(c.req.path) && c.req.header('X-Amagi-Token') !== undefined) {
         return next()
@@ -396,12 +399,15 @@ export function createApp({
       return c.json({ error: 'operator session required' }, 401)
     })
 
-    .route('/', createIssueRoutes(workspaces))
+    .route('/', createIssueRoutes(workspaces, workflowAutomation, busyChats))
+    .route('/', createAttachmentRoutes(workspaces))
+    .route('/', createWorkflowRoutes(undefined, workflowAutomation))
 
     .route(
       '/',
       createChatRoutes({
         workspaces,
+        busy: busyChats,
         liveTaskChats,
         harnessFor: (ws, config) => chatHarnessFor?.(ws) ?? makeHarness(config),
       }),
@@ -453,7 +459,7 @@ export function createApp({
       const { profiles } = c.req.valid('json')
       for (const entry of workspaces.list()) {
         try {
-          loadConfig(entry.path, { allowIncompleteChecks: true, globalPatch: { profiles } })
+          loadConfig(entry.path, { globalPatch: { profiles } })
         } catch (err) {
           return c.json({ error: `${entry.key}: ${errMsg(err)}` }, 400)
         }
@@ -463,10 +469,7 @@ export function createApp({
         const lookup = workspaces.lookup(entry.key)
         if (lookup.status !== 'ready') continue
         lookup.workspace.config.profiles = profiles
-        lookup.workspace.config.worker = loadConfig(entry.path, {
-          allowIncompleteChecks: true,
-        }).config.worker
-        runnerFor(entry.key)?.fleetChanged()
+        lookup.workspace.config.worker = loadConfig(entry.path).config.worker
       }
       return c.json({ profiles })
     })
@@ -577,7 +580,6 @@ export function createApp({
         ws.config.watchers = config.watchers
         ws.config.harness = config.harness
         ws.config.review = config.review
-        runnerFor(entry.key)?.fleetChanged()
       }
       return c.json({ seats: [...seatEntries].sort((a, b) => a.name.localeCompare(b.name)) })
     })
@@ -628,7 +630,6 @@ export function createApp({
 
       const holders = new Map<string, Holder>()
       const waiters = new Map<string, QueuedTask[]>()
-      const eligible = new Map<string, QueuedTask[]>()
       const setHolder = (seat: string | undefined, holder: Holder): void => {
         if (seat !== undefined && !holders.has(seat)) holders.set(seat, holder)
       }
@@ -642,30 +643,7 @@ export function createApp({
       }
 
       const runners = servedRunners()
-      const [statuses, queues] = await Promise.all([
-        Promise.all(runners.map(({ service }) => service.status())),
-        Promise.all(
-          workspaces.list().map(async (entry) => {
-            const ws = workspace(entry.key)
-            if (ws === null) return null
-            const workers = expandWorkers(ws.config.worker, ws.config.seats).filter(
-              (worker) => worker.enabled,
-            )
-            let ready: TrackerTask[] = []
-            try {
-              if (workers.length > 0) ready = await ws.tracker.ready()
-              seatQueueErrors.delete(entry.key)
-            } catch (err) {
-              const detail = errMsg(err)
-              if (seatQueueErrors.get(entry.key) !== detail) {
-                seatQueueErrors.set(entry.key, detail)
-                console.warn(`seats: ${entry.key} ready queue unavailable: ${detail}`)
-              }
-            }
-            return { repo: entry.key, ws, workers, ready }
-          }),
-        ),
-      ])
+      const statuses = await Promise.all(runners.map(({ service }) => service.status()))
 
       for (const [index, { repo }] of runners.entries()) {
         const status = statuses[index]
@@ -736,9 +714,9 @@ export function createApp({
           since: null,
         })
       }
-      for (const queue of queues) {
-        if (queue === null) continue
-        const { repo, ws, workers, ready } = queue
+      for (const { key: repo } of workspaces.list()) {
+        const ws = workspace(repo)
+        if (ws === null) continue
         for (const chat of ws.store.activeChatAgents()) {
           const startedAt = ws.store
             .events({ taskId: chat.taskId, limit: 100_000 })
@@ -754,34 +732,6 @@ export function createApp({
             since: startedAt ?? null,
           })
         }
-
-        if (workers.length === 0) continue
-        const workersBySeat = new Map<string, (typeof workers)[number][]>()
-        for (const worker of workers) {
-          const seat = worker.seat ?? worker.kind
-          const seatWorkers = workersBySeat.get(seat) ?? []
-          seatWorkers.push(worker)
-          workersBySeat.set(seat, seatWorkers)
-        }
-        for (const [seat, seatWorkers] of workersBySeat) {
-          const tasks = eligible.get(seat) ?? []
-          for (const task of ready) {
-            const canRun = seatWorkers.some((worker) => claimGate(ws.config, task, worker).allowed)
-            if (
-              !canRun ||
-              tasks.some((queued) => queued.repo === repo && queued.taskId === task.id)
-            )
-              continue
-            tasks.push({
-              repo,
-              taskId: task.id,
-              title: task.title,
-              status: 'ready',
-              since: task.createdAt ?? null,
-            })
-          }
-          eligible.set(seat, tasks)
-        }
       }
 
       return c.json({
@@ -792,42 +742,36 @@ export function createApp({
             state: holders.has(seat) ? 'held' : 'free',
             holder: holders.get(seat) ?? null,
             waiters: waiters.get(seat) ?? [],
-            eligible: eligible.get(seat) ?? [],
           })),
       })
     })
 
-    .get('/api/repos', async (c) => {
+    .get('/api/repos', (c) =>
+      c.json(
+        workspaces.list().map(({ key, name, path, workers, watchers }) => ({
+          key,
+          name,
+          path,
+          workers,
+          watchers,
+        })),
+      ),
+    )
+
+    .get('/api/repos/readiness', async (c) => {
       const out = []
       for (const entry of workspaces.list()) {
+        const { key, path } = entry
         try {
-          const ready = await workspaces.diagnose(entry)
-          out.push({
-            key: entry.key,
-            name: entry.name,
-            path: entry.path,
-            workers: entry.workers,
-            watchers: entry.watchers,
-            ready,
-          })
+          out.push([key, { path, ready: await workspaces.diagnose(entry) }] as const)
         } catch (err) {
-          out.push({
-            key: entry.key,
-            name: entry.name,
-            path: entry.path,
-            workers: entry.workers,
-            watchers: entry.watchers,
-            ready: [
-              {
-                name: 'workspace',
-                ok: false,
-                detail: errMsg(err),
-              },
-            ],
-          })
+          out.push([
+            key,
+            { path, ready: [{ name: 'workspace', ok: false, detail: errMsg(err) }] },
+          ] as const)
         }
       }
-      return c.json(out)
+      return c.json(Object.fromEntries(out))
     })
 
     .get('/api/repos/:repo/git/log', valid('param', RepoParam), (c) => {
@@ -927,7 +871,7 @@ export function createApp({
       const ws = resolveWorkspace(workspaces, repo)
       const service = runnerFor(repo)
       // The tracker orders the queue FCFS (bd ready --sort oldest).
-      const ready: ReadyTask[] = (await ws.tracker.ready()).map((task) => {
+      const ready: ReadyTask[] = (await ws.tracker.ready(0)).map((task) => {
         const claimSkip = service?.claimSkip?.(task.id) ?? null
         return claimSkip === null ? task : { ...task, claimSkip }
       })
@@ -986,6 +930,7 @@ export function createApp({
         harnessFor: (ws) => chatHarnessFor?.(ws) ?? makeHarness(ws.config.harness.implement),
         liveTaskChats,
         authorized,
+        operatorAuthorized: (c) => operatorSession(c, secret),
         openQuestionGate,
         resolveQuestionGate,
         notifyChannels,
@@ -1001,8 +946,22 @@ export function createApp({
     .get('/api/repos/:repo/events', valid('param', RepoParam), valid('query', EventQuery), (c) => {
       const { repo } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
-      const { taskId, sinceSeq, limit } = c.req.valid('query')
-      return c.json(ws.store.events(taskId ? { taskId, sinceSeq, limit } : { sinceSeq, limit }))
+      const { taskId, sinceSeq, limit, compact } = c.req.valid('query')
+      const replayHead = compact ? ws.store.latestSeq() : sinceSeq
+      const events = ws.store.events({
+        taskId,
+        sinceSeq,
+        limit,
+        withoutAgentLog: compact,
+        withoutWatcherRuns: compact,
+      })
+      if (!compact) return c.json(events)
+      const next = events.at(-1)?.seq ?? sinceSeq
+      c.header(
+        'x-amagi-next-seq',
+        String(events.length < limit ? Math.max(next, replayHead) : next),
+      )
+      return c.json(events.map((event) => compactReplayEvent(event) ?? event))
     })
 
     .get('/api/repos/:repo/stream', valid('param', RepoParam), valid('query', StreamQuery), (c) => {
@@ -1036,6 +995,9 @@ export function createApp({
 
     .onError((err, c) => {
       if (err instanceof RepoError) return c.json({ error: err.message }, err.status)
+      if (isMissingBeadsDatabase(err)) {
+        return c.json({ error: 'No Beads database found', code: 'beads_database_missing' }, 503)
+      }
       console.error(err)
       return c.json({ error: err.message }, 500)
     })

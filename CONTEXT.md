@@ -1,13 +1,13 @@
 # Amagi
 
-An orchestrator that turns tracker issues into pull requests: it leases a task, runs a coding agent in an isolated worktree, commits the result on the agent's behalf, and opens the PR itself.
+Amagi runs operator-defined workflows on tracker issues. Operators start a named task or enable a workflow for ready Beads issues. Coding workflows run agents in isolated worktrees and open pull requests after plan approval and review.
 
 ## Language
 
 ### Work
 
 **Task**:
-A unit of work amagi can lease, seen whole: its issue together with everything amagi has done to it, from runs and review rounds to its pull request. The one object the operator steers, across every repository.
+A tracker issue together with everything Amagi has done to it, including runs, review rounds and its pull request.
 _Avoid_: job, ticket, bead
 
 **Issue**:
@@ -18,6 +18,12 @@ _Avoid_: task (when only the tracker record is meant)
 Where a task sits on its path from backlog to merged pull request, derived from its tracker status and run state together. The single grouping the operator sees tasks in.
 _Avoid_: column, status, state
 
+**Workflow**:
+An operator-defined graph of steps and outcome connections, with optional named inputs. A coding workflow includes plan approval, implementation, and review. Terminal steps let a workflow set its own verification. An issue workflow can run terminal commands, open a merge request from a prepared branch and close the issue.
+
+**Issue trigger**:
+A binding between a Beads repository, a required issue label, and a saved workflow. The server worker starts the workflow for ready issues it can claim that carry the exact label.
+
 **Epic**:
 An issue that groups tasks and is never leased itself, so it is not a task. It is finished once every child is closed, and its progress is the share of children closed.
 _Avoid_: parent task, milestone, project
@@ -26,6 +32,10 @@ _Avoid_: parent task, milestone, project
 A follow-up an agent filed as out of scope for its own task, held out of the ready queue until a human accepts or dismisses it. A human decision, so it waits in the inbox, not among tasks.
 _Avoid_: suggestion, follow-up issue
 
+**Attachment**:
+An operator reference file kept out of the repository, snapshotted into amagi's store and copied read-only into the task's worktree for each run. Never committed.
+_Avoid_: asset, fixture
+
 ### Actors
 
 **Execution profile**:
@@ -33,11 +43,11 @@ A named combination of harness, model and reasoning effort, shortened to profile
 _Avoid_: worker, seat, harness definition
 
 **Worker**:
-A named, configured lane in the fleet, carrying one harness, model, effort and seat. A worker is a definition that outlives the runners it spawns, and it has at most one agent alive at a time.
+A named fleet definition carrying one harness, model, effort and seat. Manual workflows do not select a worker.
 _Avoid_: slot, runner, thread
 
 **Runner**:
-An ephemeral process that drives one task from claim to pull request, owning a single worktree for its lifetime. A worker spawns runners; it is not one.
+Drives a coding workflow for one task from claim through pull request, owning its worktree while it runs.
 _Avoid_: worker, task worker
 
 **Watcher**:
@@ -45,7 +55,7 @@ A long-lived poller that sweeps forge state on a fixed tick and dispatches work 
 _Avoid_: worker, daemon, dedicated worker
 
 **Seat**:
-The credential an agent authenticates as, such as a single Claude subscription. At most one worker or watcher agent is ever live on a seat. Two workers may name the same seat, and then they take turns. Chat replies ignore seats; like every agent they wait only on the host-wide harness process cap.
+The credential an agent authenticates as, such as a single Claude subscription. Agent processes using a seat take turns. Chat replies ignore seats but wait on the host-wide harness process cap.
 _Avoid_: account, subscription, credential, lane
 
 **Fleet**:
@@ -101,18 +111,11 @@ A comment on a pull request naming the agent handle, written by anyone but the a
 One response path a mention is routed to, drawn from a closed vocabulary that is the same list the classifier is shown and the same list the responder can act on. A mention gets every kind that applies, each handled in vocabulary order; `flag` and `ambiguous` always stand alone. A mention the vocabulary cannot name is not routed at all, so the vocabulary is the limit of what a human can ask for on a pull request.
 _Avoid_: intent, category, mention type
 
-### Project checks
+### Worktree execution
 
-**Project check**:
-A repository-specific command chosen by the operator to prepare or verify agent changes. Project checks form ordered lists whose contents belong to the repository; Amagi does not prescribe format, lint, or test categories.
-
-**Before check**:
-A project check run on the untouched worktree before agent work. A failure means the baseline or the tooling is broken, so the task parks instead of reaching an agent. Defaults to the after checks when not declared.
-
-**After check**:
-A project check run after agent work and each fix. A failure starts a fix round; passing gates the commit.
-_Avoid_: mandatory formatter, mandatory lint, mandatory test
+**Worktree safety**:
+The runner blocks protected tooling changes. This guard does not run repository commands; operators add verification commands as Terminal steps in the workflow.
 
 **Services**:
-The containers a worktree's setup and project checks depend on (database, queue), started by amagi per worktree from a repository-declared command and reachable only from that worktree's private network. They live until the worktree is removed.
+The containers a worktree's setup and Terminal steps depend on (database, queue), started by amagi per worktree from a repository-declared command and reachable only from that worktree's private network. They live until the worktree is removed.
 _Avoid_: infra, stack

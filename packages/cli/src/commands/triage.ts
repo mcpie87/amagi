@@ -1,6 +1,7 @@
-import { loadConfig, makeHarness, makeTracker, repoName, repoRoot, Triage } from '@amagi/core'
+import { loadConfig, makeHarness, makeTracker, repoRoot, Triage } from '@amagi/core'
 import { defineCommand } from 'citty'
-import { bold, dim, green, printBlock, red, yellow } from '../format.ts'
+import { bold, dim, printBlock, red, yellow } from '../format.ts'
+import { interactive, picker } from '../picker.ts'
 import { currentRepo } from '../repo.ts'
 
 export const triageCommand = defineCommand({
@@ -37,20 +38,15 @@ export const triageCommand = defineCommand({
       tracker: makeTracker(config, root),
       harness: makeHarness(flags),
       config,
-      repoRoot: root,
-      repoName: repoName(root),
+      confirmClose: async (task, reason) => {
+        if (!interactive() || process.stdout.isTTY !== true) return false
+        printBlock(`Triage recommends closing ${task.id} (${task.title}): ${reason}`)
+        return (await picker.input('Type Close to confirm.')) === 'Close'
+      },
     })
 
     const unsubscribe = store.subscribe((event) => {
       switch (event.type) {
-        case 'task.claimed': {
-          console.log(`\n${bold(event.taskId ?? '')}  ${event.title}`)
-          if (event.description?.trim()) printBlock(event.description)
-          break
-        }
-        case 'task.state':
-          console.log(dim(`  -> ${event.to}${event.reason ? `: ${event.reason}` : ''}`))
-          break
         case 'agent.started':
           console.log(
             dim(`  triage agent: ${event.harness}${event.model ? ` (${event.model})` : ''}`),
@@ -73,9 +69,6 @@ export const triageCommand = defineCommand({
           console.log(`\n${bold(yellow('  AWAITING YOUR ANSWER'))}`)
           printBlock(yellow(event.question))
           if (event.options.length > 0) printBlock(dim(`options: ${event.options.join(' | ')}`))
-          break
-        case 'pr.created':
-          console.log(green(`  pull request: ${event.url}`))
           break
         case 'error':
           console.log(red(`  ${event.message}`))

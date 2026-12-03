@@ -1,6 +1,11 @@
 import { agentLogKey, agentLogStore } from '@amagi/core/agent-log'
 import { fmtBytes, fmtCpu, fmtTokens } from '@amagi/core/format'
-import type { FleetWorkerStatus, RunnerResource, RunnerTask } from '@amagi/core/run-service'
+import type {
+  FleetWorkerStatus,
+  RunnerResource,
+  RunnerStatus,
+  RunnerTask,
+} from '@amagi/core/run-service'
 import {
   currentAgentFor,
   currentUsageFor,
@@ -13,7 +18,14 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import { apiBase } from '../api.ts'
 import { Badge, PILL } from '../badges.tsx'
 import { fmtElapsed, fmtLastRun } from '../format.ts'
-import { useAgentLogBackfill, useDashboard, useRunner } from '../store.tsx'
+import { pollOk, usePoll } from '../hub-client.ts'
+import {
+  type RepoInfo,
+  useAgentLogBackfill,
+  useDashboard,
+  useRepoState,
+  useRunner,
+} from '../store.tsx'
 import { WatcherDetailDialog } from './watcher-detail-dialog.tsx'
 
 /** The tail of one task's ring buffer, live from the rAF-batched log store. */
@@ -121,6 +133,7 @@ function WorkerSlot({
         <Link
           to="/tasks/$id"
           params={{ id: taskId }}
+          search={selected === null ? {} : { repo: selected }}
           className="flex min-w-0 items-baseline gap-x-3 hover:underline"
         >
           <span className="min-w-0 truncate font-medium">{title}</span>
@@ -154,76 +167,32 @@ function WorkerSlot({
   )
 }
 
-/**
- * One row per running worker plus any ad-hoc foreground run. Worker profile
- * and runtime data both come from the selected repo's runner status; the
- * summary strip aggregates resource use over live agent trees.
- */
-function AutoQueueToggle() {
+export function WorkersPanel() {
+  const { scopedRepos, selected } = useDashboard()
   const { status } = useRunner()
-  const { selected, repos } = useDashboard()
-  // Auto queue only fills slots while the repo's workers may claim work at all.
-  const dispatchOff = repos?.find((repo) => repo.key === selected)?.workers === false
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const fromStatus = status?.autoQueue ?? false
-  const [on, setOn] = useState(fromStatus)
-  useEffect(() => setOn(fromStatus), [fromStatus])
-  const runnerRepo = selected
-
-  const toggle = async () => {
-    if (runnerRepo === null || busy) return
-    const next = !on
-    setBusy(true)
-    setError(null)
-    setOn(next)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${runnerRepo}/settings`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ autoQueue: next }),
-      })
-      if (!res.ok) {
-        setOn(!next)
-        setError((await res.json())?.error ?? `HTTP ${res.status}`)
-      }
-    } catch {
-      setOn(!next)
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="flex items-center gap-2">
-      {error !== null && <span className="text-sm text-red-ink">{error}</span>}
-      <button
-        type="button"
-        disabled={busy || runnerRepo === null}
-        onClick={() => void toggle()}
-        title={
-          on && dispatchOff
-            ? 'auto queue is on, but workers are disabled for this repository, so nothing is dispatched'
-            : on
-              ? 'free runner slots get filled automatically as tasks become claimable'
-              : 'dispatch is manual: click Run next (or retry) to start a task'
-        }
-        className={`rounded px-3 py-1 text-sm font-medium disabled:opacity-50 ${
-          on
-            ? 'bg-emerald-ink text-on-solid hover:opacity-90'
-            : 'border border-line-strong bg-surface text-fg-muted hover:bg-raised'
-        }`}
-      >
-        Auto queue: {on ? (dispatchOff ? 'on (workers off)' : 'on') : 'off'}
-      </button>
-    </div>
-  )
+  return scopedRepos.map((repo) => (
+    <RepositoryWorkersPanel
+      key={repo.key}
+      repo={repo}
+      showRepo={selected === null}
+      status={status}
+    />
+  ))
 }
 
-export function WorkersPanel() {
-  const { status } = useRunner()
-  const { state, selected } = useDashboard()
+function RepositoryWorkersPanel({
+  repo,
+  showRepo,
+  status: selectedStatus,
+}: {
+  repo: RepoInfo
+  showRepo: boolean
+  status: RunnerStatus | null
+}) {
+  const selected = repo.key
+  const state = useRepoState(selected)
+  const poll = usePoll(showRepo ? `${apiBase}/api/repos/${selected}/runner` : null, 4000)
+  const status = showRepo ? (pollOk(poll) ? (poll.body as RunnerStatus) : null) : selectedStatus
   const [now, setNow] = useState(() => Date.now())
   const [watcherOpen, setWatcherOpen] = useState<string | null>(null)
   useEffect(() => {
@@ -250,8 +219,9 @@ export function WorkersPanel() {
       <div className="mb-2 flex items-center justify-between">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-fg-muted">
           Workers ({status.busySeats}/{status.totalSeats} seats)
+          {showRepo && ` · ${repo.name}`}
         </h2>
-        <AutoQueueToggle />
+        <span className="text-xs text-fg-muted">Manual task starts</span>
       </div>
       <div className="mb-2 flex flex-wrap gap-x-4 gap-y-1 rounded-lg border border-line bg-surface px-4 py-2 text-xs text-fg-muted">
         <span className="font-medium text-fg">{status.name}</span>

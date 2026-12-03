@@ -440,7 +440,7 @@ export function startPrConflictWatcher({
             })
             if (result === 'busy') rebaseAttempts.delete(key)
             if (result === 'rebased') {
-              recordPrLog(pr, 'rebased onto latest base; checks passed and branch pushed')
+              recordPrLog(pr, 'rebased onto latest base and pushed branch')
             }
           } catch (err) {
             const message = `automatic rebase failed: ${errMsg(err)}`

@@ -10,7 +10,25 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { emptyMaskPath, sandboxArgv, sandboxExecProfile, sandboxProjectCommand } from './sandbox.ts'
+import {
+  emptyMaskPath,
+  projectCommandEnv,
+  sandboxArgv,
+  sandboxExecProfile,
+  sandboxProjectCommand,
+} from './sandbox.ts'
+
+test('worktree commands omit inherited credentials and desktop keyring sockets', () => {
+  const env = projectCommandEnv({
+    GH_TOKEN: 'forge-secret',
+    SSH_AUTH_SOCK: '/run/user/1000/ssh-agent',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+  })
+
+  expect(env.GH_TOKEN).toBe('')
+  expect(env.SSH_AUTH_SOCK).toBe('')
+  expect(env.DBUS_SESSION_BUS_ADDRESS).toBe('')
+})
 
 test('builds one macOS deny rule per secret path and blocks Keychain lookup', () => {
   const profile = sandboxExecProfile(['/home/test/.aws', '/home/test/.netrc'])

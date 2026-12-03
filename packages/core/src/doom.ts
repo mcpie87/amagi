@@ -1,16 +1,14 @@
-import type { CheckResult, StoredEvent } from './events.ts'
+import type { StoredEvent } from './events.ts'
 
 export type DoomOptions = {
   /** Sliding window (ms) over which repeated tool calls are counted. */
   toolWindowMs: number
   /** Tool calls with an identical signature within the window that trip the guard. */
   toolRepeat: number
-  /** Consecutive check rounds sharing one failure signature that trip the guard. */
-  checkRounds: number
 }
 
 export type DoomSignal = {
-  kind: 'tool_repeat' | 'check_repeat' | 'diff_static'
+  kind: 'tool_repeat' | 'diff_static'
   detail: string
 }
 
@@ -32,23 +30,10 @@ export function toolSignature(name: string, input: unknown): string | null {
   return `${name}:${operand.replace(/\s+/g, ' ').trim()}`
 }
 
-/** The failing commands of one check round, or null when every check passed. */
-export function checkFailureSignature(results: CheckResult[]): string | null {
-  const failed = results.filter((r) => r.exitCode !== 0)
-  if (failed.length === 0) return null
-  return failed
-    .map((r) => `${r.command}:${r.exitCode}`)
-    .sort()
-    .join(' | ')
-}
-
 /**
  * The event-stream half of the doom-loop guard: catches a busy worker that is
- * not progressing, over the recorded agent stream. Either repeated
- * near-identical tool calls (same command or file) within a sliding window, or
- * several consecutive check rounds with the same failure signature. The
- * worktree-diff half needs git and per-task state, so it lives in the stall
- * watcher, not here.
+ * not progressing, over the recorded agent stream. The worktree-diff half
+ * needs git and per-task state, so it lives in the stall watcher.
  */
 export function detectDoom(
   events: readonly StoredEvent[],
@@ -67,26 +52,6 @@ export function detectDoom(
   for (const [sig, count] of counts) {
     if (count >= opts.toolRepeat) {
       return { kind: 'tool_repeat', detail: `${sig} x${count}` }
-    }
-  }
-
-  let streak = 0
-  let lastSig: string | null = null
-  for (const event of events) {
-    if (event.type !== 'checks.finished') continue
-    const sig = checkFailureSignature(event.results)
-    if (sig === null) {
-      streak = 0
-      lastSig = null
-      continue
-    }
-    if (sig === lastSig) streak++
-    else {
-      streak = 1
-      lastSig = sig
-    }
-    if (streak >= opts.checkRounds) {
-      return { kind: 'check_repeat', detail: `checks failed identically ${streak}x: ${sig}` }
     }
   }
   return null

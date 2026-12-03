@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { checkWorktreeTooling } from './check-tooling.ts'
 import type { Config } from './config.ts'
 import { forgeToken, gitTokenConfig } from './drivers/forge-cred.ts'
 import { sandboxProjectCommand } from './drivers/harness/sandbox.ts'
 import { assertSafePushDestination } from './drivers/push-safety.ts'
 import { exec as defaultExec, type Exec, execOk } from './exec.ts'
-import { configuredCheckCommands } from './mandatory-checks.ts'
 import type { PrInfo } from './pr-check.ts'
 import { withPrWriteLock } from './pr-write-lock.ts'
 import { stopServices } from './services.ts'
@@ -69,16 +69,10 @@ export async function rebasePr(opts: {
         const isolated = await sandboxProjectCommand(config.repo.setupCmd, path)
         await execOk(run, isolated.command, { cwd: path, env: isolated.env })
       }
-      for (const command of configuredCheckCommands(config.checks)) {
-        const isolated = await sandboxProjectCommand(command, path)
-        await execOk(run, isolated.command, {
-          cwd: path,
-          env: isolated.env,
-          timeoutMs: config.checks.timeoutSec * 1000,
-        })
-      }
+      const [failure] = await checkWorktreeTooling(run, path, baseOid, true)
+      if (failure !== undefined) throw new Error(failure.output)
       if ((await execOk(run, ['git', 'status', '--porcelain'], { cwd: path })).trim()) {
-        throw new Error('rebase checks modified the worktree; refusing to push')
+        throw new Error('rebased worktree is dirty; refusing to push')
       }
       await assertSafePushDestination(run, path, remote, pr.headRefName, auth)
       if (!opts.idle()) return 'busy'

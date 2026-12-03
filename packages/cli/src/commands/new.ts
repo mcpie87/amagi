@@ -1,26 +1,24 @@
-import { exec, execOk, loadConfig, makeHarness, repoRoot } from '@amagi/core'
+import { stripVTControlCharacters } from 'node:util'
+import {
+  BeadsTracker,
+  findRegistryEntryByPath,
+  loadConfig,
+  makeHarness,
+  repoRoot,
+} from '@amagi/core'
+import { configuredIssueFilingTarget, WorkflowValues } from '@amagi/server/workflow-automation'
+import { isCancel, select, text } from '@clack/prompts'
 import { defineCommand } from 'citty'
-import { type DraftTask, draftTask } from '../draft.ts'
+import { draftTask } from '../draft.ts'
 import { bold, dim } from '../format.ts'
 import { interactive, picker } from '../picker.ts'
 import { listModelsFor } from '../run-task.ts'
 import { pickRunSelection } from '../select-run.ts'
 
-/** Creates the drafted task in the tracker and returns its id. */
-async function createTask(root: string, draft: DraftTask): Promise<string> {
-  const out = await execOk(exec, ['bd', 'create', '--title', draft.title, '--stdin', '--silent'], {
-    cwd: root,
-    stdin: draft.description,
-  })
-  const id = out.trim()
-  if (id === '') throw new Error('bd create returned no task id')
-  return id
-}
-
 export const newCommand = defineCommand({
   meta: {
     name: 'new',
-    description: 'Interactively draft a task with the picked agent, then create it',
+    description: 'Draft a Beads issue with an agent, then file it or queue it',
   },
   args: {
     harness: {
@@ -54,9 +52,62 @@ export const newCommand = defineCommand({
       picker,
       root,
     )
-    console.log(dim(`draft: ${draft.title}`))
-
-    const taskId = await createTask(root, draft)
-    console.log(bold(`created ${taskId}`))
+    console.log(bold(stripVTControlCharacters(draft.title)))
+    console.log(stripVTControlCharacters(draft.description))
+    const entry = findRegistryEntryByPath(root)
+    const target = entry?.workers ? configuredIssueFilingTarget(entry.key) : null
+    const action = await select({
+      message: 'File this draft?',
+      initialValue: 'file',
+      options: [
+        { value: 'file', label: 'File issue' },
+        ...(target
+          ? [
+              {
+                value: 'queue',
+                label: `File and queue (${stripVTControlCharacters(target.workflowName)})`,
+              },
+            ]
+          : []),
+        { value: 'cancel', label: 'Cancel' },
+      ],
+    })
+    if (isCancel(action) || action === 'cancel') return
+    const inputs: Record<string, string> = {}
+    let label: string | undefined
+    if (action === 'queue' && target && entry) {
+      for (const name of target.inputs) {
+        const value = await text({
+          message: `Workflow input ${name}`,
+          validate: (value) => {
+            if (!value) return 'Enter a value'
+            const result = WorkflowValues.safeParse({ [name]: value })
+            if (!result.success) return result.error.issues[0]?.message
+          },
+        })
+        if (isCancel(value)) return
+        inputs[name] = value
+      }
+      const current = configuredIssueFilingTarget(entry.key)
+      if (
+        current?.workflowId !== target.workflowId ||
+        current.label !== target.label ||
+        current.inputs.length !== Object.keys(inputs).length ||
+        current.inputs.some((name) => !Object.hasOwn(inputs, name))
+      ) {
+        throw new Error('The ready issue trigger changed. No issue was filed.')
+      }
+      label = current.label
+    }
+    const { id } = await new BeadsTracker({ cwd: root }).createTask({
+      ...draft,
+      acceptanceCriteria: null,
+      priority: null,
+      labels: label === undefined ? [] : [label],
+      dependencies: [],
+      parent: null,
+      ...(Object.keys(inputs).length > 0 ? { workflowInputs: inputs } : {}),
+    })
+    console.log(bold(label === undefined ? `filed ${id}` : `filed and queued ${id}`))
   },
 })

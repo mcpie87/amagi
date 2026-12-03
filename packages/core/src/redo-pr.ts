@@ -10,7 +10,6 @@ import { agentFailure, errMsg } from './errors.ts'
 import { exec as defaultExec, type Exec, execOk } from './exec.ts'
 import { harnessStartOpts } from './factory.ts'
 import { modelFooter } from './footer.ts'
-import { configuredCheckCommands } from './mandatory-checks.ts'
 import { runStateDir } from './paths.ts'
 import { changesSinceBase, diffBase, formatPrBody, withAgentSections } from './pr-body.ts'
 import { withPrWriteLock } from './pr-write-lock.ts'
@@ -150,7 +149,6 @@ async function rewrite(
     worktree: cwd,
     branch,
     baseBranch: base,
-    checks: configuredCheckCommands(config.checks),
   }
   const implement = config.harness.implement
   const proc = harness.start({

@@ -5,6 +5,7 @@ import {
   type ChatService,
   canReset,
   canTransition,
+  checkWorktreeTooling,
   diffBase,
   errMsg,
   exec,
@@ -12,6 +13,7 @@ import {
   HARDCODED_EFFORTS,
   HARDCODED_MODELS,
   type Harness,
+  HarnessKind,
   HUMAN_ONLY_LABEL,
   isTerminal,
   type LiveRun,
@@ -27,7 +29,6 @@ import {
   redoPr,
   removeWorktree,
   runApprovedGitRequest,
-  runMandatoryWorkerChecks,
   runStateDir,
   type Store,
   type StoredEvent,
@@ -38,8 +39,17 @@ import {
   type Workspaces,
 } from '@amagi/core'
 import { acquireSeat } from '@amagi/core/seat-lock'
+import {
+  issueWorkflowSteps,
+  usesIssueWorkflowFeatures,
+  WORKFLOW_HUMAN_QUESTION_PREFIX,
+  WORKFLOW_PLAN_QUESTION_PREFIX,
+  WorkflowIntervention,
+  workflowDemoStep,
+} from '@amagi/core/workflow'
 import { WorktreePool } from '@amagi/core/worktree-pool'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
+import * as z from 'zod'
 import { taskChatKey } from './chat-routes.ts'
 import { type ConflictQueueResult, taskBusy } from './pr-conflict-watcher.ts'
 import { capabilityError, resolveWorkspace, valid } from './route-utils.ts'
@@ -62,6 +72,11 @@ import {
   WatcherHistoryParam,
   WatcherHistoryQuery,
 } from './schemas.ts'
+import { workflowEnvironment } from './workflow-automation.ts'
+import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
+import { runIssueWorkflow } from './workflow-repositories.ts'
+
+const RecordDemoBody = z.strictObject({ workflowId: z.uuid() })
 
 export type TaskRouteDeps = {
   workspaces: Workspaces
@@ -76,7 +91,8 @@ export type TaskRouteDeps = {
   /** The implement harness for agent runs the routes start themselves. */
   harnessFor: (ws: Workspace) => Harness
   liveTaskChats: Map<string, () => Promise<void>>
-  authorized: (c: import('hono').Context, store: Store, id: string) => boolean
+  authorized: (c: Context, store: Store, id: string) => boolean
+  operatorAuthorized: (c: Context) => boolean
   openQuestionGate: (
     tracker: Tracker | undefined,
     taskId: string,
@@ -103,12 +119,21 @@ export function createTaskRoutes({
   harnessFor,
   liveTaskChats,
   authorized,
+  operatorAuthorized,
   openQuestionGate,
   resolveQuestionGate,
   notifyChannels,
 }: TaskRouteDeps) {
   /** Git requests being carried out, so a double click cannot push or comment twice. */
   const deciding = new Set<string>()
+  const issueRuns = new Map<string, { controller: AbortController; done: Promise<void> }>()
+  const stopIssueRun = async (repo: string, id: string): Promise<boolean> => {
+    const run = issueRuns.get(`${repo}/${id}`)
+    if (run === undefined) return false
+    run.controller.abort()
+    await run.done
+    return true
+  }
 
   /** A chat agent works in the task worktree, so it must be gone before the worktree is. */
   const stopTaskChats = async (ws: Workspace, id: string): Promise<void> => {
@@ -117,9 +142,10 @@ export function createTaskRoutes({
   }
 
   return new Hono()
-    .post('/api/repos/:repo/tasks/:id/stop', valid('param', RepoTaskIdParam), (c) => {
+    .post('/api/repos/:repo/tasks/:id/stop', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
+      if (await stopIssueRun(repo, id)) return c.json({ task: ws.store.task(id) })
       const { store } = ws
       const task = store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
@@ -179,6 +205,7 @@ export function createTaskRoutes({
     .post('/api/repos/:repo/tasks/:id/reclaim', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
+      await stopIssueRun(repo, id)
       const task = ws.store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
       // A completed or abandoned run cannot come back: the tracker issue is
@@ -188,7 +215,10 @@ export function createTaskRoutes({
       if (task.state === 'done' || task.state === 'abandoned') {
         return c.json({ error: `task ${id} is in terminal state ${task.state}` }, 409)
       }
-      // A live run would keep working the worktree while auto-queue starts a second one on it.
+      if (task.prNumber !== null) {
+        return c.json({ error: `task ${id} already has a pull request` }, 409)
+      }
+      // Stop any live run before making the task available for a manual launch.
       const runner = runnerFor(repo)
       if (runner !== undefined) {
         try {
@@ -216,6 +246,7 @@ export function createTaskRoutes({
       if (!canReset(task.state, task.worktree !== null)) {
         return c.json({ error: `task ${id} cannot be reset from state ${task.state}` }, 409)
       }
+      await stopIssueRun(repo, id)
       const runner = runnerFor(repo)
       if (runner !== undefined) {
         try {
@@ -366,8 +397,13 @@ export function createTaskRoutes({
       return new Response(Bun.file(file))
     })
 
-    .post('/api/repos/:repo/tasks/:id/record-demo', valid('param', RepoTaskIdParam), (c) => {
+    .post('/api/repos/:repo/tasks/:id/record-demo', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
+      const body =
+        c.req.raw.body === null
+          ? undefined
+          : RecordDemoBody.safeParse(await c.req.json().catch(() => undefined))
+      if (body?.success === false) return c.json({ error: 'Expected a saved workflow UUID' }, 400)
       const ws = resolveWorkspace(workspaces, repo)
       const task = ws.store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
@@ -378,6 +414,16 @@ export function createTaskRoutes({
         return c.json({ error: `an agent is already working on ${id}` }, 409)
       }
       if (ws.prForge === null) return c.json({ error: `forge driver unavailable for ${repo}` }, 501)
+      let instructions: string | undefined
+      if (body !== undefined) {
+        const saved = readWorkflowLibrary(workflowLibraryPath()).find(
+          ({ id }) => id === body.data.workflowId,
+        )
+        if (saved === undefined) return c.json({ error: 'Saved workflow not found' }, 404)
+        const step = workflowDemoStep(saved.workflow.graph)
+        if (step === undefined) return c.json({ error: 'Workflow has no demo recording' }, 409)
+        instructions = step.prompt
+      }
       const { driver } = ws.prForge(task.prUrl)
       const runner = new Runner({
         store: ws.store,
@@ -390,7 +436,7 @@ export function createTaskRoutes({
       })
       // The recording streams into the task log; a failure lands there as an error.
       void runner
-        .recordDemoNow(id)
+        .recordDemoNow(id, instructions)
         .catch((err) =>
           ws.store.append(id, { type: 'error', message: `demo: ${errMsg(err)}`, fatal: false }),
         )
@@ -707,33 +753,76 @@ export function createTaskRoutes({
 
     .get('/api/repos/:repo/runner/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      if (runnerFor(repo) === undefined) {
-        return c.json({ harnesses: [], models: {}, efforts: {}, default: null })
-      }
+      resolveWorkspace(workspaces, repo)
       return c.json({
-        harnesses: ws.config.worker.map((worker) => ({
-          name: worker.name,
-          workerId: worker.id,
-          kind: worker.kind,
-          ...(worker.model === undefined ? {} : { model: worker.model }),
-          ...(worker.effort === undefined ? {} : { effort: worker.effort }),
-        })),
+        harnesses: HarnessKind.options.map((kind) => ({ name: kind, kind })),
         models: HARDCODED_MODELS,
         efforts: HARDCODED_EFFORTS,
-        default: ws.config.worker.find((worker) => worker.enabled)?.id ?? null,
+        default: null,
       })
     })
 
     .post('/api/repos/:repo/runs', valid('param', RepoParam), valid('json', RunBody), async (c) => {
       const { repo } = c.req.valid('param')
+      const body = c.req.valid('json')
+      const { taskId } = body
+      const key = `${repo}/${taskId}`
+      if (issueRuns.has(key)) return c.json({ error: `task ${taskId} is already running` }, 409)
+      const selection =
+        'workflow' in body
+          ? { workflow: body.workflow }
+          : readWorkflowLibrary(workflowLibraryPath()).find(({ id }) => id === body.workflowId)
+      if (selection === undefined) {
+        return c.json(
+          { error: 'Saved workflow no longer exists. Reload and select another workflow.' },
+          409,
+        )
+      }
+      if (workflowDemoStep(selection.workflow.graph)) {
+        return c.json({ error: 'Demo recordings must start from a task with a worktree' }, 409)
+      }
+      if ('inputs' in body) {
+        const ws = resolveWorkspace(workspaces, repo)
+        const { inputs } = body
+        if (!('name' in selection) || !usesIssueWorkflowFeatures(selection.workflow)) {
+          return c.json({ error: 'Select a saved issue workflow' }, 409)
+        }
+        const steps = issueWorkflowSteps(selection.workflow.graph)
+        if (steps === undefined) return c.json({ error: 'This workflow needs an agent' }, 409)
+        const env = workflowEnvironment(selection.workflow, inputs)
+        if (typeof env === 'string') return c.json({ error: env }, 409)
+        const extra = Object.keys(inputs).find((name) => !Object.hasOwn(env, name))
+        if (extra !== undefined) return c.json({ error: `Unknown workflow input ${extra}` }, 409)
+        if (ws.store.task(taskId)?.prNumber != null) {
+          return c.json({ error: `task ${taskId} already has a pull request` }, 409)
+        }
+        const ready = await ws.tracker.ready(0)
+        if (!ready.some(({ id }) => id === taskId)) {
+          return c.json({ error: `task ${taskId} is not ready to run` }, 409)
+        }
+        if (issueRuns.has(key)) return c.json({ error: `task ${taskId} is already running` }, 409)
+        const controller = new AbortController()
+        const claim = ws.tracker.claim(taskId)
+        const done = claim
+          .then(async (task) => {
+            if (task !== null)
+              await runIssueWorkflow(ws, task, selection, steps, env, controller.signal)
+          })
+          .catch((error: unknown) => console.warn(`workflow ${key}: ${errMsg(error)}`))
+          .finally(() => issueRuns.delete(key))
+        issueRuns.set(key, { controller, done })
+        if ((await claim) === null) return c.json({ error: 'no ready task to claim' }, 409)
+        return c.json({ taskId }, 201)
+      }
       const service = runnerFor(repo)
       if (service === undefined) return c.json({ error: 'runner service is unavailable' }, 501)
-      const { taskId, workerId, model, effort } = c.req.valid('json')
+      const { harness, model, effort } = body
       const result = await service.start(taskId, {
-        ...(workerId === undefined ? {} : { workerId }),
-        ...(model === undefined ? {} : { model }),
+        harness,
+        model,
         ...(effort === undefined ? {} : { effort }),
+        workflow: selection.workflow,
+        ...('name' in selection ? { workflowName: selection.name } : {}),
       })
       if (!result.ok) return c.json({ error: result.error }, result.status)
       return c.json({ taskId: result.taskId }, 201)
@@ -741,12 +830,30 @@ export function createTaskRoutes({
 
     .post('/api/repos/:repo/runs/:id/stop', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
+      if (await stopIssueRun(repo, id)) return c.json({ taskId: id })
       const service = runnerFor(repo)
       if (service === undefined) return c.json({ error: 'runner service is unavailable' }, 501)
       const result = await service.stop(id)
       if (!result.ok) return c.json({ error: result.error }, result.status)
       return c.json({ taskId: result.taskId })
     })
+
+    .post(
+      '/api/repos/:repo/runs/:id/intervention',
+      valid('param', RepoTaskIdParam),
+      valid('json', WorkflowIntervention),
+      (c) => {
+        if (!operatorAuthorized(c)) return c.json({ error: 'operator session required' }, 401)
+        const { repo, id } = c.req.valid('param')
+        const runner = runnerFor(repo)
+        if (runner?.intervene === undefined) {
+          return c.json({ error: 'workflow intervention is unavailable' }, 501)
+        }
+        const result = runner.intervene(id, c.req.valid('json'))
+        if (!result.ok) return c.json({ error: result.error }, result.status)
+        return c.json({ taskId: result.taskId }, 202)
+      },
+    )
 
     .post(
       '/api/repos/:repo/tasks/:id/questions',
@@ -800,6 +907,13 @@ export function createTaskRoutes({
         if (question.taskId !== id) {
           return c.json({ error: `question ${questionId} does not belong to task ${id}` }, 404)
         }
+        if (
+          (questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX) ||
+            questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX)) &&
+          !operatorAuthorized(c)
+        ) {
+          return c.json({ error: 'operator session required' }, 401)
+        }
         if (!authorized(c, ws.store, id)) {
           return c.json({ error: 'task token mismatch' }, 401)
         }
@@ -851,14 +965,31 @@ export function createTaskRoutes({
         if (question.taskId !== id) {
           return c.json({ error: `question ${questionId} does not belong to task ${id}` }, 404)
         }
-        // Timed out is not answered: a late reply still resumes the parked runner.
+        const workflowPlan = questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)
+        const workflowHuman = questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX)
+        if (workflowHuman && !operatorAuthorized(c)) {
+          return c.json({ error: 'operator session required' }, 401)
+        }
+        if (workflowPlan) {
+          if (!operatorAuthorized(c)) return c.json({ error: 'operator session required' }, 401)
+          if (question.resolvedAt !== null || task.state !== 'awaiting_answer') {
+            return c.json({ error: `plan approval ${questionId} is no longer pending` }, 409)
+          }
+          if (!question.options.includes(answer)) {
+            return c.json({ error: 'select Approve or Reject' }, 400)
+          }
+        }
+        // Ordinary questions can still be answered after their await times out.
         if (question.answer !== null) {
           return c.json({ error: `question ${questionId} already answered` }, 409)
         }
         ws.store.append(id, { type: 'question.answered', questionId, answer, via })
-        // Only an awaiting task moves; a question answered after the runner
-        // escalated is recorded but must not yank the task out of needs_human.
-        if (task.state === 'awaiting_answer') {
+        // Plan approval is handled by the runner, not by the answer route.
+        if (
+          !workflowPlan &&
+          task.state === 'awaiting_answer' &&
+          !ws.store.openQuestions(id).some((q) => q.id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX))
+        ) {
           ws.store.append(id, { type: 'task.state', from: task.state, to: 'implementing' })
         }
         await resolveQuestionGate(ws.tracker, question.gateRef)
@@ -921,17 +1052,12 @@ export function createTaskRoutes({
             ws.config.forge.remote,
             ws.config.repo.baseBranch,
           )
-          const results = await runMandatoryWorkerChecks(
-            exec,
-            task.worktree,
-            ws.config.checks,
-            base,
-          )
-          const ok = results.every((result) => result.exitCode === 0)
+          const results = await checkWorktreeTooling(exec, task.worktree, base)
+          const ok = results.length === 0
           ws.store.append(id, { type: 'checks.finished', ok, results })
           if (!ok) {
             return c.json(
-              { error: 'project checks failed; repair and retry the commit', results },
+              { error: 'check tooling guard failed; repair and retry the commit', results },
               409,
             )
           }

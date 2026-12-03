@@ -1,6 +1,6 @@
 import { tasksNeedingAttention } from '@amagi/core/view'
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
-import { ChevronRight, FolderGit2, Moon, Sun } from 'lucide-react'
+import { ChevronRight, FolderGit2, Moon, Sun, TriangleAlert } from 'lucide-react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -33,7 +33,9 @@ import {
   repoWarnings,
   useConnection,
   useDashboard,
+  useRepoSnapshots,
   useRunner,
+  useSeats,
 } from './store.tsx'
 import { setThemePref, useTheme } from './theme.ts'
 import { Icon, type IconName } from './ui.tsx'
@@ -41,6 +43,8 @@ import { Icon, type IconName } from './ui.tsx'
 function WorkspaceStatus() {
   const connection = useConnection()
   const { status } = useRunner()
+  const { selected } = useDashboard()
+  const seats = useSeats()
   const connectionLabel =
     connection === 'connected'
       ? 'Live updates'
@@ -55,7 +59,11 @@ function WorkspaceStatus() {
         ? 'bg-amber-ink'
         : 'bg-fg-faint'
   const seatSummary =
-    status === null ? 'Runner unknown' : `${status.busySeats}/${status.totalSeats} seats`
+    selected === null && seats !== null
+      ? `${seats.filter((seat) => seat.state === 'held').length}/${seats.length} seats`
+      : status === null
+        ? 'Runner unknown'
+        : `${status.busySeats}/${status.totalSeats} seats`
 
   return (
     <PopoverPrimitive.Root>
@@ -97,7 +105,7 @@ function WorkspaceStatus() {
             </div>
           </div>
           {status === null ? (
-            <p className="border-t border-line pt-2 text-fg-muted">Runner status unavailable.</p>
+            <p className="border-t border-line pt-2 text-fg-muted">{seatSummary}</p>
           ) : (
             <div className="space-y-2 border-t border-line pt-2">
               <div className="flex justify-between gap-3">
@@ -110,10 +118,6 @@ function WorkspaceStatus() {
                   {status.busySeats}/{status.totalSeats} busy ·{' '}
                   {status.available ? 'available' : 'busy'}
                 </span>
-              </div>
-              <div className="flex justify-between gap-3">
-                <span className="text-fg-muted">Auto queue</span>
-                <span className="font-medium">{status.autoQueue ? 'On' : 'Off'}</span>
               </div>
               <div>
                 <p className="mb-1 text-fg-muted">Running work</p>
@@ -150,7 +154,8 @@ function WorkspaceStatus() {
  * closes it; Enter or a click jumps to the highlighted entry.
  */
 function CommandPalette() {
-  const { state, selected } = useDashboard()
+  const { scopedRepos } = useDashboard()
+  const snapshots = useRepoSnapshots()
   const navigate = useNavigate()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [query, setQuery] = useState('')
@@ -188,14 +193,21 @@ function CommandPalette() {
   const taskMatches =
     q === ''
       ? []
-      : Object.values(state.tasks)
-          .filter((t) => t.title.toLowerCase().includes(q) || t.id.toLowerCase().includes(q))
-          .sort((a, b) => b.updatedAt - a.updatedAt)
+      : scopedRepos
+          .flatMap((repo) =>
+            Object.values(snapshots.get(repo.key)?.state.tasks ?? {})
+              .filter(
+                (task) => task.title.toLowerCase().includes(q) || task.id.toLowerCase().includes(q),
+              )
+              .map((task) => ({ task, repo })),
+          )
+          .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
           .slice(0, 8)
   const pages = [
     { to: '/', label: 'Overview' },
     { to: '/chat', label: 'Chat' },
     { to: '/issues', label: 'Tasks' },
+    { to: '/workflows', label: 'Workflows' },
     { to: '/inbox', label: 'Inbox' },
     { to: '/activity', label: 'Activity' },
     { to: '/sessions', label: 'Sessions' },
@@ -209,11 +221,11 @@ function CommandPalette() {
       hint: 'page',
       task: false,
     })),
-    ...taskMatches.map((t) => ({
-      key: `task:${t.id}`,
-      to: `/tasks/${t.id}`,
-      label: t.title,
-      hint: `${t.id} · ${t.state}`,
+    ...taskMatches.map(({ task, repo }) => ({
+      key: `task:${repo.key}/${task.id}`,
+      to: `/tasks/${encodeURIComponent(task.id)}?repo=${encodeURIComponent(repo.key)}`,
+      label: task.title,
+      hint: `${repo.name} · ${task.id} · ${task.state}`,
       task: true,
     })),
   ]
@@ -280,7 +292,7 @@ function CommandPalette() {
               const inside = target instanceof Node && dialogRef.current?.contains(target)
               if (!inside && document.hasFocus()) close()
             }}
-            placeholder={selected === null ? 'search pages…' : 'search tasks and pages…'}
+            placeholder="search tasks and pages…"
             className="command-input"
           />
         </div>
@@ -316,37 +328,64 @@ function readyOk(repo: RepoInfo): boolean {
   return repoBlockers(repo).length === 0
 }
 
-/**
- * What needs the operator right now: every blocked repo, plus the selected
- * repo's open questions and stuck tasks (only that repo's stream is loaded).
- */
 function useAttentionCount(): number {
-  const { repos, state } = useDashboard()
-  const blocked = (repos ?? []).filter((repo) => !readyOk(repo)).length
-  const questions = Object.values(state.questions).filter((q) => q.resolvedAt === null).length
-  return blocked + questions + tasksNeedingAttention(state).length
+  const { scopedRepos } = useDashboard()
+  const snapshots = useRepoSnapshots()
+  return scopedRepos.reduce((count, repo) => {
+    const state = snapshots.get(repo.key)?.state
+    const blocked = readyOk(repo) ? 0 : 1
+    if (state === undefined) return count + blocked
+    const questions = Object.values(state.questions).filter((q) => q.resolvedAt === null).length
+    return count + blocked + questions + tasksNeedingAttention(state).length
+  }, 0)
 }
 
-function BlockedBanner() {
-  const { repos, selected } = useDashboard()
-  const repo = repos?.find((r) => r.key === selected)
-  if (repo === undefined) return null
-  const blockers = repoBlockers(repo)
-  const warnings = repoWarnings(repo)
-  if (blockers.length === 0 && warnings.length === 0) return null
-  const blocked = blockers.length > 0
-  return (
-    <div
-      role="alert"
-      className={`border-b px-4 py-3 sm:px-6 ${blocked ? 'border-red-edge bg-red-soft' : 'border-amber-edge bg-amber-soft'}`}
-    >
-      <div className={`mx-auto max-w-6xl text-sm ${blocked ? 'text-red-ink' : 'text-amber-ink'}`}>
+const HIDE_WARNING_BANNER_KEY = 'amagi:hide-warning-banner'
+
+function RepositoryWarnings({
+  repos,
+  bannerVisible,
+  setBannerVisible,
+  sidebar = false,
+  onNavigate,
+}: {
+  repos: RepoInfo[]
+  bannerVisible: boolean
+  setBannerVisible: (visible: boolean) => void
+  sidebar?: boolean
+  onNavigate?: () => void
+}) {
+  const { isMobile } = useSidebar()
+  if (!sidebar && !bannerVisible) return null
+  const affected = repos
+    .map((repo) => ({ repo, blockers: repoBlockers(repo), warnings: repoWarnings(repo) }))
+    .filter(({ blockers, warnings }) => blockers.length + warnings.length > 0)
+  const count = affected.reduce(
+    (sum, { blockers, warnings }) => sum + blockers.length + warnings.length,
+    0,
+  )
+  if (count === 0) return null
+  const blocked = affected.some(({ blockers }) => blockers.length > 0)
+  const tone = blocked ? 'text-red-ink' : 'text-amber-ink'
+  const details = affected.map(({ repo, blockers, warnings }) => {
+    const settings = (
+      <Link
+        to="/settings"
+        search={{ repo: repo.key, tab: 'repositories' }}
+        onClick={onNavigate}
+        className="underline"
+      >
+        Open settings
+      </Link>
+    )
+    return (
+      <div key={repo.key} className={blockers.length > 0 ? 'text-red-ink' : 'text-amber-ink'}>
         <p className="font-semibold">
-          {blocked
+          {blockers.length > 0
             ? `${repo.name} is blocked and will not run work.`
-            : `${repo.name} has warnings; it still runs work.`}
+            : `${repo.name} has warnings.`}
         </p>
-        <ul className="mt-1 space-y-0.5">
+        <ul className="mt-1 space-y-0.5 break-words">
           {blockers.map((check) => (
             <li key={check.name}>
               {check.name}
@@ -360,13 +399,62 @@ function BlockedBanner() {
             </li>
           ))}
         </ul>
-        <Link
-          to="/settings"
-          search={{ repo: repo.key, tab: 'repositories' }}
-          className="mt-1 inline-block underline"
-        >
-          Open settings
-        </Link>
+        {sidebar ? <PopoverPrimitive.Close asChild>{settings}</PopoverPrimitive.Close> : settings}
+      </div>
+    )
+  })
+  const toggle = (
+    <button
+      type="button"
+      className="mt-1 block underline"
+      onClick={() => setBannerVisible(!bannerVisible)}
+    >
+      {bannerVisible ? 'Hide banner' : 'Show banner'}
+    </button>
+  )
+
+  if (sidebar) {
+    return (
+      <PopoverPrimitive.Root>
+        <PopoverPrimitive.Trigger asChild>
+          <button
+            type="button"
+            aria-label={`Warnings (${count})`}
+            title={`Warnings (${count})`}
+            className={`flex h-7 w-full items-center gap-2 rounded-full border px-2.5 text-left text-[10px] font-medium hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2 ${tone} ${blocked ? 'border-red-edge bg-red-soft' : 'border-amber-edge bg-amber-soft'}`}
+          >
+            <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="group-data-[collapsible=icon]:hidden">Warnings ({count})</span>
+            <ChevronRight
+              aria-hidden="true"
+              className="ml-auto size-3 shrink-0 group-data-[collapsible=icon]:hidden"
+            />
+          </button>
+        </PopoverPrimitive.Trigger>
+        <PopoverPrimitive.Portal>
+          <PopoverPrimitive.Content
+            aria-label="Repository warnings"
+            side={isMobile ? 'bottom' : 'right'}
+            align="start"
+            sideOffset={8}
+            className="z-50 max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-line bg-surface p-3 text-xs text-fg shadow-xl"
+          >
+            <div className="space-y-2">{details}</div>
+            {!bannerVisible && <PopoverPrimitive.Close asChild>{toggle}</PopoverPrimitive.Close>}
+          </PopoverPrimitive.Content>
+        </PopoverPrimitive.Portal>
+      </PopoverPrimitive.Root>
+    )
+  }
+
+  return (
+    <div
+      role="alert"
+      className={`border-b px-4 py-3 sm:px-6 ${blocked ? 'border-red-edge bg-red-soft' : 'border-amber-edge bg-amber-soft'}`}
+    >
+      <div className="mx-auto max-w-6xl text-sm">
+        {details}
+        {toggle}
       </div>
     </div>
   )
@@ -390,6 +478,7 @@ const NAV_ITEMS: {
     | '/chat'
     | '/board'
     | '/issues'
+    | '/workflows'
     | '/inbox'
     | '/activity'
     | '/git'
@@ -405,6 +494,7 @@ const NAV_ITEMS: {
   { to: '/chat', label: 'Chat', icon: 'chat' },
   { to: '/board', label: 'Board', icon: 'board' },
   { to: '/issues', label: 'Tasks', icon: 'tasks' },
+  { to: '/workflows', label: 'Workflows', icon: 'branch' },
   { to: '/inbox', label: 'Inbox', icon: 'inbox' },
   { to: '/activity', label: 'Activity', icon: 'activity' },
   { to: '/git', label: 'Git history', icon: 'activity' },
@@ -435,16 +525,43 @@ function ThemeToggle() {
   )
 }
 
-function AppSidebar() {
+function AppSidebar({
+  attention,
+  warningRepos,
+  bannerVisible,
+  setBannerVisible,
+}: {
+  attention: number
+  warningRepos: RepoInfo[]
+  bannerVisible: boolean
+  setBannerVisible: (visible: boolean) => void
+}) {
   const { repos, selected, selectRepo } = useDashboard()
   const selectedRepo = repos?.find((repo) => repo.key === selected)
-  const attention = useAttentionCount()
   const [adding, setAdding] = useState(false)
   const navigate = useNavigate()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const { isMobile, setOpenMobile } = useSidebar()
   const onNavigate = () => {
     if (isMobile) setOpenMobile(false)
+  }
+
+  const changeRepo = async (key: string) => {
+    if (pathname === '/settings') {
+      await navigate({
+        to: '/settings',
+        search: ({ repo: _repo, ...previous }: Record<string, unknown>) =>
+          key === '' ? previous : { ...previous, repo: key },
+      })
+    } else if (pathname === '/chat') {
+      await navigate({ to: '/chat', search: key === '' ? {} : { repo: key }, replace: true })
+    } else if (pathname === '/tasks' || pathname.startsWith('/tasks/')) {
+      // Drop links and filters that refer to resources in the old repository.
+      await navigate({ to: '/tasks', search: {}, replace: true })
+    } else if (pathname.startsWith('/git/commits/')) {
+      await navigate({ to: '/git', replace: true })
+    }
+    selectRepo(key || null)
   }
 
   return (
@@ -467,6 +584,13 @@ function AppSidebar() {
         </div>
         <CommandPalette />
         <WorkspaceStatus />
+        <RepositoryWarnings
+          repos={warningRepos}
+          bannerVisible={bannerVisible}
+          setBannerVisible={setBannerVisible}
+          sidebar
+          onNavigate={onNavigate}
+        />
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup className="px-2 py-0">
@@ -509,19 +633,12 @@ function AppSidebar() {
             <select
               id="repo-select"
               aria-label="Repository"
-              title={`Repository: ${selectedRepo?.name ?? 'select one'}`}
+              title={`Repository: ${selectedRepo?.name ?? 'All repositories'}`}
               value={selected ?? ''}
-              onChange={(event) => {
-                const key = event.currentTarget.value
-                if (pathname === '/settings')
-                  void navigate({
-                    to: '/settings',
-                    search: (previous: Record<string, unknown>) => ({ ...previous, repo: key }),
-                  })
-                else selectRepo(key)
-              }}
+              onChange={(event) => void changeRepo(event.currentTarget.value)}
               className="w-full rounded border border-line-strong bg-surface px-2 py-1 text-sm group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:inset-0 group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:cursor-pointer group-data-[collapsible=icon]:opacity-0 group-data-[collapsible=icon]:focus-visible:ring-2"
             >
+              <option value="">All repositories</option>
               {repos.map((repo) => (
                 <option key={repo.key} value={repo.key}>
                   {readyOk(repo) ? '' : '! '}
@@ -552,12 +669,39 @@ function AppSidebar() {
 }
 
 export function RootLayout() {
-  const { repos, reposError } = useDashboard()
+  const { repos, reposError, selected } = useDashboard()
+  const [bannerVisible, setBannerVisible] = useState(() => {
+    try {
+      return localStorage.getItem(HIDE_WARNING_BANNER_KEY) !== 'true'
+    } catch {
+      return true
+    }
+  })
+  const updateBannerVisible = (visible: boolean) => {
+    setBannerVisible(visible)
+    try {
+      if (visible) localStorage.removeItem(HIDE_WARNING_BANNER_KEY)
+      else localStorage.setItem(HIDE_WARNING_BANNER_KEY, 'true')
+    } catch {
+      // Storage is optional; the choice still applies on this page.
+    }
+  }
   const attention = useAttentionCount()
   // Chat renders a full-bleed sidebar that must sit flush against the nav, so it drops the column cap.
   const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const taskRepoFilter = useRouterState({
+    select: ({ location }): string | undefined => {
+      if (location.pathname !== '/tasks') return undefined
+      const { tab, draftRepo, repo } = location.search
+      if ((tab === 'new' || tab === 'manual') && typeof draftRepo === 'string') return draftRepo
+      return typeof repo === 'string' ? repo : undefined
+    },
+  })
+  const warningScope = taskRepoFilter ?? selected
+  const warningRepos = repos?.filter((repo) => !warningScope || repo.key === warningScope) ?? []
+  const workflowEditor = pathname === '/workflows'
   const fullBleed = pathname === '/chat'
-  const settings = useRouterState({ select: (state) => state.location.pathname === '/settings' })
+  const allowsNoRepos = pathname === '/settings' || workflowEditor
   const [idleNotice, setIdleNotice] = useState<{ title: string; body: string } | null>(null)
   const [desktopFailure, setDesktopFailure] = useState<{ title: string; body: string } | null>(null)
 
@@ -626,16 +770,29 @@ export function RootLayout() {
             </button>
           </div>
         )}
-        <AppSidebar />
-        <div className="workspace">
+        <AppSidebar
+          attention={attention}
+          warningRepos={warningRepos}
+          bannerVisible={!warningScope || bannerVisible}
+          setBannerVisible={updateBannerVisible}
+        />
+        <div className={`workspace${workflowEditor ? ' h-dvh overflow-hidden' : ''}`}>
           <SidebarTrigger
             aria-label="Open navigation"
             title="Open navigation"
             className={`mobile-menu-button fixed top-3 z-40 ${fullBleed ? 'left-14' : 'left-3'}`}
           />
-          <BlockedBanner />
+          <RepositoryWarnings
+            repos={warningScope ? warningRepos : []}
+            bannerVisible={bannerVisible}
+            setBannerVisible={updateBannerVisible}
+          />
           <main
-            className={`mx-auto w-full flex-1 px-4 py-6 sm:px-6${fullBleed ? '' : ' pt-16 md:pt-6'}${fullBleed || pathname === '/tasks' ? '' : ' max-w-6xl'}`}
+            className={
+              workflowEditor
+                ? 'flex min-h-0 min-w-0 flex-1 flex-col'
+                : `mx-auto w-full flex-1 px-4 py-6 sm:px-6${fullBleed ? '' : ' pt-16 md:pt-6'}${fullBleed || pathname === '/tasks' ? '' : ' max-w-6xl'}`
+            }
           >
             {repos === null ? (
               <p className="text-fg-faint">
@@ -643,7 +800,7 @@ export function RootLayout() {
                   ? 'loading repositories...'
                   : `could not load repositories (${reposError}), retrying...`}
               </p>
-            ) : repos.length === 0 && !settings ? (
+            ) : repos.length === 0 && !allowsNoRepos ? (
               <section className="mx-auto max-w-xl pt-12">
                 <h1 className="text-xl font-semibold">Add a repository to start</h1>
                 <p className="mt-1 text-sm text-fg-faint">

@@ -1,7 +1,6 @@
 import { tmpdir } from 'node:os'
 import * as z from 'zod'
 import type { Config } from './config.ts'
-import type { PrDriver } from './drivers/pr.ts'
 import type { BeadsIssue } from './drivers/tracker/beads.ts'
 import type { Harness, Question, Tracker, TrackerTask } from './drivers/types.ts'
 import {
@@ -10,15 +9,13 @@ import {
   TriageAction,
   type TriageAction as TriageActionType,
 } from './events.ts'
-import type { Exec } from './exec.ts'
-import { harnessStartOpts, makeHarness } from './factory.ts'
+import { harnessStartOpts } from './factory.ts'
 import {
   type TriagePromptContext,
   type TriageTaskView,
   triagePrompt,
   triageSystemPrompt,
 } from './prompt.ts'
-import { Runner, type RunnerDeps, type RunOnceResult } from './runner.ts'
 import type { Store } from './store/store.ts'
 
 /** The slice of the Tracker a triage worker needs; the beads tracker has all of it. */
@@ -89,17 +86,7 @@ export type TriageDeps = {
   /** The harness that makes the triage decision; never touches the repository. */
   harness: Harness
   config: Config
-  repoRoot: string
-  repoName: string
-  exec?: Exec
-  forge?: PrDriver
-  /** Test seam: how an `implement` decision is handed off. Defaults to the Runner. */
-  makeRunner?: (deps: RunnerDeps) => TriageImplementer
-}
-
-/** The slice of the implementation runner a triage worker hands tasks to. */
-export type TriageImplementer = {
-  runClaimed(task: TrackerTask): Promise<RunOnceResult>
+  confirmClose?: (task: TrackerTask, reason: string) => Promise<boolean>
 }
 
 export type TriageResult = {
@@ -114,30 +101,21 @@ export type TriageResult = {
  * The triage worker: a decision role separate from the implementation runner.
  * It picks an unclaimed task (any type, including epics the runner skips),
  * asks a harness to decide what to do with it, and executes that decision.
- * It never writes code itself: an `implement` decision claims the task and
- * hands it to the Runner.
+ * It leaves implementation decisions for a manual workflow.
  */
 export class Triage {
   private readonly store: Store
   private readonly tracker: TriageTracker
   private readonly harness: Harness
   private readonly config: Config
-  private readonly repoRoot: string
-  private readonly repoName: string
-  private readonly exec: Exec | undefined
-  private readonly forge: PrDriver | undefined
-  private readonly makeRunner: (deps: RunnerDeps) => TriageImplementer
+  private readonly confirmClose: TriageDeps['confirmClose']
 
   constructor(deps: TriageDeps) {
     this.store = deps.store
     this.tracker = deps.tracker as TriageTracker
     this.harness = deps.harness
     this.config = deps.config
-    this.repoRoot = deps.repoRoot
-    this.repoName = deps.repoName
-    this.exec = deps.exec
-    this.forge = deps.forge
-    this.makeRunner = deps.makeRunner ?? defaultMakeRunner
+    this.confirmClose = deps.confirmClose
   }
 
   /** Picks one unclaimed task, decides what to do with it, and acts. */
@@ -326,7 +304,7 @@ export class Triage {
   ): Promise<string> {
     switch (decision.action) {
       case 'implement':
-        return this.actionImplement(issue)
+        return `Start implementation manually: amagi run ${issue.id} --harness <kind> --model <model> --workflow <file>`
       case 'decompose':
         return this.actionDecompose(issue, decision)
       case 'close':
@@ -336,29 +314,6 @@ export class Triage {
       case 'skip':
         return this.actionSkip(issue, decision)
     }
-  }
-
-  /** Claim and hand to the implementation runner; the triage role never codes. */
-  private async actionImplement(issue: BeadsIssue): Promise<string> {
-    const now = await this.tracker.getIssue(issue.id).catch(() => null)
-    if (now === null || now.status === 'closed' || now.status === 'in_progress') {
-      return `implement skipped: task ${issue.id} is no longer unclaimed`
-    }
-    const claimed = await this.tracker.claim(issue.id)
-    if (claimed === null) return `implement skipped: could not claim ${issue.id}`
-    const runner = this.makeRunner({
-      store: this.store,
-      tracker: this.tracker,
-      harness: makeHarness(this.config.harness.implement),
-      config: this.config,
-      repoRoot: this.repoRoot,
-      repoName: this.repoName,
-      ...(this.exec === undefined ? {} : { exec: this.exec }),
-      ...(this.forge === undefined ? {} : { forge: this.forge }),
-    })
-    const outcome = await runner.runClaimed(claimed)
-    const state = outcome === null ? 'no result' : outcome.state
-    return `implemented: task ${issue.id} ended in state ${state}`
   }
 
   private async actionDecompose(issue: BeadsIssue, decision: TriageDecision): Promise<string> {
@@ -385,6 +340,12 @@ export class Triage {
   }
 
   private async actionClose(issue: BeadsIssue, decision: TriageDecision): Promise<string> {
+    const children =
+      issue.type === 'epic' ? await this.tracker.children(issue.id).catch(() => []) : []
+    const finishedEpic = children.length > 0 && children.every((child) => child.status === 'closed')
+    if (!finishedEpic && (await this.confirmClose?.(issue, decision.reason)) !== true) {
+      return `Left ${issue.id} open. Closing it requires operator confirmation.`
+    }
     try {
       await this.tracker.close(issue.id, decision.reason)
       return `closed ${issue.id}: ${decision.reason}`
@@ -447,10 +408,6 @@ function assertTriageTracker(tracker: Tracker): TriageTracker {
     )
   }
   return t
-}
-
-function defaultMakeRunner(deps: RunnerDeps): TriageImplementer {
-  return new Runner(deps)
 }
 
 function buildAskQuestion(issue: BeadsIssue, decision: TriageDecision): Question {

@@ -78,6 +78,11 @@ export function isSessionLimit(detail: string): boolean {
   return SESSION_LIMIT_PATTERNS.some((re) => re.test(detail))
 }
 
+/** Whether a resume failed because the harness no longer has the session (claude's wording). */
+export function isMissingSession(detail: string): boolean {
+  return /no conversation found with session id/i.test(detail)
+}
+
 /** Exponential backoff for a 1-based attempt, capped at maxMs. */
 export function backoffDelayMs(baseMs: number, maxMs: number, attempt: number): number {
   return Math.min(baseMs * 2 ** (attempt - 1), maxMs)

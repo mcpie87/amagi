@@ -36,6 +36,9 @@ import type {
 import {
   AsyncQueue,
   BeadsTracker,
+  HARDCODED_EFFORTS,
+  HARDCODED_MODELS,
+  HarnessKind,
   killTree,
   loadConfig,
   loadGlobalConfig,
@@ -44,15 +47,20 @@ import {
   repoConfigPath,
   saveRegistry,
   WorkerConfig,
-  writeConfig,
   writeGlobalConfig,
 } from '@amagi/core'
 import { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from '@amagi/core/drivers/tracker/beads'
 import { execOk, exec as runCommand } from '@amagi/core/exec'
+import {
+  TaskWorkflow,
+  WORKFLOW_HUMAN_QUESTION_PREFIX,
+  WORKFLOW_PLAN_QUESTION_PREFIX,
+} from '@amagi/core/workflow'
 import { WorktreePool } from '@amagi/core/worktree-pool'
 import { hc } from 'hono/client'
 import { type AppType, createApp, type ServerDeps } from './app.ts'
 import { type TestWorkspaces, testWorkspaces } from './test-util.ts'
+import { createWorkflowAutomation, runWorkflowCommand } from './workflow-automation.ts'
 
 let ws: TestWorkspaces
 let store: Store
@@ -813,6 +821,7 @@ class FakeIssueTracker extends BeadsTracker {
       acceptanceCriteria: input.acceptanceCriteria,
       labels: input.labels,
       dependencies: input.dependencies.map(blocker),
+      ...(input.workflowInputs === undefined ? {} : { workflowInputs: input.workflowInputs }),
     })
   }
   override async updateTask(id: string, input: UpdateTrackerTask): Promise<TrackerTask> {
@@ -869,7 +878,7 @@ class FakeIssueTracker extends BeadsTracker {
   override async resolveGate(): Promise<void> {}
 }
 
-function issueApp(tracker: Tracker) {
+function issueApp(tracker: Tracker, workflowAutomation?: ServerDeps['workflowAutomation']) {
   ws = testWorkspaces(['repo1'], {
     trackerFor: (config) => {
       config.difficulty.enabled = false
@@ -877,7 +886,10 @@ function issueApp(tracker: Tracker) {
     },
   })
   store = ws.store('repo1')
-  return operatorApp({ workspaces: ws.workspaces })
+  return operatorApp({
+    workspaces: ws.workspaces,
+    ...(workflowAutomation === undefined ? {} : { workflowAutomation }),
+  })
 }
 
 test('GET /api/repos/:repo/issues?label= lists only open issues carrying the label', async () => {
@@ -891,6 +903,28 @@ test('GET /api/repos/:repo/issues?label= lists only open issues carrying the lab
 
   expect(res.status).toBe(200)
   expect(((await res.json()) as BeadsIssue[]).map((i) => i.id)).toEqual(['bd-human'])
+})
+
+test('tracker lists distinguish a missing Beads database from an empty list', async () => {
+  app = issueApp(
+    new BeadsTracker({
+      cwd: '.',
+      exec: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: "Error: no beads database found\nHint: run 'bd where'\n",
+      }),
+    }),
+  )
+
+  for (const path of ['issues', `issues?label=${HUMAN_ONLY_LABEL}`, 'ready-queue']) {
+    const response = await app.request(`/api/repos/repo1/${path}`)
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({
+      error: 'No Beads database found',
+      code: 'beads_database_missing',
+    })
+  }
 })
 
 test('GET /api/repos/:repo/beads measures bd before anything else has', async () => {
@@ -974,6 +1008,160 @@ describe('issue mutations', () => {
     expect(body.labels).toEqual(['ui'])
     expect(tracker.created).toHaveLength(1)
     expect(tracker.created[0]).toMatchObject({ title: 'Plan the board' })
+  })
+
+  test('files an explicitly reviewed plan once and remembers its issue', async () => {
+    const tracker = new FakeIssueTracker()
+    app = issueApp(tracker)
+    const id = crypto.randomUUID()
+    const plan = { prompt: 'Draft a task', tracker: tracker.kind, draft: null }
+    const chat = { id, title: 'Planning', harness: 'codex', model: '', effort: '', messages: [] }
+    store.saveChatConversation({ ...chat, plan })
+    const submit = () =>
+      app.request('/api/repos/repo1/issues', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Edited title', planSessionId: id }),
+      })
+
+    expect((await submit()).status).toBe(409)
+    expect(tracker.created).toHaveLength(0)
+    store.saveChatConversation({
+      ...chat,
+      plan: { ...plan, draft: { title: 'Original title', description: 'Draft description' } },
+    })
+    const [first, second] = await Promise.all([submit(), submit()])
+    const created = first.status === 201 ? first : second
+    const duplicate = first.status === 201 ? second : first
+    expect(duplicate.status).toBe(409)
+    expect(created.status).toBe(201)
+    expect(tracker.created).toMatchObject([{ title: 'Edited title', labels: [] }])
+
+    const { id: issueId } = await created.json()
+    const reopened = await app.request(`/api/repos/repo1/chat/${id}`)
+    expect(await reopened.json()).toMatchObject({ plan: { issueId, draft: null } })
+    expect((await submit()).status).toBe(409)
+    expect(tracker.created).toHaveLength(1)
+  })
+
+  test('only files a queued issue for the workflow and label the operator selected', async () => {
+    const tracker = new FakeIssueTracker()
+    const root = mkdtempSync(join(tmpdir(), 'amagi-issue-filing-'))
+    try {
+      const workflowPath = join(root, 'workflows.json')
+      const workflow = TaskWorkflow.parse({
+        plan: 'Plan the change',
+        planReview: 'Review the plan',
+        implement: 'Implement the approved plan',
+        review: 'Review the patch',
+        maxReviewRounds: 1,
+        demo: 'Demonstrate the change',
+        pullRequest: 'Summarize the change',
+      })
+      const binding = { workflowId: crypto.randomUUID(), label: 'amagi:implement' }
+      writeFileSync(
+        workflowPath,
+        JSON.stringify([{ id: binding.workflowId, name: 'Coding', workflow }]),
+      )
+      const started: string[] = []
+      const automation = createWorkflowAutomation({
+        path: join(root, 'triggers.json'),
+        workflowPath,
+        repositories: () => [
+          {
+            key: 'repo1',
+            name: 'repo1',
+            ready: async () =>
+              (await tracker.ready()).map((task) => ({
+                ...task,
+                labels: task.labels ?? [],
+                inputs: task.workflowInputs ?? {},
+              })),
+            async claim(id) {
+              const task = await tracker.get(id)
+              if (!task) return null
+              return { ...task, labels: task.labels ?? [], inputs: task.workflowInputs ?? {} }
+            },
+            release: (id) => tracker.release(id),
+            runCommand: runWorkflowCommand,
+            openMergeRequest: async () => {
+              throw new Error('Not an issue workflow')
+            },
+            closeIssue: async () => {
+              throw new Error('Not an issue workflow')
+            },
+            async startTask(id) {
+              started.push(id)
+              return { ok: true, taskId: id }
+            },
+          },
+        ],
+      })
+      automation.enable('repo1', binding)
+      app = issueApp(tracker, automation)
+      const submit = (body: object) =>
+        app.request('/api/repos/repo1/issues', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'Plan the board', labels: ['ui'], ...body }),
+        })
+
+      expect((await submit({ queue: null })).status).toBe(201)
+      expect((await submit({ labels: [binding.label], queue: null })).status).toBe(409)
+      expect((await submit({ queue: { ...binding, label: 'old-label' } })).status).toBe(409)
+      const queued = await submit({ queue: binding })
+      expect(queued.status).toBe(201)
+      const issue = (await queued.json()) as BeadsIssue
+      expect(tracker.created.map(({ labels }) => labels)).toEqual([['ui'], ['ui', binding.label]])
+      await automation.tick()
+      expect(started).toEqual([issue.id])
+
+      const terminal = crypto.randomUUID()
+      writeFileSync(
+        workflowPath,
+        JSON.stringify([
+          {
+            id: binding.workflowId,
+            name: 'Print greeting',
+            workflow: TaskWorkflow.parse({
+              ...workflow,
+              inputs: ['GREETING'],
+              graph: {
+                ...workflow.graph,
+                routes: { start: terminal },
+                steps: [
+                  {
+                    id: terminal,
+                    title: 'Print',
+                    kind: 'terminal',
+                    prompt: 'Print greeting',
+                    position: { x: 100, y: 100 },
+                    command: 'printf "%s" "$GREETING"',
+                  },
+                ],
+              },
+            }),
+          },
+        ]),
+      )
+      expect((await submit({ queue: binding })).status).toBe(409)
+      expect((await submit({ queue: { ...binding, inputs: { OLD_NAME: 'hello' } } })).status).toBe(
+        409,
+      )
+      expect((await submit({ queue: { ...binding, inputs: { GREETING: '' } } })).status).toBe(409)
+      const GREETING = ' hello $(echo not a command)\nnext line '
+      const terminalIssue = await submit({ queue: { ...binding, inputs: { GREETING } } })
+      expect(terminalIssue.status).toBe(201)
+      expect(tracker.created).toHaveLength(3)
+      await automation.tick()
+      expect(automation.state().runs[0]).toMatchObject({
+        issueId: ((await terminalIssue.json()) as BeadsIssue).id,
+        status: 'succeeded',
+        stdout: GREETING,
+      })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('POST /api/repos/:repo/issues surfaces an unsupported tracker explicitly', async () => {
@@ -1257,9 +1445,7 @@ describe('POST /api/repos/:repo/tasks/:id/reclaim', () => {
           stopped.push(id)
           return { ok: true, taskId: id }
         },
-        fleetChanged: () => {},
         retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-        setAutoQueue: () => {},
       },
     })
     const res = await app.request('/api/repos/repo1/tasks/bd-1/reclaim', { method: 'POST' })
@@ -1654,12 +1840,10 @@ describe('POST /api/repos/:repo/tasks/:id/retry', () => {
         }),
         start: async () => ({ ok: true, taskId: 'bd-1' }),
         stop: async () => ({ ok: true, taskId: 'bd-1' }),
-        fleetChanged: () => {},
         retryNow: async (id) => {
           retried.push(id)
           return { ok: true, taskId: id }
         },
-        setAutoQueue: () => {},
       },
     })
     deferred('bd-1')
@@ -1954,9 +2138,7 @@ describe('POST /api/repos/:repo/tasks/:id/close', () => {
           store.append(id, { type: 'task.state', from: 'implementing', to: 'cancelled' })
           return { ok: true, taskId: id }
         },
-        fleetChanged: () => {},
         retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-        setAutoQueue: () => {},
       },
     })
     claim('bd-1')
@@ -2011,9 +2193,7 @@ describe('POST /api/repos/:repo/tasks/:id/close', () => {
           store.append(id, { type: 'task.state', from: 'retrying', to: 'cancelled' })
           return { ok: true, taskId: id }
         },
-        fleetChanged: () => {},
         retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-        setAutoQueue: () => {},
       },
     })
     claim('bd-1')
@@ -2342,6 +2522,21 @@ describe('POST /api/repos/:repo/tasks/:id/chat', () => {
 })
 
 describe('runner endpoints', () => {
+  const manualRun = {
+    taskId: 'bd-1',
+    harness: 'codex',
+    model: 'gpt-5.6-luna',
+    workflow: {
+      plan: 'Propose the smallest change.',
+      planReview: 'Check the plan for regressions.',
+      implement: 'Implement the approved plan.',
+      review: 'Review the patch.',
+      maxReviewRounds: 2,
+      demo: 'Demonstrate the change.',
+      pullRequest: 'Summarize what changed.',
+    },
+  } as const
+
   const stubRunner = (over: Partial<RunServiceApi> = {}): RunServiceApi => ({
     status: async () => ({
       name: 'repo1',
@@ -2357,9 +2552,7 @@ describe('runner endpoints', () => {
     }),
     start: async () => ({ ok: true, taskId: 'bd-1' }),
     stop: async () => ({ ok: true, taskId: 'bd-1' }),
-    fleetChanged: () => {},
     retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-    setAutoQueue: () => {},
     ...over,
   })
   const post = (path: string, body?: string) =>
@@ -2508,105 +2701,211 @@ describe('runner endpoints', () => {
 
   test('runner endpoints are 501 without a runner service', async () => {
     expect((await app.request('/api/repos/repo1/runner')).status).toBe(501)
-    expect((await post('/api/repos/repo1/runs', '{}')).status).toBe(501)
+    expect((await post('/api/repos/repo1/runs', JSON.stringify(manualRun))).status).toBe(501)
     expect((await post('/api/repos/repo1/runs/bd-1/stop')).status).toBe(501)
   })
 
-  test('POST /api/runs launches the next ready task', async () => {
-    const started: (string | undefined)[] = []
-    app = operatorApp({
-      workspaces: ws.workspaces,
-      runner: stubRunner({
-        start: async (taskId) => {
-          started.push(taskId)
-          return { ok: true, taskId: 'bd-1' }
-        },
-      }),
-    })
-    const res = await post('/api/repos/repo1/runs', '{}')
-    expect(res.status).toBe(201)
-    expect(await res.json()).toEqual({ taskId: 'bd-1' })
-    expect(started).toEqual([undefined])
-  })
-
-  test('POST /api/runs forwards a task id and rejects an invalid body', async () => {
-    const started: (string | undefined)[] = []
-    app = operatorApp({
-      workspaces: ws.workspaces,
-      runner: stubRunner({
-        start: async (taskId) => {
-          started.push(taskId)
-          return { ok: true, taskId: 'bd-9' }
-        },
-      }),
-    })
-    const specific = await post('/api/repos/repo1/runs', '{"taskId":"bd-9"}')
-    expect(specific.status).toBe(201)
-    expect(started).toEqual(['bd-9'])
-    expect((await post('/api/repos/repo1/runs', '{"taskId":123}')).status).toBe(400)
-  })
-
-  test('POST /api/runs forwards worker and model/effort overrides', async () => {
-    const received: { taskId: string | undefined; opts: RunOptions | undefined }[] = []
+  test('POST /api/runs never starts without a complete, explicit manual launch', async () => {
+    const launches: { taskId: string; opts: RunOptions }[] = []
     app = operatorApp({
       workspaces: ws.workspaces,
       runner: stubRunner({
         start: async (taskId, opts) => {
-          received.push({ taskId, opts })
-          return { ok: true, taskId: 'bd-1' }
+          launches.push({ taskId, opts })
+          return { ok: true, taskId }
         },
       }),
     })
-    const res = await post(
-      '/api/repos/repo1/runs',
-      '{"taskId":"bd-1","workerId":"w-fast","model":"gpt-5.6-luna","effort":"high"}',
-    )
-    expect(res.status).toBe(201)
-    expect(received).toEqual([
-      { taskId: 'bd-1', opts: { workerId: 'w-fast', model: 'gpt-5.6-luna', effort: 'high' } },
+    for (const body of [
+      {},
+      { ...manualRun, taskId: undefined },
+      { ...manualRun, harness: undefined },
+      { ...manualRun, harness: 'not-a-harness' },
+      { ...manualRun, model: undefined },
+      { ...manualRun, model: ' ' },
+      { ...manualRun, workflow: undefined },
+      { ...manualRun, workflow: { ...manualRun.workflow, planReview: ' ' } },
+      {
+        ...manualRun,
+        workflow: {
+          ...manualRun.workflow,
+          graph: {
+            ...TaskWorkflow.parse(manualRun.workflow).graph,
+            routes: { approved: 'publish', clean: 'demo', canRetry: 'fix' },
+          },
+        },
+      },
+      { ...manualRun, workerId: 'w-fast' },
+    ]) {
+      expect((await post('/api/repos/repo1/runs', JSON.stringify(body))).status).toBe(400)
+    }
+    expect(launches).toEqual([])
+
+    const { taskId, ...opts } = manualRun
+    const normalized = { ...opts, workflow: TaskWorkflow.parse(opts.workflow) }
+    for (const effort of [{}, { effort: 'high' }]) {
+      const body = { ...manualRun, ...effort }
+      const res = await post('/api/repos/repo1/runs', JSON.stringify(body))
+      expect(res.status).toBe(201)
+      expect(await res.json()).toEqual({ taskId })
+    }
+    expect(launches).toEqual([
+      { taskId, opts: normalized },
+      { taskId, opts: { ...normalized, effort: 'high' } },
     ])
   })
 
-  test('POST /api/runs sends no opts when the body omits them', async () => {
-    const received: { taskId: string | undefined; opts: RunOptions | undefined }[] = []
-    app = operatorApp({
-      workspaces: ws.workspaces,
-      runner: stubRunner({
-        start: async (taskId, opts) => {
-          received.push({ taskId, opts })
-          return { ok: true, taskId: 'bd-1' }
+  test('POST /api/runs resolves a saved workflow and rejects a stale or ambiguous selection', async () => {
+    const savedState = process.env.XDG_STATE_HOME
+    const state = mkdtempSync(join(tmpdir(), 'amagi-state-'))
+    process.env.XDG_STATE_HOME = state
+    try {
+      const { workflow, taskId, ...options } = manualRun
+      const workflowId = crypto.randomUUID()
+      const name = 'Saved task workflow'
+      mkdirSync(join(state, 'amagi'))
+      const path = join(state, 'amagi', 'workflows.json')
+      writeFileSync(path, JSON.stringify([{ id: workflowId, name, workflow }]))
+      const launches: { taskId: string; opts: RunOptions }[] = []
+      app = operatorApp({
+        workspaces: ws.workspaces,
+        runner: stubRunner({
+          start: async (taskId, opts) => {
+            launches.push({ taskId, opts })
+            return { ok: true, taskId }
+          },
+        }),
+      })
+      const start = (selection: object) =>
+        post('/api/repos/repo1/runs', JSON.stringify({ taskId, ...options, ...selection }))
+      expect((await start({ workflowId, workflow })).status).toBe(400)
+      const accepted = await start({ workflowId })
+      expect(accepted.status).toBe(201)
+      expect(await accepted.json()).toEqual({ taskId })
+
+      rmSync(path)
+      const stale = await start({ workflowId })
+      expect(stale.status).toBe(409)
+      expect(await stale.json()).toMatchObject({
+        error: expect.stringContaining('select another workflow'),
+      })
+      expect(launches).toEqual([
+        {
+          taskId,
+          opts: { ...options, workflow: TaskWorkflow.parse(workflow), workflowName: name },
         },
-      }),
-    })
-    expect((await post('/api/repos/repo1/runs', '{}')).status).toBe(201)
-    expect(received).toEqual([{ taskId: undefined, opts: {} }])
-  })
-
-  test('GET /api/runner/options lists fleet workers and the default worker', async () => {
-    app = operatorApp({ workspaces: ws.workspaces, runner: stubRunner(), runnerRepo: 'repo1' })
-    const res = await app.request('/api/repos/repo1/runner/options')
-    expect(res.status).toBe(200)
-    const body = (await res.json()) as {
-      harnesses: { name: string; workerId: string; kind: string }[]
-      default: string | null
+      ])
+    } finally {
+      if (savedState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = savedState
+      rmSync(state, { recursive: true, force: true })
     }
-    const workers = ws.workspaces.get('repo1')?.config.worker ?? []
-    expect(body.harnesses).toEqual(
-      workers.map((worker) => ({
-        name: worker.name,
-        workerId: worker.id,
-        kind: worker.kind,
-        ...(worker.model === undefined ? {} : { model: worker.model }),
-        ...(worker.effort === undefined ? {} : { effort: worker.effort }),
-      })),
-    )
-    expect(body.default).toBe(workers.find((worker) => worker.enabled)?.id ?? null)
   })
 
-  test('GET /api/runner/options is empty without a runner', async () => {
+  test('runs a saved issue workflow with inputs and records each terminal and tracker step', async () => {
+    const savedState = process.env.XDG_STATE_HOME
+    const state = mkdtempSync(join(tmpdir(), 'amagi-state-'))
+    process.env.XDG_STATE_HOME = state
+    const { taskId, workflow: base } = manualRun
+    const task: TrackerTask = {
+      id: taskId,
+      title: 'Print greeting then close',
+      description: '',
+      status: 'open',
+      priority: null,
+      type: null,
+      url: null,
+    }
+    const tracker = new FakeGateTracker()
+    tracker.ready = async () => [task]
+    let claims = 0
+    tracker.claim = async () => {
+      claims++
+      return task
+    }
+    const local = testWorkspaces(['repo1'], { trackerFor: () => tracker, forgeFor: () => null })
+    const events = local.store('repo1')
+    const finished = Promise.withResolvers<void>()
+    const unsubscribe = events.subscribe((event) => {
+      if (event.type === 'workflow.finished') finished.resolve()
+    })
+    try {
+      const workflowId = crypto.randomUUID()
+      const command = crypto.randomUUID()
+      const close = crypto.randomUUID()
+      const workflow = TaskWorkflow.parse({
+        ...base,
+        inputs: ['MESSAGE'],
+        graph: {
+          ...TaskWorkflow.parse(base).graph,
+          routes: { start: command },
+          steps: [
+            {
+              id: command,
+              title: 'Print',
+              kind: 'terminal',
+              prompt: 'Print the input.',
+              command: `printf '%s\\n' "$MESSAGE"`,
+              next: close,
+              position: { x: 120, y: 120 },
+            },
+            {
+              id: close,
+              title: 'Close',
+              kind: 'closeIssue',
+              prompt: 'Close the issue.',
+              position: { x: 240, y: 120 },
+            },
+          ],
+        },
+      })
+      mkdirSync(join(state, 'amagi'))
+      writeFileSync(
+        join(state, 'amagi', 'workflows.json'),
+        JSON.stringify([{ id: workflowId, name: 'Print and close', workflow }]),
+      )
+      app = operatorApp({ workspaces: local.workspaces })
+      const start = (inputs: Record<string, string>) =>
+        post('/api/repos/repo1/runs', JSON.stringify({ taskId, workflowId, inputs }))
+      expect((await start({})).status).toBe(409)
+      expect((await start({ MESSAGE: 'hi', EXTRA: 'no' })).status).toBe(409)
+      expect(claims).toBe(0)
+      const res = await start({ MESSAGE: 'hello $(not a shell command)' })
+      expect(res.status).toBe(201)
+      await finished.promise
+      const history = events.events({ taskId })
+      const startSeq = history.find((event) => event.type === 'workflow.started')?.seq
+      if (startSeq === undefined) throw new Error('missing workflow start')
+      const visits = history.filter((event) => event.type === 'workflow.step.started')
+      expect(visits.map(({ nodeId }) => nodeId)).toEqual(['start', command, close])
+      expect(visits.map(({ runSeq }) => runSeq)).toEqual([startSeq, startSeq, startSeq])
+      const output = history.find(
+        (event) =>
+          event.type === 'checks.output' && event.text === 'hello $(not a shell command)\n',
+      )
+      expect(output?.seq).toBeGreaterThan(visits[1]?.seq ?? 0)
+      expect(output?.seq).toBeLessThan(visits[2]?.seq ?? 0)
+      expect(history.at(-1)).toMatchObject({ type: 'workflow.finished', status: 'completed' })
+      expect(tracker.closed.map(({ id }) => id)).toEqual([taskId])
+      expect(events.task(taskId)?.state).toBe('done')
+    } finally {
+      unsubscribe()
+      local.cleanup()
+      if (savedState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = savedState
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  test('GET /api/runner/options lists harnesses without a worker or runner default', async () => {
     const res = await app.request('/api/repos/repo1/runner/options')
     expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ harnesses: [], models: {}, efforts: {}, default: null })
+    expect(await res.json()).toEqual({
+      harnesses: HarnessKind.options.map((kind) => ({ name: kind, kind })),
+      models: HARDCODED_MODELS,
+      efforts: HARDCODED_EFFORTS,
+      default: null,
+    })
   })
 
   test('POST /api/runs propagates a launch failure', async () => {
@@ -2616,7 +2915,7 @@ describe('runner endpoints', () => {
         start: async () => ({ ok: false, status: 409, error: 'runner at capacity (1/1)' }),
       }),
     })
-    const res = await post('/api/repos/repo1/runs', '{}')
+    const res = await post('/api/repos/repo1/runs', JSON.stringify(manualRun))
     expect(res.status).toBe(409)
     expect(await res.json()).toEqual({ error: 'runner at capacity (1/1)' })
   })
@@ -2641,125 +2940,62 @@ describe('runner endpoints', () => {
 
     expect((await post('/api/repos/repo1/runs/bd-9/stop')).status).toBe(404)
   })
+
+  test('workflow intervention accepts only operator pause or resume for the identified step', async () => {
+    const calls: unknown[] = []
+    app = operatorApp({
+      workspaces: ws.workspaces,
+      runner: stubRunner({
+        intervene: (taskId, request) => {
+          calls.push({ taskId, request })
+          return request.action === 'pause'
+            ? { ok: true, taskId }
+            : { ok: false, status: 409, error: 'step already changed' }
+        },
+      }),
+    })
+    const path = '/api/repos/repo1/runs/bd-1/intervention'
+    const stepId = crypto.randomUUID()
+    const pause = { action: 'pause', stepId }
+    claim('bd-1')
+    const unauthorized = await app.request(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-Amagi-Token': store.token('bd-1') },
+      body: JSON.stringify(pause),
+    })
+    expect(unauthorized.status).toBe(401)
+    expect((await post(path, JSON.stringify({ action: 'pause' }))).status).toBe(400)
+    expect(
+      (await post(path, JSON.stringify({ action: 'resume', stepId, guidance: ' ' }))).status,
+    ).toBe(400)
+    expect((await post(path, JSON.stringify(pause))).status).toBe(202)
+    const resume = { action: 'resume', stepId, guidance: 'finish the existing edit' }
+    expect((await post(path, JSON.stringify(resume))).status).toBe(409)
+    expect(calls).toEqual([
+      { taskId: 'bd-1', request: pause },
+      { taskId: 'bd-1', request: resume },
+    ])
+  })
 })
 
-describe('repository check settings', () => {
+describe('repository activation', () => {
   beforeEach(() => {
     ws = testWorkspaces(['repo1', 'repo2'])
     store = ws.store('repo1')
     app = operatorApp({ workspaces: ws.workspaces })
   })
 
-  const patchChecks = (body: unknown, repo = 'repo1') =>
-    app.request(`/api/repos/${repo}/checks`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-
-  test('reads and saves checks, preserves extra commands and applies them live', async () => {
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('repo1 missing')
-    writeConfig(workspace.root, { checks: { commands: ['extra-check'] } })
-    expect(await (await app.request('/api/repos/repo1/checks')).json()).toEqual({
-      before: ['true', 'extra-check'],
-      commands: ['true', 'extra-check'],
-      configured: true,
-      timeoutSec: 1800,
-    })
-    const checks = { format: 'just fmt', lint: 'just lint', test: 'bun test' }
-    const response = await patchChecks({ ...checks, format: ' just fmt ' })
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({
-      before: ['just fmt', 'just lint', 'bun test', 'extra-check'],
-      commands: ['just fmt', 'just lint', 'bun test', 'extra-check'],
-      timeoutSec: 1800,
-      configured: true,
-    })
-    expect(workspace.config.checks).toMatchObject(checks)
-    expect(loadConfig(workspace.root).config.checks).toEqual({
-      ...checks,
-      commands: ['extra-check'],
-      before: null,
-      timeoutSec: 1800,
-    })
-    expect(ws.workspaces.get('repo2')?.config.checks.format).toBe('true')
-  })
-
-  test('repairs missing checks without resolving an invalid workspace', async () => {
+  test('opens a workspace without a legacy checks section', () => {
     const entry = ws.workspaces.list().find((repo) => repo.key === 'repo1')
     if (entry === undefined) throw new Error('repo1 missing')
     writeFileSync(join(entry.path, '.amagi', 'config.toml'), '[repo]\nbaseBranch = "custom"\n')
     ws.workspaces.close()
-    expect(() => ws.workspaces.get('repo1')).toThrow('must declare commands')
-    const response = await app.request('/api/repos/repo1/checks')
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({
-      configured: false,
-      before: [],
-      commands: [],
-      timeoutSec: 1800,
-    })
-    expect((await patchChecks({ commands: [] })).status).toBe(200)
-    expect(loadConfig(entry.path).config.repo.baseBranch).toBe('custom')
-    expect(ws.workspaces.get('repo1')).not.toBeNull()
-  })
-
-  test('saving a command list migrates legacy categories and preserves timeout', async () => {
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('repo1 missing')
-    expect(
-      (
-        await patchChecks({
-          commands: ['make verify', 'python smoke.py', 'make verify'],
-          timeoutSec: 45,
-        })
-      ).status,
-    ).toBe(200)
-    expect(workspace.config.checks).toEqual({
-      commands: ['make verify', 'python smoke.py', 'make verify'],
-      before: null,
-      timeoutSec: 45,
-      format: null,
-      lint: null,
-      test: null,
-    })
-    expect(loadConfig(workspace.root).config.checks).toEqual(workspace.config.checks)
-    const file = readFileSync(join(workspace.root, '.amagi', 'config.toml'), 'utf8')
-    expect(file).not.toContain('format =')
-    expect(file).not.toContain('lint =')
-    expect(file).not.toContain('test =')
-    const response = await patchChecks({ commands: [] })
-    expect(await response.json()).toEqual({
-      before: [],
-      commands: [],
-      timeoutSec: 45,
-      configured: true,
-    })
-    expect(loadConfig(workspace.root).config.checks.commands).toEqual([])
-    const split = await patchChecks({ before: ['make baseline'], commands: ['make verify'] })
-    expect(await split.json()).toEqual({
-      before: ['make baseline'],
-      commands: ['make verify'],
-      timeoutSec: 45,
-      configured: true,
-    })
-    expect(loadConfig(workspace.root).config.checks.before).toEqual(['make baseline'])
-    await patchChecks({ before: [], commands: ['make verify'] })
-    expect(loadConfig(workspace.root).config.checks.before).toEqual([])
-    for (const body of [
-      { commands: [''] },
-      { commands: [], before: [' '] },
-      { commands: [' '] },
-      { commands: null },
-      { commands: [], timeoutSec: 0 },
-    ])
-      expect((await patchChecks(body)).status).toBe(400)
+    expect(ws.workspaces.get('repo1')?.config.repo.baseBranch).toBe('custom')
   })
 
   test('activation checks readiness before persisting participation', async () => {
     ws.workspaces.updateParticipation('repo1', { workers: false, watchers: false })
-    ws.workspaces.diagnose = async () => [{ name: 'config', ok: false, detail: 'Choose checks' }]
+    ws.workspaces.diagnose = async () => [{ name: 'config', ok: false, detail: 'Invalid config' }]
     const activate = () =>
       app.request('/api/repos/repo1/participation', {
         method: 'PATCH',
@@ -2777,24 +3013,6 @@ describe('repository check settings', () => {
       workers: true,
       watchers: true,
     })
-  })
-
-  test('rejects missing, blank, null and unknown commands without changing config', async () => {
-    const before = ws.workspaces.get('repo1')?.config.checks
-    for (const body of [
-      {},
-      { format: 'true', lint: 'true' },
-      { format: ' ', lint: 'true', test: 'true' },
-      { format: 'true', lint: null, test: 'true' },
-      { format: 'true', lint: 'true', test: 'true', unknown: 'true' },
-    ]) {
-      expect((await patchChecks(body)).status).toBe(400)
-    }
-    expect(ws.workspaces.get('repo1')?.config.checks).toEqual(before)
-    expect((await app.request('/api/repos/nope/checks')).status).toBe(404)
-    expect((await patchChecks({ format: 'true', lint: 'true', test: 'true' }, 'nope')).status).toBe(
-      404,
-    )
   })
 })
 
@@ -2857,66 +3075,31 @@ describe('repo settings endpoints', () => {
     })
   })
 
-  test('PATCH persists automatic rebasing without overwriting auto-queue', async () => {
-    expect(
-      (await patch('repo1', JSON.stringify({ autoQueue: true, autoRebase: true }))).status,
-    ).toBe(200)
+  test('PATCH persists automatic rebasing', async () => {
+    expect((await patch('repo1', '{"autoRebase":true}')).status).toBe(200)
     const workspace = ws.workspaces.get('repo1')
     if (workspace === null) throw new Error('repo1 missing')
     expect(workspace.config.loop.autoRebase).toBe(true)
-    expect(loadConfig(workspace.root).config.loop).toMatchObject({
-      autoQueue: true,
-      autoRebase: true,
-    })
-    expect((await patch('repo1', JSON.stringify({ autoRebase: false }))).status).toBe(200)
-    expect(loadConfig(workspace.root).config.loop).toMatchObject({
-      autoQueue: true,
-      autoRebase: false,
-    })
+    expect(loadConfig(workspace.root).config.loop.autoRebase).toBe(true)
+    expect((await patch('repo1', '{"autoRebase":false}')).status).toBe(200)
+    expect(loadConfig(workspace.root).config.loop.autoRebase).toBe(false)
     expect(await (await app.request('/api/repos/repo1/settings')).json()).toMatchObject({
       autoRebase: false,
     })
   })
 
-  test('PATCH persists auto-queue and updates the workspace config', async () => {
-    const res = await patch('repo1', '{"autoQueue":true}')
-    expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({
-      autoQueue: true,
+  test('PATCH cannot enable auto-queue or persist accompanying settings', async () => {
+    const workspace = ws.workspaces.get('repo1')
+    if (workspace === null) throw new Error('repo1 missing')
+    const configPath = repoConfigPath(workspace.root)
+    const before = readFileSync(configPath, 'utf8')
+    const res = await patch('repo1', '{"autoQueue":true,"autoRebase":true}')
+    expect(res.status).toBe(400)
+    expect(readFileSync(configPath, 'utf8')).toBe(before)
+    expect(await (await app.request('/api/repos/repo1/settings')).json()).toMatchObject({
+      autoQueue: false,
       autoRebase: false,
-      epicCloseEnabled: true,
-      epicCloseAvailable: true,
-      ntfyTopic: null,
-      ntfyServer: 'https://ntfy.sh',
-      desktopFailureAlerts: false,
-      reviewEnabled: false,
-      reviewMaxRounds: 3,
-      forgeKind: 'github',
-      forgeRemote: 'origin',
-      forgeRemotePinned: false,
-      remotes: expect.any(Array),
-      forgeCredentials: expect.any(Object),
     })
-    expect(await (await app.request('/api/repos/repo1/settings')).json()).toEqual({
-      autoQueue: true,
-      autoRebase: false,
-      epicCloseEnabled: true,
-      epicCloseAvailable: true,
-      ntfyTopic: null,
-      ntfyServer: 'https://ntfy.sh',
-      desktopFailureAlerts: false,
-      reviewEnabled: false,
-      reviewMaxRounds: 3,
-      staleMaxParallel: false,
-      forgeKind: 'github',
-      forgeRemote: 'origin',
-      forgeRemotePinned: false,
-      remotes: expect.any(Array),
-      forgeCredentials: expect.any(Object),
-    })
-    const entry = ws.workspaces.list().find((e) => e.key === 'repo1')
-    if (entry === undefined) throw new Error('repo1 missing from registry')
-    expect(loadConfig(entry.path).config.loop.autoQueue).toBe(true)
   })
 
   test('PATCH picks the forge remote only among the repo remotes', async () => {
@@ -2965,64 +3148,6 @@ describe('repo settings endpoints', () => {
     }
   })
 
-  test('PATCH persists the auto-queue toggle and applies it to the served runner', async () => {
-    const applied: boolean[] = []
-    app = operatorApp({
-      workspaces: ws.workspaces,
-      runner: {
-        status: async () => ({
-          name: 'repo1',
-          available: true,
-          capacity: 1,
-          busySeats: 0,
-          totalSeats: 1,
-          running: [],
-          resources: {},
-          startedAt: {},
-          tasks: {},
-          autoQueue: true,
-        }),
-        start: async () => ({ ok: true, taskId: 'bd-1' }),
-        stop: async () => ({ ok: true, taskId: 'bd-1' }),
-        fleetChanged: () => {},
-        setAutoQueue: (enabled) => applied.push(enabled),
-        retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-      },
-      runnerRepo: 'repo1',
-    })
-    expect((await patch('repo1', '{"autoQueue":true}')).status).toBe(200)
-    expect(applied).toEqual([true])
-    expect(await (await app.request('/api/repos/repo1/settings')).json()).toEqual({
-      autoQueue: true,
-      autoRebase: false,
-      epicCloseEnabled: true,
-      epicCloseAvailable: true,
-      ntfyTopic: null,
-      ntfyServer: 'https://ntfy.sh',
-      desktopFailureAlerts: false,
-      reviewEnabled: false,
-      reviewMaxRounds: 3,
-      staleMaxParallel: false,
-      forgeKind: 'github',
-      forgeRemote: 'origin',
-      forgeRemotePinned: false,
-      remotes: expect.any(Array),
-      forgeCredentials: expect.any(Object),
-    })
-    const entry = ws.workspaces.list().find((e) => e.key === 'repo1')
-    if (entry === undefined) throw new Error('repo1 missing from registry')
-    expect(loadConfig(entry.path).config.loop.autoQueue).toBe(true)
-    ws.workspaces.updateParticipation('repo1', { workers: false })
-    expect((await patch('repo1', '{"autoQueue":true}')).status).toBe(200)
-    expect(applied).toEqual([true, false])
-    ws.workspaces.updateParticipation('repo1', { workers: true })
-    expect((await patch('repo1', '{"autoQueue":true}')).status).toBe(200)
-    expect(applied).toEqual([true, false, true])
-    // the toggle only reaches the runner bound to this repo
-    expect((await patch('repo2', '{"autoQueue":false}')).status).toBe(200)
-    expect(applied).toEqual([true, false, true])
-  })
-
   test('PATCH persists ntfy settings and applies them to the workspace', async () => {
     const res = await patch(
       'repo1',
@@ -3052,7 +3177,7 @@ describe('repo settings endpoints', () => {
       ntfyTopic: 'queue-alerts',
       ntfyServer: 'https://ntfy.example',
     })
-    expect((await patch('repo1', '{"autoQueue":true}')).status).toBe(200)
+    expect((await patch('repo1', '{"autoRebase":true}')).status).toBe(200)
     expect(loadConfig(workspace.root).config.notify).toMatchObject({
       ntfyTopic: 'queue-alerts',
       ntfyServer: 'https://ntfy.example',
@@ -3062,7 +3187,7 @@ describe('repo settings endpoints', () => {
       ntfyTopic: '',
       ntfyServer: 'https://ntfy.example',
     })
-    expect(loadConfig(workspace.root).config.loop.autoQueue).toBe(true)
+    expect(loadConfig(workspace.root).config.loop.autoRebase).toBe(true)
     expect((await patch('repo1', '{"ntfyServer":""}')).status).toBe(400)
   })
 
@@ -3080,12 +3205,6 @@ describe('repo settings endpoints', () => {
   test('PATCH persists review enablement independently for each repository', async () => {
     const workspace = ws.workspaces.get('repo1')
     if (workspace === null) throw new Error('repo1 missing')
-    workspace.config.review.harness = {
-      kind: 'codex',
-      permissions: 'workspace-write',
-      extraArgs: [],
-    }
-    writeConfig(workspace.root, { review: { harness: { kind: 'codex' } } })
     const res = await patch('repo1', JSON.stringify({ reviewEnabled: true, reviewMaxRounds: 5 }))
     expect(res.status).toBe(200)
     expect(await res.json()).toMatchObject({ reviewEnabled: true, reviewMaxRounds: 5 })
@@ -3098,24 +3217,6 @@ describe('repo settings endpoints', () => {
       reviewEnabled: false,
     })
     expect((await patch('repo1', JSON.stringify({ reviewEnabled: 'true' }))).status).toBe(400)
-  })
-
-  test('PATCH rejects enabling review when no reviewer is available', async () => {
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('repo1 missing')
-    workspace.config.worker = []
-    workspace.config.review.harness = undefined
-    const previousPath = process.env.PATH
-    try {
-      process.env.PATH = workspace.root
-      const res = await patch('repo1', JSON.stringify({ reviewEnabled: true }))
-      expect(res.status).toBe(400)
-      expect(workspace.config.review.enabled).toBe(false)
-      expect(loadConfig(workspace.root).config.review.enabled).toBe(false)
-    } finally {
-      if (previousPath === undefined) delete process.env.PATH
-      else process.env.PATH = previousPath
-    }
   })
 
   test('PATCH persists the maximum review rounds and updates the workspace config', async () => {
@@ -3238,9 +3339,7 @@ describe('repo settings endpoints', () => {
         }),
         start: async () => ({ ok: true, taskId: 'bd-1' }),
         stop: async () => ({ ok: true, taskId: 'bd-1' }),
-        fleetChanged: () => {},
         retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-        setAutoQueue: () => {},
       },
       runnerRepo: 'repo1',
     })
@@ -3297,8 +3396,6 @@ describe('fleet endpoints', () => {
   const savedXdg = process.env.XDG_CONFIG_HOME
   let home: string
   let fleet: FleetWorkerStatus[]
-  let fleetChanges = 0
-  const queued: boolean[] = []
 
   const send = (method: string, path: string, body?: unknown) =>
     app.request(path, {
@@ -3315,8 +3412,6 @@ describe('fleet endpoints', () => {
     ws = testWorkspaces(['repo1', 'repo2'])
     store = ws.store('repo1')
     fleet = []
-    fleetChanges = 0
-    queued.length = 0
     app = operatorApp({
       workspaces: ws.workspaces,
       runner: {
@@ -3330,15 +3425,11 @@ describe('fleet endpoints', () => {
           startedAt: {},
           resources: {},
           tasks: {},
-          autoQueue: true,
+          autoQueue: false,
           fleet,
         }),
         start: async () => ({ ok: true, taskId: 'bd-1' }),
         stop: async () => ({ ok: true, taskId: 'bd-1' }),
-        fleetChanged: () => {
-          fleetChanges++
-        },
-        setAutoQueue: (enabled) => queued.push(enabled),
         retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
       },
       runnerRepo: 'repo1',
@@ -3383,14 +3474,13 @@ describe('fleet endpoints', () => {
     ).toBe(400)
   })
 
-  test('a created worker persists globally, reaches the runner, and starts disabled', async () => {
+  test('a created worker persists globally and starts disabled', async () => {
     const res = await send('POST', '/api/workers', { name: 'Codex 1', kind: 'codex' })
     expect(res.status).toBe(201)
     const worker = (await res.json()) as { id: string }
     expect(worker).toMatchObject({ name: 'Codex 1', kind: 'codex', enabled: false })
     expect(loadGlobalConfig().worker.map((w) => w.id)).toEqual([worker.id])
     expect(ws.workspaces.get('repo1')?.config.worker.map((w) => w.id)).toEqual([worker.id])
-    expect(fleetChanges).toBe(1)
     const list = (await (await app.request('/api/workers')).json()) as {
       workers: { id: string; enabled: boolean; taskId: string | null }[]
     }
@@ -3471,12 +3561,11 @@ describe('fleet endpoints', () => {
     expect(saved?.model).toBeUndefined()
   })
 
-  test('enabled persists, reaches the runner and is the only on/off switch', async () => {
+  test('enabled persists and is the only worker on/off setting', async () => {
     const { id } = await create({ name: 'One', kind: 'claude' })
     expect((await send('PATCH', `/api/workers/${id}`, { enabled: true })).status).toBe(200)
     expect(loadGlobalConfig().worker[0]?.enabled).toBe(true)
     expect(ws.workspaces.get('repo1')?.config.worker[0]?.enabled).toBe(true)
-    expect(fleetChanges).toBe(2)
     expect((await send('PATCH', `/api/workers/${id}`, { on: false })).status).toBe(400)
     expect(loadGlobalConfig().worker[0]?.enabled).toBe(true)
   })
@@ -3615,7 +3704,7 @@ describe('fleet endpoints', () => {
     expect(ws.workspaces.get('repo2')?.config.seats).toEqual([{ name: 'codex', count: 2 }])
   })
 
-  test('increasing seat capacity wakes cached runners onto the new seats', async () => {
+  test('increasing seat capacity does not start a run', async () => {
     await send('PUT', '/api/seat-names', { seats: [{ name: 'codex', count: 1 }] })
     await create({ name: 'Codex', kind: 'codex', seat: 'codex', count: 2, enabled: true })
     const seats = new Map([['codex', 'existing/task']])
@@ -3635,56 +3724,33 @@ describe('fleet endpoints', () => {
         new RunService({
           store: workspace.store,
           tracker,
-          harness: {
-            kind: 'codex',
-            start: () => {
-              throw new Error('no ready tasks')
-            },
-            resume: () => {
-              throw new Error('no ready tasks')
-            },
-            listModels: async () => [],
-            listEfforts: async () => [],
-          },
           config: workspace.config,
           repoRoot: workspace.root,
           repoName: entry.key,
           seats,
-          autoQueue: true,
-          autoQueueIdleMs: 60_000,
         }),
       )
     }
     app = operatorApp({ workspaces: ws.workspaces, runnerForRepo: (repo) => services.get(repo) })
-    try {
-      await Bun.sleep(20)
-      expect(claimCalls).toBe(0)
-      const saved = await send('PUT', '/api/seat-names', { seats: [{ name: 'codex', count: 2 }] })
-      expect(saved.status).toBe(200)
-      const deadline = Date.now() + 1_000
-      while (claimCalls < 2 && Date.now() < deadline) await Bun.sleep(10)
-      expect(claimCalls).toBe(2)
-      for (const service of services.values()) {
-        const status = await service.status()
-        expect(status.capacity).toBe(2)
-        expect(status.fleet?.map(({ seat }) => seat)).toEqual(['codex-1', 'codex-2'])
-      }
-      const occupancy = (await (await app.request('/api/seats')).json()) as {
-        seats: { seat: string }[]
-      }
-      expect(occupancy.seats.map(({ seat }) => seat)).toEqual(['claude', 'codex-1', 'codex-2'])
-    } finally {
-      for (const service of services.values()) service.dispose()
+    const saved = await send('PUT', '/api/seat-names', { seats: [{ name: 'codex', count: 2 }] })
+    expect(saved.status).toBe(200)
+    for (const service of services.values()) {
+      const status = await service.status()
+      expect(status.running).toEqual([])
+      expect(status.fleet?.map(({ seat }) => seat)).toEqual(['codex-1', 'codex-2'])
     }
+    expect(claimCalls).toBe(0)
+    const occupancy = (await (await app.request('/api/seats')).json()) as {
+      seats: { seat: string }[]
+    }
+    expect(occupancy.seats.map(({ seat }) => seat)).toEqual(['claude', 'codex-1', 'codex-2'])
   })
 
-  test('participation flags persist, show on the repo list, and gate the served auto-queue', async () => {
+  test('participation flags persist and show on the repo list', async () => {
     const res = await send('PATCH', '/api/repos/repo1/participation', { workers: false })
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ workers: false, watchers: true })
-    expect(queued).toEqual([false])
     await send('PATCH', '/api/repos/repo2/participation', { watchers: false })
-    expect(queued).toEqual([false])
     const repos = (await (await app.request('/api/repos')).json()) as {
       key: string
       workers: boolean
@@ -3774,9 +3840,8 @@ describe('GET /api/seats', () => {
               since: null,
             },
           ],
-          eligible: [],
         },
-        { seat: 'free-seat', state: 'free', holder: null, waiters: [], eligible: [] },
+        { seat: 'free-seat', state: 'free', holder: null, waiters: [] },
       ],
     })
   })
@@ -3818,35 +3883,31 @@ describe('GET /api/seats', () => {
     )
   })
 
-  test('a repo whose tracker fails contributes no eligible tasks; the rest still render', async () => {
-    const worker = WorkerConfig.parse({ id: 'w', name: 'w', kind: 'claude', enabled: true })
-    for (const key of ['repo-a', 'repo-b']) {
-      const workspace = ws.workspaces.get(key)
-      if (workspace === null) throw new Error(`${key} workspace missing`)
-      workspace.config.worker = [worker]
-      workspace.tracker.ready = async () => {
-        if (key === 'repo-a') throw new Error('dolt down')
-        return [
-          {
-            id: 'bd-ready',
-            title: 'ready task',
-            description: '',
-            status: 'open',
-            priority: null,
-            type: null,
-            url: null,
-          },
-        ]
-      }
+  test('seat status does not discover or queue ready tracker issues', async () => {
+    const workspace = ws.workspaces.get('repo-b')
+    if (workspace === null) throw new Error('repo-b workspace missing')
+    workspace.config.worker = [
+      WorkerConfig.parse({ id: 'w', name: 'w', kind: 'claude', enabled: true }),
+    ]
+    let queries = 0
+    workspace.tracker.ready = async () => {
+      queries++
+      return [
+        {
+          id: 'bd-ready',
+          title: 'ready task',
+          description: '',
+          status: 'open',
+          priority: null,
+          type: null,
+          url: null,
+        },
+      ]
     }
     const res = await app.request('/api/seats')
     expect(res.status).toBe(200)
-    const { seats } = (await res.json()) as {
-      seats: { seat: string; eligible: { repo: string; taskId: string }[] }[]
-    }
-    expect(seats.find(({ seat }) => seat === 'claude')?.eligible).toEqual([
-      expect.objectContaining({ repo: 'repo-b', taskId: 'bd-ready' }),
-    ])
+    expect(queries).toBe(0)
+    expect(await res.text()).not.toContain('bd-ready')
   })
 
   test('usage rates skip a repo whose config cannot load', async () => {
@@ -3924,6 +3985,67 @@ describe('GET /api/repos/:repo/tasks/:id', () => {
   })
 })
 
+describe('task attachment routes', () => {
+  const savedState = process.env.XDG_STATE_HOME
+  let state: string
+
+  beforeEach(() => {
+    state = mkdtempSync(join(tmpdir(), 'amagi-attach-state-'))
+    process.env.XDG_STATE_HOME = state
+    ws = testWorkspaces(['repo1'], { trackerFor: () => new FakeIssueTracker() })
+    app = operatorApp({ workspaces: ws.workspaces })
+  })
+
+  afterEach(() => {
+    if (savedState === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = savedState
+    rmSync(state, { recursive: true, force: true })
+  })
+
+  const base = '/api/repos/repo1/tasks/bd-1/attachments'
+  const upload = (name: string, content: string) => {
+    const form = new FormData()
+    form.append('file', new File([content], name))
+    return app.request(base, { method: 'POST', body: form })
+  }
+
+  test('uploads, lists, downloads as an attachment, and deletes', async () => {
+    const posted = await upload('notes.html', '<script>alert(1)</script>')
+    expect(posted.status).toBe(200)
+    expect(((await posted.json()) as { attachments: { name: string }[] }).attachments).toEqual([
+      expect.objectContaining({ name: 'notes.html', directory: false }),
+    ])
+
+    const listed = (await (await app.request(base)).json()) as {
+      attachments: { name: string }[]
+      declared: string[]
+    }
+    expect(listed.attachments.map((a) => a.name)).toEqual(['notes.html'])
+    expect(listed.declared).toEqual([])
+
+    const download = await app.request(`${base}/notes.html`)
+    expect(download.status).toBe(200)
+    expect(download.headers.get('Content-Disposition')).toStartWith('attachment')
+    expect(download.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    expect(await download.text()).toBe('<script>alert(1)</script>')
+
+    const deleted = await app.request(`${base}/notes.html`, { method: 'DELETE' })
+    expect(deleted.status).toBe(200)
+    expect(((await deleted.json()) as { attachments: unknown[] }).attachments).toEqual([])
+    expect((await app.request(`${base}/notes.html`)).status).toBe(404)
+    expect((await app.request(`${base}/notes.html`, { method: 'DELETE' })).status).toBe(404)
+  })
+
+  test('rejects names that escape the store', async () => {
+    expect((await upload('../x', 'escape')).status).toBe(400)
+    expect((await app.request(`${base}/..%2Fx`)).status).toBe(400)
+    expect((await app.request(`${base}/..%2Fx`, { method: 'DELETE' })).status).toBe(400)
+    expect((await app.request(`${base}/..`)).status).not.toBe(200)
+    const listed = (await (await app.request(base)).json()) as { attachments: unknown[] }
+    expect(listed.attachments).toEqual([])
+  })
+})
+
 describe('GET /api/repos/:repo/events', () => {
   beforeEach(() => {
     ws = testWorkspaces(['repo1'])
@@ -3938,6 +4060,22 @@ describe('GET /api/repos/:repo/events', () => {
     const body = (await res.json()) as { seq: number; type: string }[]
     expect(body).toHaveLength(1)
     expect(body[0]?.type).toBe('task.state')
+  })
+
+  test('pages compact history without dropping a later event or rescanning skipped log lines', async () => {
+    const first = claim('bd-1')
+    store.append('bd-1', { type: 'checks.output', text: 'skipped between pages' })
+    const second = claim('bd-2')
+    const last = store.append('bd-2', { type: 'checks.output', text: 'skipped at the tail' })
+    const base = '/api/repos/repo1/events?compact=1'
+
+    const firstPage = await app.request(`${base}&limit=1`)
+    expect(await firstPage.json()).toEqual([first])
+    expect(firstPage.headers.get('x-amagi-next-seq')).toBe(String(first.seq))
+
+    const nextPage = await app.request(`${base}&limit=2&sinceSeq=${first.seq}`)
+    expect(await nextPage.json()).toEqual([second])
+    expect(nextPage.headers.get('x-amagi-next-seq')).toBe(String(last.seq))
   })
 
   test('scopes to one task', async () => {
@@ -4088,6 +4226,43 @@ describe('question channel', () => {
     const own = await answer('bd-1', q.id, 'npm', token('bd-1'))
     expect(own.status).toBe(200)
     expect(store.question(q.id)?.answer).toBe('npm')
+  })
+
+  test('a workflow plan can only be approved by an operator', async () => {
+    claim('bd-1')
+    implementing('bd-1')
+    const questionId = `${WORKFLOW_PLAN_QUESTION_PREFIX}${crypto.randomUUID()}`
+    store.append('bd-1', {
+      type: 'question.asked',
+      questionId,
+      question: 'Approve the reviewed plan?',
+      options: ['Approve', 'Reject'],
+      gateRef: null,
+    })
+    store.append('bd-1', { type: 'task.state', from: 'implementing', to: 'awaiting_answer' })
+
+    expect((await answer('bd-1', questionId, 'Approve', token('bd-1'))).status).toBe(401)
+    expect((await awaitQ('bd-1', questionId, token('bd-1'), 20)).status).toBe(401)
+    expect((await answer('bd-1', questionId, 'approve')).status).toBe(400)
+    expect(store.question(questionId)).toMatchObject({ answer: null, resolvedAt: null })
+    expect((await answer('bd-1', questionId, 'Approve')).status).toBe(200)
+    expect(store.question(questionId)?.answer).toBe('Approve')
+    expect(store.task('bd-1')?.state).toBe('awaiting_answer')
+  })
+
+  test('a human workflow step can only be answered by an operator', async () => {
+    claim('bd-1')
+    const questionId = `${WORKFLOW_HUMAN_QUESTION_PREFIX}${crypto.randomUUID()}`
+    store.append('bd-1', {
+      type: 'question.asked',
+      questionId,
+      question: 'Review the generated plan.',
+      options: [],
+      gateRef: null,
+    })
+
+    expect((await answer('bd-1', questionId, 'approved', token('bd-1'))).status).toBe(401)
+    expect((await answer('bd-1', questionId, 'approved')).status).toBe(200)
   })
 
   test('an answer landing before the poll starts is not lost', async () => {
@@ -4267,20 +4442,44 @@ describe('question channel', () => {
 })
 
 describe('GET /api/repos', () => {
-  test('lists registered repositories with readiness', async () => {
+  test('lists registered repositories while readiness checks are pending', async () => {
     ws = testWorkspaces(['repo1', 'repo2'])
     app = operatorApp({ workspaces: ws.workspaces })
-    const res = await app.request('/api/repos')
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const diagnose = ws.workspaces.diagnose.bind(ws.workspaces)
+    ws.workspaces.diagnose = async (entry) => {
+      started.resolve()
+      await resume.promise
+      return diagnose(entry)
+    }
+
+    const readiness = app.request('/api/repos/readiness')
+    try {
+      await started.promise
+      const res = await app.request('/api/repos')
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual(
+        ws.workspaces.list().map(({ key, name, path, workers, watchers }) => ({
+          key,
+          name,
+          path,
+          workers,
+          watchers,
+        })),
+      )
+    } finally {
+      resume.resolve()
+    }
+
+    const res = await readiness
     expect(res.status).toBe(200)
-    const body = (await res.json()) as {
-      key: string
-      name: string
-      path: string
-      ready: { name: string; ok: boolean }[]
-    }[]
-    expect(body.map((r) => r.key).sort()).toEqual(['repo1', 'repo2'])
-    // a missing git root is reported, not thrown
-    expect(body[0]?.ready.some((d) => d.ok === false)).toBe(true)
+    const body = await res.json()
+    expect(Object.keys(body)).toEqual(['repo1', 'repo2'])
+    expect(body.repo1).toMatchObject({
+      path: ws.workspaces.list()[0]?.path,
+      ready: [{ name: 'git root', ok: false }],
+    })
   })
 })
 
@@ -4378,25 +4577,24 @@ describe('POST /api/repos/:repo/tasks/:id/git-requests', () => {
     expect(git(wt, ['rev-parse', 'HEAD']).stdout.trim()).toBe(body.sha)
   })
 
-  test('a checkpoint with failing checks keeps changes uncommitted and records the failure', async () => {
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('missing test workspace')
-    workspace.config.checks = {
-      format: 'true',
-      lint: 'false',
-      test: 'true',
-      commands: [],
-      before: null,
-      timeoutSec: 1800,
-    }
-    writeFileSync(join(wt, 'hello.txt'), 'hi\n')
+  test('a checkpoint with changed check tooling keeps changes uncommitted and records the failure', async () => {
+    writeFileSync(join(wt, 'tsconfig.json'), '{}\n')
     const before = git(wt, ['rev-parse', 'HEAD']).stdout
     const response = await request('bd-1', 'commit', store.token('bd-1'))
     expect(response.status).toBe(409)
     expect(git(wt, ['rev-parse', 'HEAD']).stdout).toBe(before)
-    expect(git(wt, ['status', '--porcelain']).stdout).toContain('hello.txt')
+    expect(git(wt, ['status', '--porcelain']).stdout).toContain('tsconfig.json')
     const event = store.events({ taskId: 'bd-1' }).find((e) => e.type === 'checks.finished')
-    expect(event?.type === 'checks.finished' && event.ok).toBe(false)
+    expect(event).toMatchObject({
+      ok: false,
+      results: [
+        {
+          command: 'amagi check-tooling guard',
+          exitCode: 1,
+          output: expect.stringContaining('tsconfig.json'),
+        },
+      ],
+    })
   })
 
   test('rejects an unknown verb as a 400 before any git write', async () => {
@@ -4530,6 +4728,25 @@ describe('operator access', () => {
   test('an agent token alone does not open an operator route', async () => {
     const app = createApp({ workspaces: ws.workspaces, secret: OPERATOR_SECRET })
     expect((await stop(app, { 'X-Amagi-Token': store.token('bd-1') })).status).toBe(401)
+  })
+
+  test('reading and running workflows require an operator session', async () => {
+    const app = createApp({ workspaces: ws.workspaces, secret: OPERATOR_SECRET })
+    expect((await app.request('/api/workflows')).status).toBe(401)
+    expect(
+      (await app.request('/api/workflows', { headers: { 'X-Amagi-Token': store.token('bd-1') } }))
+        .status,
+    ).toBe(401)
+    const run = '/api/workflows/example/run'
+    expect((await app.request(run, { method: 'POST' })).status).toBe(401)
+    expect(
+      (
+        await app.request(run, {
+          method: 'POST',
+          headers: { 'X-Amagi-Token': store.token('bd-1') },
+        })
+      ).status,
+    ).toBe(401)
   })
 
   test('the secret header or the dashboard cookie passes the gate', async () => {

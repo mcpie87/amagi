@@ -1,6 +1,7 @@
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { type ChangeEvent, useEffect, useState } from 'react'
 import { apiBase } from '../api.ts'
+import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { setDateFormatPref, useDateFormatPref } from '../date-format.ts'
 import { DEFAULT_DATE_FORMAT, fmtDateTime } from '../format.ts'
 import { settingsRoute } from '../routes.tsx'
@@ -29,7 +30,6 @@ import { ProfilesSettings } from './profiles-settings.tsx'
 import {
   AddRepository,
   ForgeCredentials,
-  RepositoryChecks,
   RepositorySettingsCard,
   useForgeCredentials,
 } from './repository-settings.tsx'
@@ -327,13 +327,15 @@ function Appearance() {
 }
 
 export function SettingsView() {
+  const { confirm } = useAlertDialog()
   const { repos, refreshRepos, selected: dashboardSelected, selectRepo } = useDashboard()
   const { repo: linkedRepo, tab, add } = useSearch({ from: settingsRoute.id })
   const navigate = useNavigate()
-  const selected = linkedRepo ?? dashboardSelected ?? repos?.[0]?.key ?? null
+  const selected = linkedRepo ?? dashboardSelected
   const activeTab = tab === 'general' ? 'repositories' : (tab ?? 'repositories')
   useEffect(() => {
     if (
+      dashboardSelected !== null &&
       linkedRepo !== undefined &&
       linkedRepo !== dashboardSelected &&
       repos?.some((repo) => repo.key === linkedRepo)
@@ -579,6 +581,11 @@ export function SettingsView() {
               }}
               className="ml-3 rounded border border-line-strong bg-app px-3 py-2 text-fg"
             >
+              {selected === null && (
+                <option value="" disabled>
+                  Select a repository
+                </option>
+              )}
               {repos.map((entry) => (
                 <option key={entry.key} value={entry.key}>
                   {entry.name}
@@ -592,11 +599,14 @@ export function SettingsView() {
             <button
               type="button"
               disabled={removeBusy}
-              onClick={() => {
+              onClick={async () => {
                 if (
-                  !window.confirm(
-                    `Remove ${repo.name} from Amagi? The repository files will remain on disk.`,
-                  )
+                  !(await confirm({
+                    title: `Remove ${repo.name} from Amagi?`,
+                    description: 'The repository files will remain on disk.',
+                    action: 'Remove repository',
+                    destructive: true,
+                  }))
                 )
                   return
                 setRemoveBusy(true)
@@ -608,7 +618,7 @@ export function SettingsView() {
                     return
                   }
                   const next = repos?.find((entry) => entry.key !== repo.key)?.key
-                  if (next !== undefined) selectRepo(next)
+                  if (next !== undefined && dashboardSelected !== null) selectRepo(next)
                   void navigate({ to: '/settings', search: { repo: next, tab: 'repositories' } })
                   refreshRepos()
                 })
@@ -673,29 +683,17 @@ export function SettingsView() {
               onCredentialsChanged={forgeCredentials.reload}
             >
               {loadError !== null && (
-                <div className="mt-6 space-y-4">
-                  <p role="alert" className="text-sm text-red-ink">
-                    Could not load settings for {selected}: {loadError}
-                  </p>
-                  {selected !== null && (
-                    <RepositoryChecks
-                      key={selected}
-                      repo={{ key: selected }}
-                      onChanged={() => {
-                        refreshRepos()
-                        if (!loaded) setSettingsVersion((version) => version + 1)
-                      }}
-                    />
-                  )}
-                </div>
+                <p role="alert" className="mt-6 text-sm text-red-ink">
+                  Could not load settings for {selected}: {loadError}
+                </p>
               )}
               {selected !== null && loaded && (
                 <div className="mt-6 rounded-lg border border-line bg-surface p-4">
                   <h2 className="mb-1 text-sm text-fg-muted">Automatic rebasing</h2>
                   <p className="mb-3 text-sm text-fg-faint">
                     Rebase idle Amagi PR branches onto the latest base for {selected}, across all
-                    forges. Setup and checks must pass before pushing. Conflicts or failed checks
-                    stop the rebase. Requires repository watchers to be enabled.
+                    forges. Conflicts, failed setup, or changes to check tooling stop the rebase.
+                    Requires repository watchers to be enabled.
                   </p>
                   <Toggle
                     on={autoRebase}

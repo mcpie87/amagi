@@ -1,36 +1,12 @@
-import {
-  type Config,
-  HARDCODED_EFFORTS,
-  resolveHarnessKind,
-  resolveWorkerHarness,
-  type StoredEvent,
-  type WorkerConfig,
-  workerSeat,
-} from '@amagi/core'
+import { type Config, HARDCODED_EFFORTS, resolveHarnessKind } from '@amagi/core'
 
 const KINDS = ['claude', 'codex', 'opencode', 'omp'] as const
 
 export type SelectOption<T> = { label: string; value: T }
 
-/** How many times each harness kind and model was actually run, from history. */
-export type UsageCounts = { harness: Record<string, number>; model: Record<string, number> }
-
-export function usageCounts(events: readonly StoredEvent[]): UsageCounts {
-  const harness: Record<string, number> = {}
-  const model: Record<string, number> = {}
-  for (const event of events) {
-    if (event.type !== 'agent.started') continue
-    harness[event.harness] = (harness[event.harness] ?? 0) + 1
-    if (event.model !== null) model[event.model] = (model[event.model] ?? 0) + 1
-  }
-  return { harness, model }
-}
-
-const emptyCounts = (): UsageCounts => ({ harness: {}, model: {} })
-
 export type Picker = {
   select<T>(title: string, options: readonly SelectOption<T>[]): Promise<T | null>
-  input(prompt: string): Promise<string | null>
+  input(prompt: string, signal?: AbortSignal): Promise<string | null>
 }
 
 export type RunSelection = {
@@ -49,84 +25,9 @@ function bareKind(kind: (typeof KINDS)[number], config: Config): Config['harness
   return resolveHarnessKind(config, kind)
 }
 
-export type WorkerRunSelection = {
-  worker: WorkerConfig
-  harness: Config['harness']['implement']
-  interactive: boolean
-}
-
-export function workerChoices(config: Config): SelectOption<WorkerConfig>[] {
-  return config.worker
-    .filter((worker) => worker.enabled)
-    .map((worker) => ({
-      label: [
-        `${worker.name} [${worker.id}]`,
-        worker.kind,
-        `model ${worker.model ?? 'default'}`,
-        `effort ${worker.effort ?? 'default'}`,
-        `seat ${workerSeat(worker)}`,
-      ].join(' · '),
-      value: worker,
-    }))
-}
-
-/** Selects a fleet worker and resolves per-run overrides without persisting them. */
-export async function pickWorkerSelection(
-  config: Config,
-  flags: { worker?: string; harness?: string; model?: string; effort?: string },
-  picker: Picker | null,
-): Promise<WorkerRunSelection> {
-  const enabled = config.worker.filter((worker) => worker.enabled)
-  const worker =
-    flags.worker === undefined
-      ? picker === null
-        ? undefined
-        : await picker.select('Which worker?', workerChoices(config))
-      : config.worker.find((candidate) => candidate.id === flags.worker)
-
-  if (flags.worker !== undefined && worker === undefined) {
-    const exists = config.worker.some((candidate) => candidate.id === flags.worker)
-    throw new Error(
-      exists ? `worker "${flags.worker}" is disabled` : `unknown worker "${flags.worker}"`,
-    )
-  }
-  if (worker !== undefined && worker !== null && !worker.enabled) {
-    throw new Error(`worker "${worker.id}" is disabled`)
-  }
-  if (worker === null) throw new Error('worker selection cancelled')
-  if (worker === undefined) {
-    if (enabled.length === 0) throw new Error('no enabled workers are configured')
-    throw new Error('amagi run needs a terminal or --worker <id>')
-  }
-
-  let kind: WorkerConfig['kind'] | undefined
-  if (flags.harness !== undefined) {
-    kind = KINDS.find((candidate) => candidate === flags.harness)
-    if (kind === undefined) {
-      throw new Error(`unknown harness "${flags.harness}"`)
-    }
-  }
-  return {
-    worker,
-    harness: resolveWorkerHarness(config, worker, {
-      ...(kind === undefined ? {} : { kind }),
-      ...(flags.model === undefined ? {} : { model: flags.model }),
-      ...(flags.effort === undefined ? {} : { effort: flags.effort }),
-    }),
-    interactive: flags.worker === undefined,
-  }
-}
-
-/** Harness choices for the picker, most-used kind first. */
-export function harnessChoices(
-  config: Config,
-  counts: UsageCounts = emptyCounts(),
-): SelectOption<Config['harness']['implement']>[] {
-  const byUsage = (
-    a: SelectOption<Config['harness']['implement']>,
-    b: SelectOption<Config['harness']['implement']>,
-  ) => (counts.harness[b.value.kind] ?? 0) - (counts.harness[a.value.kind] ?? 0)
-  return KINDS.map((kind) => ({ label: kind, value: bareKind(kind, config) })).sort(byUsage)
+/** Harness choices for the task drafting picker. */
+export function harnessChoices(config: Config): SelectOption<Config['harness']['implement']>[] {
+  return KINDS.map((kind) => ({ label: kind, value: bareKind(kind, config) }))
 }
 
 const withModel = (
@@ -151,7 +52,6 @@ export async function pickRunSelection(
   flags: { harness?: string; model?: string; effort?: string },
   picker: Picker | null,
   listModels: (cfg: Config['harness']['implement']) => Promise<string[]>,
-  counts: UsageCounts = emptyCounts(),
 ): Promise<RunSelection> {
   if (flags.harness !== undefined) {
     const known = KINDS.find((kind) => kind === flags.harness)
@@ -170,7 +70,7 @@ export async function pickRunSelection(
     }
   }
 
-  const chosen = await picker.select('Which harness?', harnessChoices(config, counts))
+  const chosen = await picker.select('Which harness?', harnessChoices(config))
   if (chosen === null) {
     return {
       harness: withEffort(withModel(config.harness.implement, flags.model), flags.effort),
@@ -189,10 +89,7 @@ export async function pickRunSelection(
   if (defaultModel !== undefined) {
     options.push({ label: `default (${defaultModel})`, value: defaultModel })
   }
-  const listed = [...(await listModels(chosen))].sort(
-    (a, b) => (counts.model[b] ?? 0) - (counts.model[a] ?? 0),
-  )
-  for (const m of listed) {
+  for (const m of await listModels(chosen)) {
     if (m !== defaultModel) options.push({ label: m, value: m })
   }
   options.push({ label: '(custom model)', value: '' })
