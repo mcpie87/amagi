@@ -6,7 +6,6 @@ import {
   Config,
   type CreatePrOptions,
   type CreateTrackerTask,
-  DONE_LABEL,
   exec,
   execOk,
   type GateRef,
@@ -190,6 +189,42 @@ test('a merged pr settles the task as done and closes the tracker issue', async 
   expect(tracker.closed[0]?.reason).toBe('PR merged')
 })
 
+test('a merged pr stays open locally until the poller can close the tracker issue', async () => {
+  const store = new Store(openDatabase(':memory:'))
+  openPr(store)
+  const forge = new FakePr()
+  forge.state = 'merged'
+  const tracker = new FakeTracker()
+  const close = tracker.close.bind(tracker)
+  const firstFailure = Promise.withResolvers<void>()
+  const done = Promise.withResolvers<void>()
+  const unsubscribe = store.subscribe((event) => {
+    if (event.type === 'task.state' && event.to === 'done') done.resolve()
+  })
+  let canClose = false
+  tracker.close = async (id, reason) => {
+    if (!canClose) {
+      firstFailure.resolve()
+      throw new Error('tracker down')
+    }
+    await close(id, reason)
+  }
+
+  pollers.push(startPrPoller({ store, forgeFor: on(forge), tracker, cwd: '/repo', intervalMs: 10 }))
+  await firstFailure.promise
+
+  expect(store.task('bd-1')?.state).toBe('pr_open')
+  expect(tracker.closed).toEqual([])
+  expect(forge.deleted).toEqual([])
+
+  canClose = true
+  await done.promise
+  unsubscribe()
+
+  expect(store.task('bd-1')?.state).toBe('done')
+  expect(tracker.closed).toEqual([{ id: 'bd-1', reason: 'PR merged' }])
+})
+
 test('a merged pr closes the error tasks filed against it', async () => {
   const store = new Store(openDatabase(':memory:'))
   openPr(store)
@@ -209,42 +244,56 @@ test('a merged pr closes the error tasks filed against it', async () => {
   ])
 })
 
-test('a closed pr settles the task as abandoned and closes the tracker issue', async () => {
+test('a closed unmerged pr releases the issue and preserves the work for a manual run', async () => {
+  const { repo, worktree } = await repoWithWorktree()
   const store = new Store(openDatabase(':memory:'))
-  openPr(store)
+  openPr(store, 7, worktree)
+  store.append('bd-1', { type: 'pr.status', mergeStatus: 'conflicted' })
   const forge = new FakePr()
   forge.state = 'closed'
   const tracker = new FakeTracker()
 
-  pollers.push(startPrPoller({ store, forgeFor: on(forge), tracker, cwd: '/repo', intervalMs: 10 }))
+  pollers.push(startPrPoller({ store, forgeFor: on(forge), tracker, cwd: repo, intervalMs: 10 }))
   await Bun.sleep(40)
 
-  expect(store.task('bd-1')?.state).toBe('abandoned')
-  expect(tracker.statuses).toEqual([{ id: 'bd-1', status: 'closed' }])
+  expect(store.task('bd-1')).toMatchObject({
+    state: 'needs_human',
+    statusReason:
+      'PR https://example.com/demo/pull/7 closed without merge. Start a new run manually when ready.',
+    worktree,
+    branch: 'amagi/bd-1-pr-work',
+    prNumber: null,
+    prUrl: null,
+    prMergeStatus: null,
+  })
+  expect(existsSync(worktree)).toBe(true)
+  expect(forge.deleted).toEqual([])
+  expect(tracker.released).toEqual(['bd-1'])
+  expect(tracker.closed).toEqual([])
+  expect(tracker.statuses).toEqual([])
 })
 
-test('a pr closed with the done label settles the task as done', async () => {
+test('a pr closed with the legacy done label does not close the issue or its error tasks', async () => {
   const store = new Store(openDatabase(':memory:'))
   openPr(store)
   store.append('bd-1', { type: 'retry.filed_as_error', errorTaskId: 'bd-err', reason: 'boom' })
   const forge = new FakePr()
   forge.state = 'closed'
-  forge.labels = ['amagi', DONE_LABEL]
+  forge.labels = ['amagi', 'amagi/done']
   const tracker = new FakeTracker()
   tracker.open.add('bd-err')
 
   pollers.push(startPrPoller({ store, forgeFor: on(forge), tracker, cwd: '/repo', intervalMs: 10 }))
   await Bun.sleep(40)
 
-  expect(store.task('bd-1')?.state).toBe('done')
-  expect(tracker.closed).toEqual([
-    { id: 'bd-1', reason: `PR closed with ${DONE_LABEL}` },
-    { id: 'bd-err', reason: 'bd-1 done' },
-  ])
-  expect(forge.deleted).toEqual([{ remote: 'origin', branch: 'amagi/bd-1-pr-work' }])
+  expect(store.task('bd-1')?.state).toBe('needs_human')
+  expect(tracker.released).toEqual(['bd-1'])
+  expect(tracker.closed).toEqual([])
+  expect(tracker.statuses).toEqual([])
+  expect(forge.deleted).toEqual([])
 })
 
-test('a pr closed with the rework label starts a fresh attempt', async () => {
+test('a pr closed for rework drops the worktree and branch before the next manual run', async () => {
   const { repo, worktree } = await repoWithWorktree()
   const store = new Store(openDatabase(':memory:'))
   openPr(store, 7, worktree)
@@ -264,24 +313,10 @@ test('a pr closed with the rework label starts a fresh attempt', async () => {
   expect(forge.deleted).toEqual([{ remote: 'origin', branch: 'amagi/bd-1-pr-work' }])
   expect(tracker.comments.map((c) => c.id)).toEqual(['bd-1'])
   expect(tracker.comments[0]?.body).toContain('https://example.com/demo/pull/7')
+  expect(tracker.comments[0]?.body).toContain('Start a new run manually')
   expect(tracker.released).toEqual(['bd-1'])
   expect(tracker.closed).toEqual([])
   expect(tracker.statuses).toEqual([])
-})
-
-test('a pr closed with both outcome labels is abandoned', async () => {
-  const store = new Store(openDatabase(':memory:'))
-  openPr(store)
-  const forge = new FakePr()
-  forge.state = 'closed'
-  forge.labels = [DONE_LABEL, REWORK_LABEL]
-  const tracker = new FakeTracker()
-
-  pollers.push(startPrPoller({ store, forgeFor: on(forge), tracker, cwd: '/repo', intervalMs: 10 }))
-  await Bun.sleep(40)
-
-  expect(store.task('bd-1')?.state).toBe('abandoned')
-  expect(tracker.released).toEqual([])
 })
 
 test('a closed pr whose labels cannot be read stays unsettled', async () => {
@@ -299,6 +334,8 @@ test('a closed pr whose labels cannot be read stays unsettled', async () => {
 
   expect(store.task('bd-1')?.state).toBe('pr_open')
   expect(tracker.statuses).toEqual([])
+  expect(tracker.closed).toEqual([])
+  expect(tracker.released).toEqual([])
 })
 
 test('an open pr keeps the task in pr_open', async () => {
@@ -410,43 +447,6 @@ test('a merged pr deletes its branch from the remote', async () => {
   await Bun.sleep(40)
 
   expect(forge.deleted).toEqual([{ remote: 'origin', branch: 'amagi/bd-1-pr-work' }])
-})
-
-test('a closed pr deletes its branch once the tracker issue is closed', async () => {
-  const store = new Store(openDatabase(':memory:'))
-  openPr(store)
-  const forge = new FakePr()
-  forge.state = 'closed'
-
-  pollers.push(
-    startPrPoller({
-      store,
-      forgeFor: on(forge),
-      tracker: new FakeTracker(),
-      cwd: '/repo',
-      intervalMs: 10,
-    }),
-  )
-  await Bun.sleep(40)
-
-  expect(forge.deleted).toEqual([{ remote: 'origin', branch: 'amagi/bd-1-pr-work' }])
-})
-
-test('a closed pr keeps its branch when the tracker issue could not be closed', async () => {
-  const store = new Store(openDatabase(':memory:'))
-  openPr(store)
-  const forge = new FakePr()
-  forge.state = 'closed'
-  const tracker = new FakeTracker()
-  tracker.setStatus = async () => {
-    throw new Error('tracker down')
-  }
-
-  pollers.push(startPrPoller({ store, forgeFor: on(forge), tracker, cwd: '/repo', intervalMs: 10 }))
-  await Bun.sleep(40)
-
-  expect(store.task('bd-1')?.state).toBe('abandoned')
-  expect(forge.deleted).toEqual([])
 })
 
 test('an open pr keeps its branch', async () => {

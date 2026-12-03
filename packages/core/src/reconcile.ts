@@ -1,9 +1,11 @@
 import { removeWorktree } from './clean.ts'
-import { DONE_LABEL, type PrDriver, type PrState, REWORK_LABEL } from './drivers/pr.ts'
+import { ForgeApiError, isForgeAuthError } from './drivers/forge-api.ts'
+import { type PrDriver, type PrState, REWORK_LABEL } from './drivers/pr.ts'
 import type { PrForge } from './drivers/pr-route.ts'
 import type { Tracker } from './drivers/types.ts'
 import { errMsg } from './errors.ts'
 import type { TaskState } from './events.ts'
+import { backoffDelayMs } from './retry.ts'
 import type { ProjectedTask, Store } from './store/store.ts'
 
 /** States a task sits in while its PR is open on the forge. */
@@ -16,21 +18,27 @@ export const PR_TASK_STATES: readonly TaskState[] = [
 
 export type ReconcileResult = {
   taskId: string
-  to: 'done' | 'abandoned' | 'requeued'
+  to: 'done' | 'needs_human' | 'requeued'
+}
+
+function reportForgeReadError(
+  taskId: string,
+  err: unknown,
+  onAuthFailure: ((err: unknown) => void) | undefined,
+  prefix = '',
+): void {
+  if (onAuthFailure !== undefined && isForgeAuthError(err)) {
+    onAuthFailure(err)
+  } else {
+    console.warn(`pr reconcile ${taskId}: ${prefix}${errMsg(err)}`)
+  }
 }
 
 /**
- * Settles one task parked in pr_open, pr_flagged or pr_merge_conflict whose
- * remote PR left the live set. A merged PR finishes the task. A PR closed
- * unmerged is read through the labels the human closing it attached:
- * DONE_LABEL finishes the task like a merge, REWORK_LABEL starts a fresh
- * attempt, and anything else (neither or both) marks it abandoned.
- * The store is updated and the tracker issue is settled too (closed when done
- * or abandoned, unclaimed when requeued) so the bead does not sit in_progress
- * forever, and the PR's branch is deleted from `remote` so a requeued task can
- * reuse it. Returns the settlement when the PR left the live set, else null.
- * Errors resolving the PR are logged and treated as "nothing to do", so the
- * caller never fails.
+ * Reconciles a tracked PR with the forge. Only a merge closes the tracker
+ * issue. A PR closed unmerged releases the claim for a manual launch and keeps
+ * its worktree and branch unless a human explicitly marked it for rework.
+ * Returns null if the PR is still open or settlement needs to be retried.
  */
 export async function reconcilePr(
   store: Store,
@@ -39,13 +47,14 @@ export async function reconcilePr(
   cwd: string,
   remote: string,
   task: ProjectedTask,
+  onAuthFailure?: (err: unknown) => void,
 ): Promise<ReconcileResult | null> {
   if (task.prNumber === null) return null
   let state: PrState
   try {
     state = await forge.getPr(cwd, task.prNumber)
   } catch (err) {
-    console.warn(`pr reconcile ${task.id}: ${errMsg(err)}`)
+    reportForgeReadError(task.id, err, onAuthFailure)
     return null
   }
   if (state === 'open') {
@@ -66,70 +75,58 @@ export async function reconcilePr(
         })
       }
     } catch (err) {
-      console.warn(
-        `pr reconcile ${task.id}: merge status: ${err instanceof Error ? err.message : String(err)}`,
-      )
+      reportForgeReadError(task.id, err, onAuthFailure, 'merge status: ')
     }
     return null
   }
-  let labels: string[] = []
   if (state === 'closed') {
+    let labels: string[]
     try {
       labels = await forge.getPrLabels(cwd, task.prNumber)
     } catch (err) {
-      console.warn(`pr reconcile ${task.id}: labels: ${errMsg(err)}`)
+      reportForgeReadError(task.id, err, onAuthFailure, 'labels: ')
       return null
     }
+    return settleClosedPr(store, forge, tracker, cwd, remote, task, labels.includes(REWORK_LABEL))
   }
-  const done = labels.includes(DONE_LABEL)
-  const rework = labels.includes(REWORK_LABEL)
-  if (rework && !done) return requeue(store, forge, tracker, cwd, remote, task)
-  const to = state === 'merged' || (done && !rework) ? 'done' : 'abandoned'
-  const reason =
-    state === 'merged'
-      ? 'PR merged'
-      : to === 'done'
-        ? `PR closed with ${DONE_LABEL}`
-        : 'PR closed without merge'
-  store.append(task.id, { type: 'task.state', from: task.state, to, reason })
-  let trackerClosed = false
+
+  if (currentPrState(store, task) === null) return null
+  const reason = 'PR merged'
   try {
-    if (to === 'done') {
-      await tracker.close(task.id, reason)
-      await closeErrorTasks(store, tracker, task.id)
-    } else {
-      await tracker.setStatus(task.id, 'closed')
-    }
-    trackerClosed = true
+    await tracker.close(task.id, reason)
   } catch (err) {
-    console.warn(`pr reconcile ${task.id}: tracker settle failed: ${errMsg(err)}`)
+    console.warn(`pr reconcile ${task.id}: tracker close failed: ${errMsg(err)}`)
+    return null
   }
-  // A closed PR can still be reopened from its branch, so that branch only goes
-  // once the task is closed in the tracker as well; a merge is final either way.
-  if (task.branch !== null && (to === 'done' || trackerClosed)) {
-    try {
-      await forge.deleteBranch(cwd, remote, task.branch)
-    } catch (err) {
-      console.warn(`pr reconcile ${task.id}: ${errMsg(err)}`)
-    }
-  }
-  return { taskId: task.id, to }
+  const from = currentPrState(store, task)
+  if (from === null) return null
+  store.append(task.id, { type: 'task.state', from, to: 'done', reason })
+  await closeErrorTasks(store, tracker, task.id)
+  await deletePrBranch(forge, cwd, remote, task)
+  return { taskId: task.id, to: 'done' }
 }
 
-/**
- * Starts a fresh attempt for a task whose PR a human closed for rework. The
- * worktree goes first and its failure aborts, so the next tick retries rather
- * than a new run resuming the rejected work.
- */
-async function requeue(
+// The poller and operator recheck can see the same PR while a tracker call is pending.
+function currentPrState(store: Store, task: ProjectedTask): TaskState | null {
+  const current = store.task(task.id)
+  if (current === null || current.prNumber !== task.prNumber || current.attempt !== task.attempt) {
+    return null
+  }
+  return PR_TASK_STATES.includes(current.state) ? current.state : null
+}
+
+async function settleClosedPr(
   store: Store,
   forge: PrDriver,
   tracker: Tracker,
   cwd: string,
   remote: string,
   task: ProjectedTask,
+  rework: boolean,
 ): Promise<ReconcileResult | null> {
-  if (task.worktree !== null) {
+  if (currentPrState(store, task) === null) return null
+  // Clean before releasing the claim so a manual restart cannot pick up rejected work.
+  if (rework && task.worktree !== null) {
     try {
       await removeWorktree(store, task.id, {
         repoRoot: cwd,
@@ -141,22 +138,46 @@ async function requeue(
       return null
     }
   }
-  if (task.branch !== null) {
-    try {
-      await forge.deleteBranch(cwd, remote, task.branch)
-    } catch (err) {
-      console.warn(`pr reconcile ${task.id}: ${errMsg(err)}`)
-    }
-  }
-  const pr = task.prUrl ?? `#${task.prNumber}`
-  store.append(task.id, { type: 'task.reset', reason: `PR ${pr} closed with ${REWORK_LABEL}` })
+  if (rework) await deletePrBranch(forge, cwd, remote, task)
   try {
-    await tracker.comment(task.id, `PR ${pr} was closed for rework; starting a fresh attempt.`)
     await tracker.release(task.id)
   } catch (err) {
-    console.warn(`pr reconcile ${task.id}: tracker requeue failed: ${errMsg(err)}`)
+    console.warn(`pr reconcile ${task.id}: tracker release failed: ${errMsg(err)}`)
+    return null
+  }
+  if (currentPrState(store, task) === null) return null
+  const pr = task.prUrl ?? `#${task.prNumber}`
+  if (!rework) {
+    store.append(task.id, {
+      type: 'pr.closed',
+      reason: `PR ${pr} closed without merge. Start a new run manually when ready.`,
+    })
+    return { taskId: task.id, to: 'needs_human' }
+  }
+  store.append(task.id, { type: 'task.reset', reason: `PR ${pr} closed with ${REWORK_LABEL}` })
+  try {
+    await tracker.comment(
+      task.id,
+      `PR ${pr} was closed for rework. Start a new run manually when ready.`,
+    )
+  } catch (err) {
+    console.warn(`pr reconcile ${task.id}: tracker comment failed: ${errMsg(err)}`)
   }
   return { taskId: task.id, to: 'requeued' }
+}
+
+async function deletePrBranch(
+  forge: PrDriver,
+  cwd: string,
+  remote: string,
+  task: ProjectedTask,
+): Promise<void> {
+  if (task.branch === null) return
+  try {
+    await forge.deleteBranch(cwd, remote, task.branch)
+  } catch (err) {
+    console.warn(`pr reconcile ${task.id}: ${errMsg(err)}`)
+  }
 }
 
 /**
@@ -180,23 +201,47 @@ async function closeErrorTasks(store: Store, tracker: Tracker, taskId: string): 
   }
 }
 
-/**
- * Settles every task parked on an open PR state whose remote PR left the live
- * set, asking the forge `forgeFor` routes each task's PR URL to. Errors
- * resolving a single PR are logged and skipped, so one flaky query never
- * stalls the sweep.
- */
-export async function reconcilePrs(
+/** Creates a workspace sweep that backs off each forge independently on auth failure. */
+export function createPrReconciler(
   store: Store,
   forgeFor: (prUrl: string | null) => PrForge,
   tracker: Tracker,
   cwd: string,
-): Promise<ReconcileResult[]> {
-  const moved: ReconcileResult[] = []
-  for (const task of store.tasks({ states: PR_TASK_STATES })) {
-    const { driver, config } = forgeFor(task.prUrl)
-    const result = await reconcilePr(store, driver, tracker, cwd, config.forge.remote, task)
-    if (result !== null) moved.push(result)
+  intervalMs: number,
+  now: () => number = Date.now,
+): () => Promise<ReconcileResult[]> {
+  const cooldowns = new Map<string, { attempt: number; retryAt: number }>()
+
+  return async () => {
+    const startedAt = now()
+    const probes = new Map<string, 'retrying' | 'failed'>()
+    const moved: ReconcileResult[] = []
+    for (const task of store.tasks({ states: PR_TASK_STATES })) {
+      if (task.prNumber === null) continue
+      const { driver, config } = forgeFor(task.prUrl)
+      const { kind, remote } = config.forge
+      const scope = `${kind}:${remote}`
+      const cooldown = cooldowns.get(scope)
+      if (cooldown !== undefined) {
+        if (probes.get(scope) === 'failed' || cooldown.retryAt > startedAt) continue
+        probes.set(scope, 'retrying')
+      }
+      const result = await reconcilePr(store, driver, tracker, cwd, remote, task, (err) => {
+        const attempt = (cooldown?.attempt ?? 0) + 1
+        const delayMs = backoffDelayMs(2 * intervalMs, 15 * 60_000, attempt)
+        cooldowns.set(scope, { attempt, retryAt: now() + delayMs })
+        probes.set(scope, 'failed')
+        const reason = err instanceof ForgeApiError ? `HTTP ${err.status}` : 'token missing'
+        console.warn(
+          `pr reconcile ${JSON.stringify(cwd)} ${JSON.stringify(scope)}: authentication failed (${reason}); check the forge token in repository settings or environment; retry in ${delayMs}ms`,
+        )
+      })
+      if (result !== null) moved.push(result)
+    }
+
+    for (const [scope, probe] of probes) {
+      if (probe === 'retrying') cooldowns.delete(scope)
+    }
+    return moved
   }
-  return moved
 }

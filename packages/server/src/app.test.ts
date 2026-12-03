@@ -1756,13 +1756,17 @@ describe('POST /api/repos/:repo/tasks/:id/recheck', () => {
     expect(tracker.closed.map((c) => c.id)).toEqual(['bd-1'])
   })
 
-  test('marks a closed pr abandoned', async () => {
+  test('parks a closed, unmerged PR without closing the tracker issue', async () => {
     parked('bd-1')
     forge.getPr = async () => 'closed'
     const res = await app.request('/api/repos/repo1/tasks/bd-1/recheck', { method: 'POST' })
     expect(res.status).toBe(200)
-    expect(((await res.json()) as { task: ProjectedTask }).task.state).toBe('abandoned')
-    expect(tracker.statuses).toEqual([{ id: 'bd-1', status: 'closed' }])
+    expect(await res.json()).toMatchObject({
+      task: { state: 'needs_human', prUrl: null, prNumber: null, prMergeStatus: null },
+    })
+    expect(tracker.released).toEqual(['bd-1'])
+    expect(tracker.closed).toEqual([])
+    expect(tracker.statuses).toEqual([])
   })
 
   test('an open pr keeps the task parked and records merge status', async () => {

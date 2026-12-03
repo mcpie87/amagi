@@ -469,6 +469,23 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
       }
       break
 
+    case 'pr.closed':
+      if (current) {
+        if (!canTransition(current.state, 'needs_human')) {
+          throw new InvalidTransitionError(event.taskId, current.state, 'needs_human')
+        }
+        writeTasks()[event.taskId] = {
+          ...current,
+          state: 'needs_human',
+          prUrl: null,
+          prNumber: null,
+          prMergeStatus: null,
+          statusReason: event.reason,
+          updatedAt: event.ts,
+        }
+      }
+      break
+
     case 'pr.status':
       if (current) {
         writeTasks()[event.taskId] = {

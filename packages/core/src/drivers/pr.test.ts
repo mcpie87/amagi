@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Exec, ExecResult } from '../exec.ts'
 import type { PrInfo } from '../pr-check.ts'
-import { gitTokenConfig } from './forge-cred.ts'
+import { addForgeCredential, gitTokenConfig, updateForgeCredential } from './forge-cred.ts'
 import { amagiLabels, makePrDriver } from './pr.ts'
 
 type Call = readonly string[]
@@ -143,6 +143,42 @@ describe('amagiLabels', () => {
     expect(amagiLabels('')).toEqual(['amagi'])
   })
 })
+
+test.each([
+  ['github', 'getPr', 'authorization', 'Bearer ', 401],
+  ['forgejo', 'getPrLabels', 'authorization', 'token ', 403],
+  ['gitlab', 'getMergeStatus', 'private-token', '', 401],
+] as const)(
+  'reloads a rotated %s credential after rejection',
+  async (kind, read, header, prefix, status) => {
+    const { id } = addForgeCredential(kind, 'Test', 'old-token')
+    const { exec, calls } = fake((cmd) =>
+      cmd.includes('get-url') ? ok('https://forge.example/owner/repo.git') : undefined,
+    )
+    const driver = makePrDriver(kind, 'origin', exec)
+    const sent: (string | null)[] = []
+
+    await withFetch(
+      (_path, _method, _body, headers) => {
+        sent.push(headers?.get(header) ?? null)
+        if (sent.length === 2) return new Response('revoked', { status })
+        return Response.json({ state: 'open' })
+      },
+      async () => {
+        expect(await driver.getPr('/repo', 7)).toBe('open')
+        await expect(driver[read]('/repo', 7)).rejects.toThrow(`${status} revoked`)
+        updateForgeCredential(id, { token: 'new-token' })
+        expect(await driver.getPr('/repo', 7)).toBe('open')
+      },
+    )
+
+    expect(sent).toEqual([`${prefix}old-token`, `${prefix}old-token`, `${prefix}new-token`])
+    expect(calls).toEqual([
+      ['git', 'remote', 'get-url', 'origin'],
+      ['git', 'remote', 'get-url', 'origin'],
+    ])
+  },
+)
 
 describe('githubPr', () => {
   const remote = () =>
@@ -328,7 +364,7 @@ describe('githubPr', () => {
     ).rejects.toThrow('permission denied')
   })
 
-  test('creates each label and the outcome labels on demand before the pr', async () => {
+  test('creates each task label and the rework label on demand before the PR', async () => {
     const { exec } = remote()
     const writes: Array<[string, string, unknown]> = []
     await withFetch(
@@ -359,14 +395,12 @@ describe('githubPr', () => {
       'repos/owner/repo/labels',
       'repos/owner/repo/labels',
       'repos/owner/repo/labels',
-      'repos/owner/repo/labels',
       'repos/owner/repo/pulls',
       'repos/owner/repo/issues/7/labels',
     ])
-    expect(writes.slice(0, 4).map(([, , body]) => (body as { name: string }).name)).toEqual([
+    expect(writes.slice(0, 3).map(([, , body]) => (body as { name: string }).name)).toEqual([
       'amagi',
       'amagi/chore',
-      'amagi/done',
       'amagi/rework',
     ])
   })

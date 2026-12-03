@@ -10,6 +10,7 @@ import {
   forgeFetch,
   forgeJson,
   forgePages,
+  isForgeAuthError,
   resolveForge,
 } from './forge-api.ts'
 import { forgeToken, gitTokenConfig } from './forge-cred.ts'
@@ -42,15 +43,8 @@ export const AMAGI_LABEL = 'amagi'
  */
 export const NEEDS_CLOSING_LABEL = 'amagi/needs-closing'
 
-/** On a PR closed unmerged: the task is finished anyway, as if the PR had merged. */
-export const DONE_LABEL = 'amagi/done'
 /** On a PR closed unmerged: the work was wrong, so the task starts a fresh attempt. */
 export const REWORK_LABEL = 'amagi/rework'
-/**
- * Created alongside every agent PR but never attached by amagi, so a human
- * closing a PR finds them in the forge's label picker.
- */
-export const OUTCOME_LABELS = [DONE_LABEL, REWORK_LABEL] as const
 
 /** Provenance plus an amagi/<type> intent label mirroring the source task. */
 export function amagiLabels(type: string | null): string[] {
@@ -66,6 +60,8 @@ export type CreatePrOptions = {
   body: string
   /** Labels applied to the PR; each is created on demand, best effort. */
   labels: readonly string[]
+  /** Publish a prepared branch without rewriting remote history. */
+  fastForwardOnly?: boolean | undefined
 }
 
 export type PrDriver = {
@@ -113,7 +109,7 @@ export type PrDriver = {
  */
 async function pushTaskBranch(
   exec: Exec,
-  opts: Pick<CreatePrOptions, 'cwd' | 'remote' | 'branch'>,
+  opts: Pick<CreatePrOptions, 'cwd' | 'remote' | 'branch' | 'fastForwardOnly'>,
   kind: Config['forge']['kind'],
   openPrOn: (branch: string) => Promise<{ number: number; url: string } | null>,
 ): Promise<void> {
@@ -137,8 +133,12 @@ async function pushTaskBranch(
       )
     }
   }
-  // An empty expected sha makes the lease demand that the branch is still absent.
   await assertSafePushDestination(exec, cwd, remote, branch, auth)
+  if (opts.fastForwardOnly) {
+    await execOk(exec, ['git', 'push', remote, `${ref}:${ref}`], { cwd, env: auth })
+    return
+  }
+  // An empty expected sha makes the lease demand that the branch is still absent.
   await execOk(
     exec,
     ['git', 'push', '-u', `--force-with-lease=${ref}:${remoteSha}`, remote, branch],
@@ -164,28 +164,65 @@ async function deleteRemoteBranch(
   }
 }
 
+type PrEndpoint = {
+  base: string
+  ownerRepo: string
+  json(method: string, path: string, body?: unknown): Promise<unknown>
+  pages(path: string): Promise<Array<Record<string, unknown>>>
+  fetch(
+    method: string,
+    path: string,
+    body?: unknown,
+    headers?: Record<string, string>,
+  ): Promise<Response>
+}
+
+function cachedPrEndpoint(kind: ForgeEndpoint['kind'], remote: string, exec: Exec) {
+  let cached: Promise<PrEndpoint> | undefined
+
+  async function load(cwd: string): Promise<PrEndpoint> {
+    const endpoint = await resolveForge(kind, cwd, remote, exec)
+    const resolution = cached
+    const invalidate = (err: unknown): never => {
+      // An old request can fail after another request has refreshed the token.
+      if (cached === resolution && isForgeAuthError(err)) cached = undefined
+      throw err
+    }
+    return {
+      base: endpoint.base,
+      ownerRepo: endpoint.ownerRepo,
+      json: (method: string, path: string, body?: unknown) =>
+        forgeJson(endpoint, method, path, body).catch(invalidate),
+      pages: (path: string) => forgePages(endpoint, path).catch(invalidate),
+      fetch: (method: string, path: string, body?: unknown, headers?: Record<string, string>) =>
+        forgeFetch(endpoint, method, path, body, headers).catch(invalidate),
+    }
+  }
+
+  return (cwd: string) =>
+    (cached ??= load(cwd).catch((err) => {
+      cached = undefined
+      throw err
+    }))
+}
+
 /**
  * GitHub PRs over the REST API. The repository is the owner/repo path of the
  * forge remote; a missing token fails the first call, naming GH_TOKEN.
  */
 function githubPr(exec: Exec, forgeRemote: string): PrDriver {
-  let endpoint: ForgeEndpoint | null = null
-
-  async function forge(cwd: string): Promise<ForgeEndpoint> {
-    endpoint ??= await resolveForge('github', cwd, forgeRemote, exec)
-    return endpoint
-  }
+  const forge = cachedPrEndpoint('github', forgeRemote, exec)
 
   async function repoPath(cwd: string, rest: string): Promise<string> {
     return `repos/${(await forge(cwd)).ownerRepo}/${rest}`
   }
 
   async function api(cwd: string, method: string, path: string, body?: unknown): Promise<unknown> {
-    return forgeJson(await forge(cwd), method, path, body)
+    return (await forge(cwd)).json(method, path, body)
   }
 
   async function pages(cwd: string, path: string): Promise<Array<Record<string, unknown>>> {
-    return forgePages(await forge(cwd), path)
+    return (await forge(cwd)).pages(path)
   }
 
   async function pull(cwd: string, number: number): Promise<Record<string, unknown>> {
@@ -240,19 +277,26 @@ function githubPr(exec: Exec, forgeRemote: string): PrDriver {
   }
 
   return {
-    async createPr({ cwd, branch, base, remote, title, body, labels }) {
+    async createPr({ cwd, branch, base, remote, title, body, labels, fastForwardOnly }) {
       const { ownerRepo } = await forge(cwd)
       const [owner] = ownerRepo.split('/')
-      await pushTaskBranch(exec, { cwd, remote, branch }, 'github', async (head) => {
-        const open = (
-          await pages(
-            cwd,
-            `repos/${ownerRepo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}`,
-          )
-        )[0]
-        return open === undefined ? null : { number: Number(open.number), url: text(open.html_url) }
-      })
-      for (const label of [...labels, ...OUTCOME_LABELS]) {
+      await pushTaskBranch(
+        exec,
+        { cwd, remote, branch, fastForwardOnly },
+        'github',
+        async (head) => {
+          const open = (
+            await pages(
+              cwd,
+              `repos/${ownerRepo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}`,
+            )
+          )[0]
+          return open === undefined
+            ? null
+            : { number: Number(open.number), url: text(open.html_url) }
+        },
+      )
+      for (const label of [...labels, REWORK_LABEL]) {
         // best effort: a label that exists (422) or a run without write perms is not fatal
         await api(cwd, 'POST', await repoPath(cwd, 'labels'), {
           name: label,
@@ -299,20 +343,17 @@ function githubPr(exec: Exec, forgeRemote: string): PrDriver {
       return 'unknown'
     },
     async getPrDiff(cwd, number) {
-      const res = await forgeFetch(
-        await forge(cwd),
-        'GET',
-        await repoPath(cwd, `pulls/${number}`),
-        undefined,
-        { accept: 'application/vnd.github.diff' },
-      )
+      const r = await forge(cwd)
+      const res = await r.fetch('GET', `repos/${r.ownerRepo}/pulls/${number}`, undefined, {
+        accept: 'application/vnd.github.diff',
+      })
       return res.text()
     },
     async getPrChanges(cwd, number) {
       const r = await forge(cwd)
       const [item, res] = await Promise.all([
         pull(cwd, number),
-        forgeFetch(r, 'GET', `repos/${r.ownerRepo}/pulls/${number}/files?per_page=100`),
+        r.fetch('GET', `repos/${r.ownerRepo}/pulls/${number}/files?per_page=100`),
       ])
       const changedFiles = ((await res.json()) as Array<Record<string, unknown>>).flatMap((f) =>
         typeof f.filename === 'string' ? [f.filename] : [],
@@ -358,11 +399,13 @@ function githubPr(exec: Exec, forgeRemote: string): PrDriver {
     },
     async removeLabel(cwd, number, label) {
       // A label already gone from the PR is not an error.
-      await forgeFetch(
-        await forge(cwd),
-        'DELETE',
-        await repoPath(cwd, `issues/${number}/labels/${encodeURIComponent(label)}`),
-      ).catch(missingOk)
+      const r = await forge(cwd)
+      await r
+        .fetch(
+          'DELETE',
+          `repos/${r.ownerRepo}/issues/${number}/labels/${encodeURIComponent(label)}`,
+        )
+        .catch(missingOk)
     },
     async deleteBranch(cwd, remote, branch) {
       await deleteRemoteBranch(exec, cwd, remote, branch, 'github')
@@ -380,12 +423,7 @@ const missingOk = (err: unknown): [] => {
 
 /** Forgejo PRs over the REST API. The repository is the owner/repo path of the forge remote. */
 function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
-  let endpoint: ForgeEndpoint | null = null
-
-  async function forge(cwd: string): Promise<ForgeEndpoint> {
-    endpoint ??= await resolveForge('forgejo', cwd, forgeRemote, exec)
-    return endpoint
-  }
+  const forge = cachedPrEndpoint('forgejo', forgeRemote, exec)
 
   async function api(
     cwd: string,
@@ -393,19 +431,11 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
     path: string,
     body?: unknown,
   ): Promise<Record<string, unknown>> {
-    return ((await forgeJson(await forge(cwd), method, path, body)) ?? {}) as Record<
-      string,
-      unknown
-    >
+    return ((await (await forge(cwd)).json(method, path, body)) ?? {}) as Record<string, unknown>
   }
 
   async function pages(cwd: string, path: string): Promise<Array<Record<string, unknown>>> {
-    return forgePages(await forge(cwd), path)
-  }
-
-  /** Forgejo endpoints like the `.diff` suffix return text, not JSON. */
-  async function rawApi(cwd: string, path: string): Promise<string> {
-    return (await forgeFetch(await forge(cwd), 'GET', path)).text()
+    return (await forge(cwd)).pages(path)
   }
 
   const refName = (branch: unknown): string => {
@@ -488,23 +518,32 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
 
   // The Forgejo issue-labels API keys on numeric label ids, so a name must be
   // resolved before a label can be added or removed.
-  async function labelId(cwd: string, r: ForgeEndpoint, name: string): Promise<number | null> {
-    for (const item of await pages(cwd, `repos/${r.ownerRepo}/labels`)) {
+  async function labelId(cwd: string, ownerRepo: string, name: string): Promise<number | null> {
+    for (const item of await pages(cwd, `repos/${ownerRepo}/labels`)) {
       if (item.name === name && typeof item.id === 'number') return item.id
     }
     return null
   }
 
   return {
-    async createPr({ cwd, branch, base, remote: remoteName, title, body, labels }) {
+    async createPr({
+      cwd,
+      branch,
+      base,
+      remote: remoteName,
+      title,
+      body,
+      labels,
+      fastForwardOnly,
+    }) {
       const r = await forge(cwd)
       await pushTaskBranch(
         exec,
-        { cwd, remote: remoteName, branch },
+        { cwd, remote: remoteName, branch, fastForwardOnly },
         'forgejo',
         async (head) => (await listOpenPrs(cwd)).find((pr) => pr.headRefName === head) ?? null,
       )
-      for (const label of [...labels, ...OUTCOME_LABELS]) {
+      for (const label of [...labels, REWORK_LABEL]) {
         // best effort: a label that exists or a run without write perms is not fatal
         await api(cwd, 'POST', `repos/${(await forge(cwd)).ownerRepo}/labels`, {
           name: label,
@@ -515,7 +554,7 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
       // best-effort create is skipped.
       const labelIds: number[] = []
       for (const label of labels) {
-        const id = await labelId(cwd, r, label)
+        const id = await labelId(cwd, r.ownerRepo, label)
         if (id !== null) labelIds.push(id)
       }
       const created = await api(cwd, 'POST', `repos/${r.ownerRepo}/pulls`, {
@@ -548,14 +587,14 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
     },
     async getPrDiff(cwd, number) {
       const r = await forge(cwd)
-      return rawApi(cwd, `repos/${r.ownerRepo}/pulls/${number}.diff`)
+      return (await r.fetch('GET', `repos/${r.ownerRepo}/pulls/${number}.diff`)).text()
     },
     async getPrChanges(cwd, number) {
       const r = await forge(cwd)
       const pr = `repos/${r.ownerRepo}/pulls/${number}`
       const [item, res] = await Promise.all([
         api(cwd, 'GET', pr),
-        forgeFetch(r, 'GET', `${pr}/files?limit=100`),
+        r.fetch('GET', `${pr}/files?limit=100`),
       ])
       const changedFiles = items(await res.json()).flatMap((f) =>
         typeof f.filename === 'string' ? [f.filename] : [],
@@ -619,13 +658,13 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
         name: label,
         color: 'A0A0A0',
       }).catch(() => {})
-      const id = await labelId(cwd, r, label)
+      const id = await labelId(cwd, r.ownerRepo, label)
       if (id === null) return
       await api(cwd, 'POST', `repos/${r.ownerRepo}/issues/${number}/labels`, { labels: [id] })
     },
     async removeLabel(cwd, number, label) {
       const r = await forge(cwd)
-      const id = await labelId(cwd, r, label)
+      const id = await labelId(cwd, r.ownerRepo, label)
       if (id === null) return
       await api(cwd, 'DELETE', `repos/${r.ownerRepo}/issues/${number}/labels/${id}`)
     },
@@ -640,23 +679,18 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
  * owner/repo path of the forge remote, standing in for a numeric id.
  */
 function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
-  let endpoint: ForgeEndpoint | null = null
-
-  async function forge(cwd: string): Promise<ForgeEndpoint> {
-    endpoint ??= await resolveForge('gitlab', cwd, forgeRemote, exec)
-    return endpoint
-  }
+  const forge = cachedPrEndpoint('gitlab', forgeRemote, exec)
 
   async function projectPath(cwd: string, rest: string): Promise<string> {
     return `projects/${encodeURIComponent((await forge(cwd)).ownerRepo)}/${rest}`
   }
 
   async function api(cwd: string, method: string, path: string, body?: unknown): Promise<unknown> {
-    return forgeJson(await forge(cwd), method, path, body)
+    return (await forge(cwd)).json(method, path, body)
   }
 
   async function pages(cwd: string, path: string): Promise<Array<Record<string, unknown>>> {
-    return forgePages(await forge(cwd), path)
+    return (await forge(cwd)).pages(path)
   }
 
   async function mr(cwd: string, number: number): Promise<Record<string, unknown>> {
@@ -713,20 +747,18 @@ function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
   }
 
   return {
-    async createPr({ cwd, branch, base, remote, title, body, labels }) {
+    async createPr({ cwd, branch, base, remote, title, body, labels, fastForwardOnly }) {
       await pushTaskBranch(
         exec,
-        { cwd, remote, branch },
+        { cwd, remote, branch, fastForwardOnly },
         'gitlab',
         async (head) => (await openMrs(cwd, head))[0] ?? null,
       )
       // best effort: an existing label answers 409, and a token without label rights is not fatal
-      for (const label of OUTCOME_LABELS) {
-        await api(cwd, 'POST', await projectPath(cwd, 'labels'), {
-          name: label,
-          color: '#A0A0A0',
-        }).catch(() => {})
-      }
+      await api(cwd, 'POST', await projectPath(cwd, 'labels'), {
+        name: REWORK_LABEL,
+        color: '#A0A0A0',
+      }).catch(() => {})
       // GitLab attaches the labels on create; the answer carries the new MR's iid and web_url.
       const created = (await api(cwd, 'POST', await projectPath(cwd, 'merge_requests'), {
         source_branch: branch,
@@ -755,8 +787,13 @@ function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
       return 'unknown'
     },
     async getPrDiff(cwd, number) {
-      const path = await projectPath(cwd, `merge_requests/${number}/raw_diffs`)
-      return (await forgeFetch(await forge(cwd), 'GET', path)).text()
+      const r = await forge(cwd)
+      return (
+        await r.fetch(
+          'GET',
+          `projects/${encodeURIComponent(r.ownerRepo)}/merge_requests/${number}/raw_diffs`,
+        )
+      ).text()
     },
     async getPrChanges(cwd, number) {
       const [item, diffs] = await Promise.all([
@@ -815,10 +852,9 @@ function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
       // Bun ignores the filename argument for a Bun.file blob and sends its full path.
       form.append('file', new File([await Bun.file(path).arrayBuffer()], basename(path)))
       const endpoint = await forge(cwd)
-      const uploaded = (await forgeJson(
-        endpoint,
+      const uploaded = (await endpoint.json(
         'POST',
-        await projectPath(cwd, 'uploads'),
+        `projects/${encodeURIComponent(endpoint.ownerRepo)}/uploads`,
         form,
       )) as Record<string, unknown>
       // full_path is host-absolute; older GitLab answers only the project-relative url.
