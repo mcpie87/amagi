@@ -54,6 +54,8 @@ type Translator = {
 }
 
 export type SpawnAgentOptions = {
+  /** Podman is the sandbox boundary; its client needs the operator's Podman state. */
+  podman?: true
   /** Resolved credential seat, or null to skip the seat lock. Every harness resolves it before entering this path. */
   seat?: string | null
   /** Extra env vars, layered over harnessEnv and opts.env (claude's CLAUDE_EFFORT). */
@@ -173,13 +175,18 @@ function spawnUnlocked(
   translator: Translator,
   options: SpawnAgentOptions,
 ): AgentProcess {
-  const env = { ...harnessEnv(), ...opts.env, ...options.env }
+  const env = options.podman
+    ? ({ ...process.env } as Record<string, string>)
+    : { ...harnessEnv(), ...opts.env, ...options.env }
   stripHarnessCredentials(env)
-  if (env.AMAGI_REPO_ROOT !== undefined) {
+  if (options.podman) {
+    delete env.CODEX_API_KEY
+    delete env.OPENAI_API_KEY
+  } else if (env.AMAGI_REPO_ROOT !== undefined) {
     env.AMAGI_REPO_KEY =
       findRegistryEntryByPath(env.AMAGI_REPO_ROOT)?.key ?? repoKey(env.AMAGI_REPO_ROOT)
   }
-  const proc = Bun.spawn(sandboxArgv(argv, undefined, opts.cwd, env), {
+  const proc = Bun.spawn(options.podman ? argv : sandboxArgv(argv, undefined, opts.cwd, env), {
     cwd: opts.cwd,
     env,
     stdin: options.stdin === undefined ? 'ignore' : new TextEncoder().encode(options.stdin),

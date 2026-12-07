@@ -4,7 +4,7 @@
 
 # amagi
 
-Runs operator-defined workflows against tracker issues. You can start one named task or enable a saved workflow for ready Beads issues with a required label. For coding workflows, Amagi isolates the work in a git worktree, waits for plan approval, reviews the change, and opens a pull request.
+Runs operator-defined workflows as standalone tasks or against tracker issues. A ready Beads issue with a configured label can trigger a workflow. For tracker-backed coding workflows, Amagi isolates the work in a git worktree, waits for plan approval, reviews the change, and opens a pull request.
 
 ## How it works
 
@@ -38,13 +38,14 @@ The **Chat** page's harness and model controls open with curated, configured and
 
 - **Overview** shows active runs, seat usage, needs-attention tasks, open questions and background watcher activity.
 - **Tasks** loads issues for the repository selected in the sidebar by default. Use the Tasks repository filter to browse another repository or choose **All repositories**. Tasks are grouped by stage, with search, stage filters, and create/edit modals. Clicking an issue opens its description, acceptance criteria, and tracker fields.
+  Existing `/board` bookmarks redirect to **Tasks**.
 - **Inbox** shows readiness blockers, open questions, tasks needing attention, and human-only issues. The page opens without waiting for readiness checks; blockers appear when those checks finish. Its sidebar badge counts blockers, open questions, and tasks needing attention in the current repository scope.
 - **Activity** is a feed of everything that happened across runs - claims, state changes, checks, commits, PRs, questions, retries, and errors - newest first, linked to the task.
 - **Sessions** accounts for agent usage: total sessions, average duration, tokens used and cached, a breakdown by model and harness, and the recent sessions.
 - **Seats** shows the selected repository's seat activity alongside shared fleet capacity. Use **Show all repositories** to see who is using or waiting for seats across the fleet.
 - **Workflows** shares a workflow library across repositories.
 - **Settings** manages repository configuration, agent profiles, seats and watchers.
-- **Task detail** shows the issue, worktree, live workflow steps, logs, review and PR. Start a ready task with a saved workflow. Approve or reject the reviewed plan on the task page or in the Inbox.
+- **Task detail** shows the issue, worktree, live workflow steps, logs, review and PR. On wide screens, the **Run** tab places workflow steps, selected step output, and run details side by side. The step list shows each step's type, such as Agent, Human, or Terminal. Task state changes are recorded in **Activity**. Start a ready task with a saved workflow. Approve or reject the reviewed plan on the task page or in the Inbox.
 
 The dashboard streams events for a single repository and polls the board in **All repositories** mode. An open task detail still receives live events.
 
@@ -73,6 +74,9 @@ bun run packages/cli/src/index.ts <command>
 | `add <path>` | Register a repository with the orchestration workspace |
 | `remove <key>` | Unregister a repository |
 | `serve` | Serve the HTTP + SSE API and the built dashboard for every registered repo |
+| `node register <id> --repo <key> --worker <id> --token-file <path>` | Enroll a node on the controller and write its bearer token to a new private file. |
+| `node start --config <path>` | Run the execution node service in the foreground on Linux. |
+| `node revoke <id>` | Revoke a node's access to new work on the controller. |
 | `tui` | Terminal view of the queue, task detail, and pending questions (needs `amagi serve` running) |
 
 ### The repository registry
@@ -126,9 +130,9 @@ The runner stops before publishing when a required workflow step fails, protecte
 
 ## The runner service
 
-`amagi serve` reports runner availability (`GET /api/repos/:repo/runner`). To start a task, send `POST /api/repos/:repo/runs` with `taskId`, `harness`, `model`, and either a saved `workflowId` or an inline `workflow`. `effort` is optional. For a saved issue-action workflow or one with declared inputs, send `taskId`, `workflowId`, and `inputs` instead. Only an enabled ready-issue trigger starts tasks without this request.
+`amagi serve` reports runner availability (`GET /api/repos/:repo/runner`). To start a local task, send `POST /api/repos/:repo/runs` with `taskId`, `harness`, `model`, and either a saved `workflowId` or an inline `workflow`. `effort` is optional. For a saved issue-action workflow or one with declared inputs, send `taskId`, `workflowId`, and `inputs` instead. For an explicitly assigned run, see [Execution nodes](#execution-nodes). Only an enabled ready-issue trigger starts tasks without this request.
 
-`POST /api/repos/:repo/runs/:id/stop` stops a run owned by the server, kills its agent, releases the claim, and keeps the worktree. Start the task explicitly to reuse the worktree. The server checks PR and MR status even when optional watchers are disabled.
+`POST /api/repos/:repo/runs/:id/stop` stops a run owned by the server, kills its agent and releases the claim. A local run keeps its worktree for an explicit restart. A node run cleans up its attempt; it cannot resume that workspace. The server checks PR and MR status even when optional watchers are disabled.
 
 If GitHub or another forge rejects its credentials, Amagi logs one warning
 per retry and backs off for that repository and remote, up to 15 minutes.
@@ -153,6 +157,141 @@ unlike stop, which preserves the worktree for the reclaim path.
 Capacity is enforced per server process: each `amagi serve` owns the runs it
 launches. Launching the same task from a second server or from the CLI (`amagi
 run`) relies on the tracker's atomic claim to avoid double-claiming.
+
+## Execution nodes
+
+The controller runs `amagi serve`, owns the tracker claim, workflow state, operator questions and GitLab credentials, and publishes merge requests. A Linux execution node runs the assigned workspace, project commands and native subscription agents. It makes outbound HTTPS requests to the controller and needs no inbound listener. Run the node under a dedicated unprivileged user with local rootless Podman and private state. Use the same Amagi version on both hosts.
+
+### Enroll and start
+
+This example uses repository key `project`, Worker ID `codex-node` and node ID `linux-1`. On the controller, configure the GitLab token and set the repository's `.amagi/config.toml` to match its checked-out project:
+
+```toml
+[repo]
+baseBranch = "main"
+
+[tracker]
+kind = "beads"
+
+[forge]
+kind = "gitlab"
+remote = "origin"
+```
+
+For CLI enrollment, add an enabled implementation Worker to the controller's global `config.toml`:
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 7777
+
+[[worker]]
+id = "codex-node"
+name = "Node Codex"
+kind = "codex"
+model = "gpt-5.2-codex"
+seat = "codex-node-seat"
+roles = ["implement"]
+enabled = true
+```
+
+Choose a model available to the login you will use. If the repository overrides `[[worker]]`, the Worker must also be present in its resolved list. Use the same expanded seat ID for every Worker that uses the same subscription so the controller can enforce exclusivity.
+
+Run these commands as the controller service user with the same XDG state as `serve`. Here and on the node, run `amagi` as shown in [Usage](#usage) if you do not have a command on `PATH`.
+
+```bash
+amagi add /srv/project --key project
+install -d -m 700 "$HOME/amagi-enrollment"
+amagi node register linux-1 --repo project --worker codex-node \
+  --token-file "$HOME/amagi-enrollment/linux-1.token"
+AMAGI_NODE_TRUST_LOOPBACK_PROXY=1 AMAGI_HTTPS_PROXY_HOST=amagi.example.org amagi serve
+```
+
+Put a TLS reverse proxy on the controller host. Forward to `127.0.0.1:7777`, preserve the external `Host` exactly as configured in `AMAGI_HTTPS_PROXY_HOST`, and overwrite `X-Forwarded-Proto` with `https` on the TLS listener. Do not forward a client-supplied value for that header. Do not expose the backend listener or share its loopback trust with untrusted local processes. Allow the node's 25-second long polls through the proxy and do not buffer dashboard SSE. Open the controller's printed single-use login path on the HTTPS origin to establish the dashboard session. The node verifies the TLS certificate and rejects redirects. Do not enable HTTP in production. For local testing only, both `AMAGI_NODE_ALLOW_HTTP=1` on the controller and `allow_http = true` on the node are required, with literal loopback addresses.
+
+Instead of CLI enrollment, start the controller first and use **Settings > Workers > Execution nodes** to enroll a node and download its one-time token. The panel shows allowed repositories and Workers, last heartbeat, capacity, readiness reasons and active assignments. Edit permissions or revoke there. The corresponding operator-session API is `GET` or `POST /api/fleet/nodes`, `PUT /api/fleet/nodes/:id/permissions`, and `DELETE /api/fleet/nodes/:id`.
+
+On the node, create a private directory and provision a standalone Git mirror:
+
+```bash
+install -d -m 700 "$HOME/.config/amagi-node" "$HOME/.config/amagi-node/login"
+git clone --mirror "$PROJECT_MIRROR_SOURCE" "$HOME/.config/amagi-node/project.git"
+```
+
+Set `PROJECT_MIRROR_SOURCE` to a trusted local copy or to a source you can read with separate provisioning credentials. Do not copy the controller's forge token. Update the mirror outside the node service; it advertises local branch and remote-tracking tips instead of fetching them. The controller's pinned base commit must be among those tips. The mirror must have its own object store, without Git alternates.
+
+Transfer the bearer token through a secure channel to a private staging path on the node. As the node service user, set `STAGED_NODE_TOKEN` to that path and install the token:
+
+```bash
+install -m 600 "$STAGED_NODE_TOKEN" "$HOME/.config/amagi-node/linux-1.token"
+```
+
+The installed token must be a regular, non-symlink file owned by the node service user with mode `0400` or `0600`. Remove temporary copies. Save this as `~/.config/amagi-node/node.toml`, using trusted images already present in the service user's local Podman image store:
+
+```toml
+id = "linux-1"
+controller = "https://amagi.example.org"
+token_file = "linux-1.token"
+slots = 1
+state_dir = "state"
+image = "localhost/amagi-project-tools:1"
+
+[repos]
+project = "project.git"
+
+[workers]
+codex-node = "native-codex"
+
+[profiles.native-codex]
+kind = "codex"
+image = "localhost/amagi-codex:1"
+login_dir = "login"
+
+[projects.project]
+# setup = "make setup" # Set only if controller repo.setupCmd is exactly "make setup".
+checks = ["make test"]
+
+[limits]
+cpu = 2
+memory_mib = 2048
+pids = 256
+```
+
+Relative paths are relative to `node.toml`. The project image supplies `/bin/sh` and the commands needed for setup, checks and agent tools. Optional `[projects.project.services.<name>]` tables take `image`, `env` and optional `command` as an argument array. Use the service name as its DNS name inside the attempt network; no host ports are published. Bake in dependencies that cannot be fetched on the internal network. Setup must match controller `repo.setupCmd` exactly, including whether it is omitted. Checks and service definitions are local to the node.
+
+Use the native CLI to sign in on the node outside the service. Put Codex's ChatGPT login file `auth.json` in `login_dir`. For `kind = "claude"`, use a Claude image and the native `.credentials.json` file from a personal Pro, Max or Ultra login. Managed and unidentified Claude plans are rejected. The login file must be private, owned by the service user, regular and not linked. The provider image needs the appropriate CLI, `/usr/bin/socat` and the shell utilities used by the offline probe. Claude Code must be version 2.1.285 or a later 2.1 release. Neither `OPENAI_API_KEY` nor an Anthropic API key substitutes for a native login.
+
+```bash
+amagi node start --config "$HOME/.config/amagi-node/node.toml"
+```
+
+The service reconciles owned resources at startup and checks local sandbox isolation. It never pulls container images for a run. Codex and Claude readiness probes run without networking and verify CLI and isolation requirements, the private tool socket, and native login status. A profile with `kind = "agy"` is valid TOML but always reports **Not ready** because Antigravity CLI tool isolation has not been qualified for native subscription credentials. The executor refuses it and the controller cannot assign it. There is no API-key or local fallback.
+
+Google documents [streamed JSON and cached login](https://antigravity.google/docs/cli/headless/), but its [terminal sandbox](https://antigravity.google/docs/sandbox/) covers shell commands and `--sandbox` has no effect on unsupported hosts. The CLI also discovers [workspace MCP configuration, hooks and plugins](https://antigravity.google/docs/settings/?tab=cli). The inspected CLI (`agy` 1.5.6) did not expose a flag to restrict all model-facing tools to Amagi's private bridge. Amagi tests stream decoding offline without starting `agy` or reading a login cache.
+
+### Assign a task
+
+In the controller dashboard, open a ready tracker issue and choose a saved coding Task workflow under **Start task**. Choose the node and Worker under **Execution location**. The Worker supplies the harness, model, effort and seat. The run request is `POST /api/repos/:repo/runs` with `taskId`, `workflowId` and `assignment: { nodeId, workerId }`. Inspect eligibility with `GET /api/repos/:repo/node-workers?workflowId=<id>`. There is no CLI node assignment flag. With no node selected, the dashboard uses the controller; a rejected node assignment never silently falls back to local execution. Ready-issue triggers do not dispatch to nodes.
+
+Use the built-in coding stages and route clean review directly to **Pull request** for publication, or to a supported park step without publication. Node runs do not support workflow inputs, one-off workflows, custom steps, Discussion or demo recording, bypass permissions or extra harness arguments. The controller requires an enrolled, online, non-draining node allowed to use the repository and enabled implementation Worker, a matching ready native profile, an advertised base and matching setup, a free node slot and seat, and no active usage hold. It rechecks before claiming the issue. Review and approve the plan on the controller as usual. The implementation agent can ask a blocking question through the private tools; answer it in the task page or Inbox. The controller relays the answer only to the matching live agent and applies the configured question timeout. The slot and seat stay reserved while waiting.
+
+Node requests use a node-scoped bearer token and a separate `/api/node/v1/:node/` API. A lease binds the node, repository, task attempt, Worker, seat, base and workspace. Presence and leases each expire after 60 seconds without renewal. Stop, disconnection, permission removal, revocation or controller restart can fence an active lease. Once fenced, the controller accepts no further work or publication from it. An offered lease that never started can free its reservation; an active lease retains the seat in quarantine until the node cleans up and acknowledges stop. A reconnect or restart of the node with its original state can finish cleanup, not resume the old attempt. Do not share that seat elsewhere to bypass quarantine. Stop the foreground service with `SIGTERM` or `Ctrl-C`. To retire it, stop it cleanly and run `amagi node revoke linux-1` on the controller, or revoke it in Fleet. Revocation does not make the ID available for reuse.
+
+### Isolation and publication
+
+The provider container has its own private, task-scoped login state and only the tool bridge, not a mount of the project checkout. Project commands run in separate containers that do not receive the provider login, controller environment, operator cookie, node token or host runtime socket. Planning and review tools use a read-only workspace with networking disabled. Writable commands and optional services use a private internal network per attempt, and Git metadata stays read-only to the tools. Podman applies CPU, memory and PID limits, drops capabilities and disallows new privileges. The provider container has separate network access for the native CLI. Treat the node host, local images and provisioning account as trusted.
+
+The node returns a patch of at most 16 MiB against the pinned base, not its Git metadata. The controller applies it to a disposable publication worktree with hooks and filters disabled. It rejects protected paths and tooling changes, symlink or submodule changes and invalid or oversized patches. An empty change produces no merge request. The controller alone authors the publication commit, pushes without a force update and opens the GitLab merge request. It checks for an existing request within the same project and can reconcile an ambiguous response by matching the branch, base, head and `amagi` label. A failed check, rejected plan, unsafe patch or lost lease does not authorize publication.
+
+### Offline fixture and live qualification
+
+```bash
+nix develop -c bun test packages/server/src/node-workflow.test.ts
+```
+
+This offline fixture runs a separate node process against an isolated loopback controller with temporary state and a local mirror. It substitutes the sandbox, provider, tracker and GitLab write, while exercising approval, lease and event handling, checks, patch import and the publication boundary. No subscription calls or GitLab writes occur.
+
+Live qualification is an operator action. On a disposable GitLab project, follow the enrollment and assignment sequence above with an actual native subscription and trusted local Podman images. Confirm readiness in Fleet, approve the plan, answer an implementation question, and verify that the controller alone creates the commit and merge request. Then check that a stopped or disconnected attempt does not publish and that its seat is not offered again before cleanup. The offline fixture and the offline readiness probe do not qualify a live provider session, a live push, or Antigravity.
 
 ## The triage worker
 
@@ -251,7 +390,7 @@ count = 2
 enabled = true
 ```
 
-Manual workflow launches do not select a fleet worker. The selected harness uses its configured seat, or its harness kind when none is set. Amagi serializes agent processes that share a seat. Chat replies ignore seats.
+Local manual workflow launches do not select a fleet Worker. The selected harness uses its configured seat, or its harness kind when none is set. Amagi serializes agent processes that share a seat. Chat replies ignore seats. An explicitly assigned [execution node](#execution-nodes) run uses the chosen Worker's seat.
 
 Separately, `harness.maxProcesses` caps how many agent processes run at once
 across every amagi on the host, chats included; a launch past the cap waits for
@@ -271,7 +410,7 @@ below gives the schema and defaults.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `worker[]` | array | `[]` | Global-only fleet, configured with `[[worker]]`; at most 16 expanded workers. Worker IDs are unique and limited to lowercase letters, digits, and hyphens. |
+| `worker[]` | array | `[]` | Fleet defined with `[[worker]]`; a repository list overrides the global list. At most 16 expanded Workers. Worker IDs are unique and limited to lowercase letters, digits, and hyphens. CLI node enrollment checks the global list. |
 | `worker[].id` | string | required | Stable worker identity, unique across the fleet. |
 | `worker[].name` | string | required | Display name. |
 | `worker[].kind` | `"claude"` \| `"codex"` \| `"opencode"` \| `"omp"` | required | Harness used by this worker. |
@@ -440,6 +579,26 @@ permissions = "bypass"
 
 Open **Workflows** to see saved workflows in the **All workflows** tab. Select a name or click **Edit** in its row to open it in **Workflow editor**. Click **New workflow** to start with just Start. Saving or reopening a workflow preserves its steps and connections without running it.
 
+In **Atoms**, browse groups by purpose and edit the selected atom on the right. Search by name or description, or filter by Built-in or Saved. To move a saved atom to another group, edit **Atom category** and save. Use an existing category, type a new one, or clear the field for **Uncategorized**. This does not change the workflow's Task or Chore category.
+
+Click **New blank atom** to start without a template. Amagi saves a new atom as a Chore workflow with one Terminal step connected directly to Start and no outgoing wires. Saving does not run the command.
+
+Use **Description (optional)** to add a note under the atom's name in the list. Clear the field and save to remove the description.
+
+The built-in **Start Podman container** atom starts a named container without network access. **Start network-enabled Podman container** opts into a private Podman network. Both use a local image and pair with **Stop Podman container**. On their own they do not change where subsequent steps run. Select an atom to inspect its command and inputs, then click **Save as atom** to save a reusable copy.
+
+To run a Terminal step in a workflow-owned sandbox, set its **Sandbox image** in the inspector. This also works for a Workflow step containing only Terminal steps. Choose an image already available to Podman on the Amagi host that provides `/bin/sh` and `/bin/sleep infinity`. Consecutive steps using the same image share a container. Amagi removes it on leaving the sandbox, command failure, cancellation, or workflow completion. Re-entering starts a fresh container.
+
+Sandboxed commands get the declared workflow inputs, but no host mounts or network. They cannot see the host checkout. Step positions only affect display, not execution. Agent and Human steps keep their usual behavior. The workflow lab does not launch Podman containers.
+
+The **Create Beads issue**, **Create GitHub issue**, **Create GitLab issue**, and
+**Create Forgejo issue** atoms take `ISSUE_TITLE`, `ISSUE_BODY`, and an explicit
+target: a local Beads workspace path, a GitHub repository, a GitLab project URL,
+or a Forgejo login and repository. Install the matching CLI (`bd`, `gh`, `glab`,
+or `tea`) where Amagi runs. The forge CLIs need their own authentication with
+permission to create issues. Run the saved atom from **Workflow editor** or
+include it in a workflow to create the issue.
+
 The table counts nodes by type, excluding Start. Node totals include disconnected nodes. **Max steps** is the longest path from Start that does not visit a node twice.
 
 See [ADR 0001](docs/adr/0001-workflow-editor-has-three-step-types.md) for the workflow composition rule.
@@ -448,15 +607,21 @@ Copy the editor URL to reopen a saved workflow directly or share it with another
 
 Drag empty canvas to pan, use the zoom controls or **Fit** to see all visible steps, and drag a step to move it. Arrow keys move a focused step. Select a step to edit its title and instructions.
 
-Step instructions fill the remaining inspector height. Scroll the inspector on short screens to reach the controls below.
+Drag the divider between the canvas and inspector to resize the right column, or focus it and use the Left and Right arrow keys. Step instructions fill the remaining inspector height. Scroll the inspector on short screens to reach the controls below.
 
-Use **+ Add step** to create a node with no outgoing connections. It appears to the right of the selected node on the same row when space allows. Choose **Terminal**, **Human**, or **Agent** in the inspector.
+Use **+ Add step** to create a node with no outgoing connections. It appears to the right of the selected node on the same row when space allows. Choose **Terminal**, **Human**, **Agent**, **Workflow**, or **Atom** in the inspector.
+
+Choose **Atom** for a built-in or saved atom, or **Workflow** for a saved workflow. The Atom picker uses the same categories as the Atoms view. Both step types save a copy of the source as one node and add its required inputs to Start. Later edits to the source do not change the copy. Connect the node's outcomes to continue when the copied steps finish or fail. The Run tab records the steps it actually executes.
+
+Workflows that need their own built-in task pipeline or demo action cannot be nested. One-off coding workflows cannot use sources that require inputs or issue actions.
 
 **Add connection** adds a name field. The node previews the name as you type. Double-click a connection label or click the pencil on its right to edit the name in the inspector. Click **Save** beside **Remove**, or press **Enter** in the field, to apply that name. Click an output and then its destination, or drag an output to the destination's input. Wires determine execution order.
 
+A one-shot Agent with no named connections has one default output. Wire it to continue to the next step whether the Agent succeeds or fails. The Run tab still records failures. Adding a named connection replaces the default output. Cancellation and time or cost limits still stop the run.
+
 Select a wire and click **Delete connection** or press **Delete** to disconnect it without removing either step. Use **Undo** or **Ctrl+Z** (**Cmd+Z** on macOS) to undo edits in the current draft. Reconnect any required built-in outcomes before saving or running the workflow.
 
-New steps default to `Agent #1`, `Human #1`, or `Terminal #1`, using the lowest number whose title is not already in the workflow. You can rename a step in the inspector.
+New steps default to `Agent #1`. Changing the type updates the default title, and selecting a source uses its name. You can rename a step in the inspector.
 
 Select an outcome and use **Insert workflow** to copy a compatible saved workflow into that connection. Copied steps keep their internal branches, and successful exits resume the original destination. On a canvas with only Start, insert at Start to replace the graph with a copy of a saved workflow. Copies do not change when the source is edited.
 
@@ -474,11 +639,42 @@ Workflows are shared across repositories. Open **Start task** on a ready task an
 
 The task's **Run** tab follows the steps actually taken, including repeated visits after review fixes. Select a visit to read its own output while the run continues. Step outcomes and logs remain available after the run ends or the page reloads.
 
-#### Plan and file a new issue
+Set a custom Agent step's **Execution mode** to **Discussion**. When the workflow reaches it, open the task's **Run** tab and send an opening message in the chat window. The agent does not start before you send it, so no separate Human step is needed. Replies resume the same session without holding a seat while waiting for you. Open **Review handoff summary**, write or edit the summary, then select **Finish discussion** to send it to the next step. Expand **Step log** below the chat to see agent output. The conversation remains in the run history, but a server restart interrupts the live step.
 
-1. Open **Tasks → New task**. If a saved planning workflow is available, choose it and the destination repository, then click **Start draft**.
-2. Pick a harness and model, then describe the task. The conversation stays in Tasks. Reload its URL to resume the draft. The agent can inspect the repository and ask questions, but it does not edit the repository or file the issue.
-3. Click **Review issue draft**, edit the draft, then click **File issue**. Tasks opens the new issue without queueing implementation. For an issue you want to write yourself, choose **Write manually** on the workflow picker.
+Discussion is read-only unless you choose the writable mode in a standalone task workflow. In writable mode the agent can edit files in the workflow's checkout, but the workflow does not commit or publish those edits. Harness slash commands are still disabled. Describe the interview you want in **Agent instructions**.
+
+#### Start a standalone task
+
+Open **Tasks → New task**, select a repository and a saved Task workflow, then click **Start task**. Connect Start to the first step before launching. The task runs the connected Agent, Human and Terminal steps in the selected checkout. To isolate changes in a new Git worktree, enable **Create a separate worktree** on Start in the workflow editor. The **Execution profile** fields use the repository's harness, model, and effort by default. Override them before starting if needed. When choosing a different harness, leave model or effort blank to use that harness's defaults. A Discussion keeps the launch profile across replies.
+
+If the workflow declares a `TOPIC` input, the launch form shows it as an optional **Title**.
+Leave it blank to use the first six words of `DESCRIPTION`, if provided, or the workflow name.
+
+The **Run** tab shows the workflow steps, their outcomes and their output. Amagi does not create an issue.
+
+To file a tracker issue instead, select **File an issue instead** in the workflow picker. Filing alone does not run the workflow or prepare a workspace.
+
+#### Run a Codex Agent in Podman
+
+Create a standalone Task workflow with this order:
+
+1. **Prepare worktree** Atom.
+2. **Start network-enabled Podman container** Atom.
+3. One-shot **Agent**.
+4. **Stop Podman container** Atom.
+5. **Remove worktree** Atom.
+
+Use the built-in atoms without changing their commands. Leave **Create a separate worktree** off, since the first atom prepares the worktree. Connect the success outcomes in order and leave the last atom's output unwired. At launch, select **Codex** and the model you want, for example `gpt-6-luna`.
+
+Provide `REPO_PATH` for the selected repository, `WORKTREE_PATH` for a new absolute path beneath `repo.worktreeRoot`, and `WORKTREE_REF` for a local commit or ref. Set `SANDBOX_IMAGE` to a trusted local image with `/bin/sh`, `sleep`, and `codex` on `PATH`. `SANDBOX_NAME` labels the container. Amagi generates a unique container name for the run.
+
+Run Amagi with rootless Podman. On the Amagi host, as the user running Amagi, create a Podman secret from an API-key-only Codex `auth.json`. Set `CODEX_AUTH_FILE` in your shell to the absolute path of that file, then run:
+
+```bash
+podman secret create amagi-codex-auth "$CODEX_AUTH_FILE"
+```
+
+Use a dedicated key and only workflows and images you trust. Code inside the container can read the mounted credential. Do not put the credential in a workflow input. The Agent runs with the worktree mounted read-only and writes its native output to the task's **Run** tab. Amagi removes the container before removing the worktree, including if the Agent fails or the task is stopped.
 
 #### Run on ready Beads issues
 
@@ -486,7 +682,7 @@ To enable a trigger, send `PUT /api/workflows/triggers/{repo}` with `{"workflowI
 
 Use a routing label only if everyone who can apply it is trusted to queue work for that repository.
 
-Use **Tasks → New task → Write manually** to file and queue a Beads issue. Choose **File issue** to leave the issue unqueued or **File and queue** to apply the trigger label in the same Beads create. The worker starts the saved workflow once Beads marks the issue ready. Coding workflows still wait for plan approval before implementation.
+Use **Tasks → New task → File an issue instead** to file and queue a Beads issue. Choose **File issue** to leave the issue unqueued or **File and queue** to apply the trigger label in the same Beads create. The worker starts the saved workflow once Beads marks the issue ready. Coding workflows still wait for plan approval before implementation.
 
 If the workflow declares inputs on Start, **File and queue** asks for their values. **File issue** does not require or save them. Amagi stores the values as Beads metadata in the same create call as the routing label. Do not put secrets in workflow inputs.
 

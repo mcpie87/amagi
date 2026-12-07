@@ -1,23 +1,26 @@
+import { nodeWorkerChoices } from '@amagi/core/node-operator-api'
+import type { NodeAssignment } from '@amagi/core/run-service'
 import { usesIssueWorkflowFeatures } from '@amagi/core/workflow'
 import { Link } from '@tanstack/react-router'
 import { type FormEvent, useEffect, useId, useState } from 'react'
+import { apiBase } from '../api.ts'
+import { pollOk, usePoll } from '../hub-client.ts'
 import { useRunner } from '../store.tsx'
 import { getWorkflows, type SavedWorkflow } from '../workflows-api.ts'
-import {
-  newTaskWorkflow,
-  readWorkflow,
-  type WorkflowDraft,
-  WorkflowGraphEditor,
-} from './workflow-fields.tsx'
+import { readWorkflow, type WorkflowDraft, WorkflowGraphEditor } from './workflow-fields.tsx'
+import { newTaskWorkflow } from './workflow-templates.ts'
 
 const field = 'block w-full rounded border border-line-strong bg-sunken px-3 py-1 text-sm'
+const choiceId = ({ nodeId, workerId }: NodeAssignment) => `${nodeId}/${workerId}`
 
 export function TaskWorkflowForm({
   taskId,
+  repo,
   initialWorkflowId,
   onStarted,
 }: {
   taskId: string
+  repo: string
   initialWorkflowId?: string
   onStarted?: () => void
 }) {
@@ -26,19 +29,37 @@ export function TaskWorkflowForm({
   const [open, setOpen] = useState(initialWorkflowId !== undefined)
   const [workflowId, setWorkflowId] = useState(initialWorkflowId ?? '')
   const [draft, setDraft] = useState<WorkflowDraft>(newTaskWorkflow)
-  const [workflows, setWorkflows] = useState<SavedWorkflow[] | null>(null)
+  const [library, setLibrary] = useState<SavedWorkflow[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [kind, setKind] = useState('')
+  const [nodeSelection, setNodeSelection] = useState('')
   const [busy, setBusy] = useState(false)
   const [started, setStarted] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const harness = options?.harnesses.find((option) => option.kind === kind)?.kind
   const models = options?.models[kind] ?? []
   const efforts = options?.efforts[kind] ?? []
+  const workflows = library?.filter(({ category }) => category === 'task')
   const savedWorkflow = workflows?.find((workflow) => workflow.id === workflowId)
   const oneOff = workflowId === 'one-off'
   const issueWorkflow =
     savedWorkflow !== undefined && usesIssueWorkflowFeatures(savedWorkflow.workflow)
+  const nodePoll = usePoll(
+    open && savedWorkflow !== undefined
+      ? `${apiBase}/api/repos/${encodeURIComponent(repo)}/node-workers?workflowId=${encodeURIComponent(savedWorkflow.id)}`
+      : null,
+    4000,
+  )
+  const choices = pollOk(nodePoll)
+    ? (nodeWorkerChoices.safeParse(nodePoll.body).data?.choices ?? [])
+    : []
+  const selectedNode = choices.find((choice) => choiceId(choice) === nodeSelection)
+  const nodeProblem =
+    nodeSelection === ''
+      ? null
+      : selectedNode === undefined
+        ? 'The selected execution node is no longer available.'
+        : selectedNode.reason
 
   useEffect(() => {
     if (!open) return
@@ -47,11 +68,11 @@ export function TaskWorkflowForm({
     getWorkflows(request.signal)
       .then((list) => {
         if (request.signal.aborted) return
-        setWorkflows(list.filter(({ category }) => category === 'task'))
+        setLibrary(list)
       })
       .catch((error: unknown) => {
         if (!request.signal.aborted) {
-          setWorkflows(null)
+          setLibrary(null)
           setListError(error instanceof Error ? error.message : 'Could not load workflows.')
         }
       })
@@ -63,7 +84,11 @@ export function TaskWorkflowForm({
     if (busy || started) return
     const data = new FormData(event.currentTarget)
     let launch: Parameters<typeof start>[1]
-    if (issueWorkflow) {
+    if (nodeSelection !== '') {
+      if (savedWorkflow === undefined || selectedNode === undefined || nodeProblem !== null) return
+      const { nodeId, workerId } = selectedNode
+      launch = { workflowId: savedWorkflow.id, assignment: { nodeId, workerId } }
+    } else if (issueWorkflow) {
       launch = {
         workflowId: savedWorkflow.id,
         inputs: Object.fromEntries(
@@ -117,7 +142,10 @@ export function TaskWorkflowForm({
               <select
                 className={field}
                 value={savedWorkflow || oneOff ? workflowId : ''}
-                onChange={(event) => setWorkflowId(event.target.value)}
+                onChange={(event) => {
+                  setWorkflowId(event.target.value)
+                  setNodeSelection('')
+                }}
                 required
               >
                 <option value="">Select a workflow</option>
@@ -132,7 +160,7 @@ export function TaskWorkflowForm({
             <p className="text-sm text-fg-muted">
               {listError !== null
                 ? `Could not load saved workflows: ${listError} `
-                : workflows === null
+                : workflows === undefined
                   ? 'Loading saved workflows. '
                   : workflows.length === 0
                     ? 'No saved workflows. '
@@ -141,66 +169,122 @@ export function TaskWorkflowForm({
                 Manage workflows
               </Link>
             </p>
-            {issueWorkflow ? (
-              <div key={savedWorkflow.id} className="grid gap-3 sm:grid-cols-2">
-                {savedWorkflow.workflow.inputs?.map((name) => (
-                  <label key={name} className="text-sm">
-                    {name}
-                    <input name={name} className={field} maxLength={8192} />
-                  </label>
-                ))}
-              </div>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-3">
-                <label className="text-sm">
-                  Harness
+            {(choices.length > 0 || nodeSelection !== '') && (
+              <>
+                <label className="block text-sm">
+                  Execution location
                   <select
-                    required
                     className={field}
-                    value={kind}
-                    onChange={(event) => setKind(event.target.value)}
+                    value={nodeSelection}
+                    onChange={(event) => setNodeSelection(event.target.value)}
                   >
-                    <option value="">Select a harness</option>
-                    {options?.harnesses.map((option) => (
-                      <option key={option.kind} value={option.kind}>
-                        {option.name}
+                    <option value="">This controller (local)</option>
+                    {nodeSelection !== '' && selectedNode === undefined && (
+                      <option value={nodeSelection}>{nodeSelection} (unavailable)</option>
+                    )}
+                    {choices.map((choice) => (
+                      <option
+                        key={choiceId(choice)}
+                        value={choiceId(choice)}
+                        disabled={choice.reason !== null}
+                      >
+                        {choice.name} on {choice.nodeId}
+                        {choice.seat === null ? '' : ` (${choice.seat})`}
                       </option>
                     ))}
                   </select>
                 </label>
-                <label key={`model-${kind}`} className="text-sm">
-                  Model ID
-                  <input
-                    name="model"
-                    className={field}
-                    list={models.length === 0 ? undefined : `${formId}-models`}
-                    required
-                  />
-                  <datalist id={`${formId}-models`}>
-                    {models.map((model) => (
-                      <option key={model} value={model} />
-                    ))}
-                  </datalist>
-                </label>
-                <label key={`effort-${kind}`} className="text-sm">
-                  Effort (optional)
-                  <input
-                    name="effort"
-                    className={field}
-                    list={efforts.length === 0 ? undefined : `${formId}-efforts`}
-                  />
-                  <datalist id={`${formId}-efforts`}>
-                    {efforts.map((effort) => (
-                      <option key={effort} value={effort} />
-                    ))}
-                  </datalist>
-                </label>
-              </div>
+                {choices.some((choice) => choice.reason !== null) && (
+                  <details className="text-sm text-fg-muted">
+                    <summary className="cursor-pointer">Unavailable node Workers</summary>
+                    <ul>
+                      {choices
+                        .filter((choice) => choice.reason !== null)
+                        .map((choice) => (
+                          <li key={choiceId(choice)}>
+                            {choice.name} on {choice.nodeId}: {choice.reason}
+                          </li>
+                        ))}
+                    </ul>
+                  </details>
+                )}
+                {nodeProblem !== null && (
+                  <p role="status" className="text-sm text-red-ink">
+                    {nodeProblem}
+                  </p>
+                )}
+              </>
             )}
-            {oneOff && <WorkflowGraphEditor workflow={draft} onChange={setDraft} taskRunner />}
+            {nodeSelection === '' &&
+              (issueWorkflow ? (
+                <div key={savedWorkflow.id} className="grid gap-3 sm:grid-cols-2">
+                  {savedWorkflow.workflow.inputs?.map((name) => (
+                    <label key={name} className="text-sm">
+                      {name}
+                      <input name={name} className={field} maxLength={8192} />
+                    </label>
+                  ))}
+                </div>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="text-sm">
+                    Harness
+                    <select
+                      required
+                      className={field}
+                      value={kind}
+                      onChange={(event) => setKind(event.target.value)}
+                    >
+                      <option value="">Select a harness</option>
+                      {options?.harnesses.map((option) => (
+                        <option key={option.kind} value={option.kind}>
+                          {option.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label key={`model-${kind}`} className="text-sm">
+                    Model ID
+                    <input
+                      name="model"
+                      className={field}
+                      list={models.length === 0 ? undefined : `${formId}-models`}
+                      required
+                    />
+                    <datalist id={`${formId}-models`}>
+                      {models.map((model) => (
+                        <option key={model} value={model} />
+                      ))}
+                    </datalist>
+                  </label>
+                  <label key={`effort-${kind}`} className="text-sm">
+                    Effort (optional)
+                    <input
+                      name="effort"
+                      className={field}
+                      list={efforts.length === 0 ? undefined : `${formId}-efforts`}
+                    />
+                    <datalist id={`${formId}-efforts`}>
+                      {efforts.map((effort) => (
+                        <option key={effort} value={effort} />
+                      ))}
+                    </datalist>
+                  </label>
+                </div>
+              ))}
+            {oneOff && (
+              <WorkflowGraphEditor
+                workflow={draft}
+                library={library ?? undefined}
+                onChange={setDraft}
+                taskRunner
+              />
+            )}
             <button
               type="submit"
-              disabled={busy || started || (savedWorkflow === undefined && !oneOff)}
+              disabled={
+                busy || started || nodeProblem !== null || (savedWorkflow === undefined && !oneOff)
+              }
               className="rounded border border-line-strong bg-raised px-3 py-1 text-sm font-medium hover:bg-raised-strong disabled:opacity-50"
             >
               {busy ? 'Starting...' : 'Start task'}

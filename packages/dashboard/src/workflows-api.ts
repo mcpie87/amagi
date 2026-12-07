@@ -1,9 +1,16 @@
 import type { ExecResult } from '@amagi/core'
+import type { WorkflowLaunchOptions } from '@amagi/core/run-service'
 import type { TaskWorkflow } from '@amagi/core/workflow'
 import { apiBase } from './api.ts'
 
 export type WorkflowCategory = 'task' | 'chore'
-type WorkflowInput = { name: string; category: WorkflowCategory; workflow: TaskWorkflow }
+type WorkflowInput = {
+  name: string
+  description?: string | undefined
+  category: WorkflowCategory
+  atomCategory?: string | undefined
+  workflow: TaskWorkflow
+}
 export type SavedWorkflow = WorkflowInput & { id: string }
 
 const endpoint = `${apiBase}/api/workflows`
@@ -43,15 +50,17 @@ export async function runWorkflow(id: string, inputs: Record<string, string>): P
   return response.json()
 }
 
-export async function startTaskDraft(
+export async function startWorkflowTask(
   repo: string,
   workflowId: string,
+  inputs: Record<string, string>,
+  options: WorkflowLaunchOptions,
   signal?: AbortSignal,
 ): Promise<{ id: string }> {
-  const response = await fetch(`${apiBase}/api/repos/${encodeURIComponent(repo)}/chat/plan`, {
+  const response = await fetch(`${apiBase}/api/repos/${encodeURIComponent(repo)}/tasks`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ workflowId }),
+    body: JSON.stringify({ workflowId, inputs, ...options }),
     ...(signal === undefined ? {} : { signal }),
   })
   await checkResponse(response)

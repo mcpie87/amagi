@@ -17,9 +17,7 @@ import {
   reviewHistoryFor,
   reviewWaitingSeat,
   runHealth,
-  type StatusEntry,
   stateAtAttempt,
-  statusLog,
   taskEvents,
 } from '@amagi/core/view'
 import { Link, useParams, useSearch } from '@tanstack/react-router'
@@ -27,8 +25,7 @@ import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { AgentLogView } from '../AgentLogView.tsx'
 import { apiBase } from '../api.ts'
 import { Badge, DetailRow, PrStatusChip } from '../badges.tsx'
-import { useDateFormatPref } from '../date-format.ts'
-import { fmtDateTime, fmtRetryIn } from '../format.ts'
+import { fmtRetryIn } from '../format.ts'
 import { Markdown } from '../markdown.tsx'
 import { taskRoute } from '../routes.tsx'
 import { RunnerProvider, useDashboard, useReadyQueue, useRunner, useTaskState } from '../store.tsx'
@@ -51,6 +48,7 @@ import {
   ResolveConflictsButton,
   RetryNowButton,
   StopButton,
+  useDiscussionIntervention,
   WorkflowStepControls,
 } from './task-actions.tsx'
 import { TaskAttachments } from './task-attachments.tsx'
@@ -315,104 +313,6 @@ function CopyReportButton({
   )
 }
 
-const STATUS_CAUSE_LABEL: Record<StatusEntry['cause'], string | null> = {
-  claimed: 'claimed',
-  state: null,
-  reset: 'reset',
-  reclaimed: 'reclaimed',
-}
-
-function StatusLogView({ entries }: { entries: StatusEntry[] }) {
-  const dateFormat = useDateFormatPref()
-  if (entries.length === 0) {
-    return <p className="text-sm text-fg-faint">No state changes recorded yet.</p>
-  }
-  return (
-    <ol className="status-log divide-y divide-line rounded-lg border border-line bg-surface">
-      {entries.map((entry) => {
-        const cause = STATUS_CAUSE_LABEL[entry.cause]
-        const date = new Date(entry.ts)
-        return (
-          <li key={entry.seq}>
-            <div className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-sm">
-              <time
-                dateTime={date.toISOString()}
-                className="w-44 shrink-0 font-mono text-xs tabular-nums text-fg-muted"
-              >
-                {fmtDateTime(date, dateFormat)}
-              </time>
-              <Badge state={entry.to} />
-              {cause !== null && <span className="text-xs text-fg-faint">{cause}</span>}
-              {entry.from !== null && (
-                <span className="text-xs text-fg-faint">from {entry.from}</span>
-              )}
-              {entry.reason !== null && (
-                <span className="min-w-0 flex-1 truncate text-fg-muted" title={entry.reason}>
-                  {entry.reason}
-                </span>
-              )}
-              {entry.durationMs !== null && (
-                <span className="ml-auto shrink-0 text-xs tabular-nums text-fg-faint">
-                  {fmtDuration(entry.durationMs)}
-                </span>
-              )}
-            </div>
-            {entry.setup !== null && (
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pb-2 pl-12 pr-4 text-xs text-fg-muted">
-                <span className="text-fg-faint">{entry.runs.length > 0 ? '├' : '└'}</span>
-                <span className="font-medium text-fg">setup</span>
-                <code className="min-w-0 truncate" title={entry.setup.command}>
-                  {entry.setup.command}
-                </code>
-                <span
-                  className={entry.setup.exitCode ? 'tabular-nums text-red-ink' : 'tabular-nums'}
-                >
-                  {[
-                    entry.setup.durationMs === null ? null : fmtDuration(entry.setup.durationMs),
-                    entry.setup.exitCode === null ? 'running' : `exit ${entry.setup.exitCode}`,
-                  ]
-                    .filter((part): part is string => part !== null)
-                    .join(' · ')}
-                </span>
-              </div>
-            )}
-            {entry.runs.length > 0 && (
-              <ol className="space-y-1 pb-2 pl-12 pr-4">
-                {entry.runs.map((run, index) => {
-                  const model = run.model === null ? run.harness : `${run.harness}/${run.model}`
-                  const details = [
-                    run.durationMs === null ? null : fmtDuration(run.durationMs),
-                    run.exitCode === null ? null : `exit ${run.exitCode}`,
-                    `${fmtTokens(run.inputTokens)} in · ${fmtTokens(run.outputTokens)} out`,
-                    run.costUsd === null ? null : `$${run.costUsd.toFixed(2)}`,
-                  ].filter((part): part is string => part !== null)
-                  return (
-                    <li
-                      // biome-ignore lint/suspicious/noArrayIndexKey: runs can start in the same millisecond; the index disambiguates.
-                      key={`${run.startedAt}-${index}`}
-                      className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted"
-                    >
-                      <span className="text-fg-faint">
-                        {index === entry.runs.length - 1 ? '└' : '├'}
-                      </span>
-                      <span className="font-medium text-fg">{run.label}</span>
-                      <span>
-                        {model}
-                        {run.effort === null ? '' : ` · ${run.effort}`}
-                      </span>
-                      <span className="tabular-nums">{details.join(' · ')}</span>
-                    </li>
-                  )
-                })}
-              </ol>
-            )}
-          </li>
-        )
-      })}
-    </ol>
-  )
-}
-
 function ReviewHistoryView({ state, taskId }: { state: DashboardState; taskId: string }) {
   const history = reviewHistoryFor(state, taskId)
   if (history.skipped !== null && history.rounds.length === 0) {
@@ -500,13 +400,14 @@ const DETAIL_TABS: { key: DetailTab; label: string }[] = [
 ]
 
 /** The tracker issue behind a task, reloaded on `refresh`; `unsupported` for trackers without issue detail. */
-function useIssue(repo: string, id: string, refresh: number) {
+function useIssue(repo: string, id: string, refresh: number, standalone: boolean) {
   const [issue, setIssue] = useState<Issue | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [unsupported, setUnsupported] = useState(false)
 
   useEffect(() => {
     void refresh
+    if (standalone) return
     let active = true
     setError(null)
     setUnsupported(false)
@@ -522,7 +423,7 @@ function useIssue(repo: string, id: string, refresh: number) {
     return () => {
       active = false
     }
-  }, [repo, id, refresh])
+  }, [repo, id, refresh, standalone])
 
   return { issue: issue?.id === id ? issue : null, error, unsupported }
 }
@@ -582,9 +483,14 @@ function RepositoryTaskDetail({
     [past, liveState, id, attempt],
   )
   const task: ProjectedTask | undefined = state.tasks[id]
+  const standalone = task?.tracker === 'amagi'
   const questions = past ? [] : openQuestionsFor(state, id)
   const currentAgent = currentAgentFor(state, id)
   const runnerTask = past ? undefined : status?.tasks?.[id]
+  const activeStep = runnerTask?.activeStep
+  const activeDiscussion =
+    activeStep !== undefined && 'stepSeq' in activeStep ? activeStep : undefined
+  const discussionIntervention = useDiscussionIntervention(repo, id)
   const lifecycleEvent = taskEvents(state, id).findLast(
     (event) =>
       event.type === 'workflow.started' ||
@@ -610,7 +516,7 @@ function RepositoryTaskDetail({
   const [tab, setTab] = useState<DetailTab | null>(null)
   const [issueRefresh, setIssueRefresh] = useState(0)
   const [editing, setEditing] = useState(false)
-  const { issue, error: issueError, unsupported } = useIssue(repo, id, issueRefresh)
+  const { issue, error: issueError, unsupported } = useIssue(repo, id, issueRefresh, standalone)
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -675,7 +581,7 @@ function RepositoryTaskDetail({
         {waitingSeat !== null && (
           <span className="text-sm text-fg-muted">waiting for seat {waitingSeat}</span>
         )}
-        {task !== undefined && !past && (
+        {task !== undefined && !past && !standalone && (
           <>
             {task.prNumber === null && (
               <ReclaimButton repo={repo} taskId={task.id} state={task.state} />
@@ -707,6 +613,12 @@ function RepositoryTaskDetail({
       <p className="mt-1 text-sm text-fg-faint">
         {task === undefined ? id : <TaskReference task={task} repo={repo} />}
       </p>
+      {task?.executionNode != null && (
+        <p className="mt-1 text-sm text-fg-muted">
+          Execution node {task.executionNode.nodeId}, Worker {task.executionNode.workerId}, seat{' '}
+          {task.executionNode.seat}
+        </p>
+      )}
 
       {task !== undefined && (
         <AttemptSwitcher current={currentAttempt} viewing={attempt} onSelect={setViewAttempt} />
@@ -721,16 +633,17 @@ function RepositoryTaskDetail({
         <TaskWorkflowForm
           key={`${repo}:${id}:${attempt}:${lifecycleEvent?.seq ?? 0}`}
           taskId={id}
+          repo={repo}
           {...(taskWorkflow === undefined ? {} : { initialWorkflowId: taskWorkflow })}
           onStarted={() => setTab('run')}
         />
       )}
-      {!past && (
+      {!past && activeDiscussion === undefined && (
         <WorkflowStepControls
           key={`${repo}:${id}:${attempt}`}
           repo={repo}
           taskId={id}
-          step={runnerTask?.activeStep}
+          step={activeStep !== undefined && !('stepSeq' in activeStep) ? activeStep : undefined}
         />
       )}
 
@@ -763,20 +676,22 @@ function RepositoryTaskDetail({
 
       {task !== undefined && (
         <div className="detail-tabs mt-6 flex gap-1 border-b border-line">
-          {DETAIL_TABS.map((t) => (
-            <button
-              key={t.key}
-              type="button"
-              onClick={() => setTab(t.key)}
-              className={`rounded-t px-3 py-1.5 text-sm ${
-                activeTab === t.key
-                  ? 'border-b-2 border-accent text-fg-strong'
-                  : 'text-fg-muted hover:text-fg'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+          {DETAIL_TABS.filter(({ key }) => !standalone || key === 'run' || key === 'log').map(
+            (t) => (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setTab(t.key)}
+                className={`rounded-t px-3 py-1.5 text-sm ${
+                  activeTab === t.key
+                    ? 'border-b-2 border-accent text-fg-strong'
+                    : 'text-fg-muted hover:text-fg'
+                }`}
+              >
+                {t.label}
+              </button>
+            ),
+          )}
         </div>
       )}
 
@@ -826,15 +741,9 @@ function RepositoryTaskDetail({
         )}
 
         {activeTab === 'run' && task !== undefined && (
-          <>
-            <TaskWorkflowRun
-              key={`${repo}:${id}:${attempt}`}
-              repo={repo}
-              taskId={id}
-              events={workflowEvents}
-            />
+          <div className="@container space-y-4">
             {health.warnings.length > 0 && (
-              <div className="mb-4 rounded-lg border border-amber-edge bg-amber-soft px-4 py-3">
+              <div className="rounded-lg border border-amber-edge bg-amber-soft px-4 py-3">
                 <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-amber-ink">
                   Guard warnings
                 </h2>
@@ -848,65 +757,93 @@ function RepositoryTaskDetail({
                 </ul>
               </div>
             )}
-            <dl className="rounded-lg border border-line bg-surface px-4 py-3">
-              <DetailRow label="tracker" value={task.tracker} />
-              <DetailRow
-                label="agent"
-                value={
-                  currentAgent
-                    ? `${currentAgent.role}: ${currentAgent.harness}`
-                    : runnerTask?.harness
-                      ? `implement: ${runnerTask.harness}`
-                      : null
-                }
-              />
-              <DetailRow
-                label="model"
-                value={currentAgent?.model ?? runnerTask?.model ?? 'unknown'}
-              />
-              <DetailRow
-                label="effort"
-                value={currentAgent?.effort ?? runnerTask?.effort ?? 'unknown'}
-              />
-              <DetailRow label="usage" value={usage} />
-              <DetailRow
-                label="context"
-                value={
-                  health.contextTokens === null
-                    ? 'no usage reported yet'
-                    : health.contextWarnTokens === null
-                      ? fmtTokens(health.contextTokens)
-                      : `${fmtTokens(health.contextTokens)} / ${fmtTokens(health.contextWarnTokens)} warn · ${fmtTokens(health.contextMaxTokens ?? 0)} max`
-                }
-              />
-              <DetailRow
-                label="cost"
-                value={
-                  !health.costSeen
-                    ? 'not reported by harness'
-                    : health.maxCostUsd > 0
-                      ? `$${health.costUsd.toFixed(2)} / $${health.maxCostUsd.toFixed(2)}`
-                      : `$${health.costUsd.toFixed(2)}`
-                }
-              />
-              <DetailRow
-                label="elapsed"
-                value={
-                  health.maxRunMs === null
-                    ? fmtDuration(health.elapsedMs)
-                    : `${fmtDuration(health.elapsedMs)} / ${fmtDuration(health.maxRunMs)}`
-                }
-              />
-              <DetailRow label="worktree" value={task.worktree} />
-              <DetailRow label="session" value={task.sessionId} />
-              <DetailRow label="error" value={task.lastError} />
-            </dl>
-            <h2 className="mb-2 mt-6 text-sm font-semibold uppercase tracking-wide text-fg-muted">
-              State changes
-            </h2>
-            <StatusLogView entries={statusLog(state, id, past ? null : now)} />
+            <TaskWorkflowRun
+              key={`${repo}:${id}:${attempt}`}
+              repo={repo}
+              taskId={id}
+              events={workflowEvents}
+              activeDiscussion={activeDiscussion}
+              discussionIntervention={discussionIntervention}
+              details={
+                <section
+                  aria-label="Run details"
+                  className="min-w-0 rounded-lg border border-line bg-surface"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2.5">
+                    <h2 className="text-sm font-semibold">Run details</h2>
+                    <span className="text-xs text-fg-muted">Attempt {attempt}</span>
+                  </div>
+                  <dl className="grid grid-cols-2 divide-x divide-line border-b border-line">
+                    <div className="min-w-0 px-3 py-2">
+                      <dt className="text-xs text-fg-muted">Elapsed</dt>
+                      <dd className="text-sm font-medium wrap-anywhere tabular-nums">
+                        {fmtDuration(health.elapsedMs)}
+                        {health.maxRunMs === null ? '' : ` / ${fmtDuration(health.maxRunMs)}`}
+                      </dd>
+                    </div>
+                    <div className="min-w-0 px-3 py-2">
+                      <dt className="text-xs text-fg-muted">Usage</dt>
+                      <dd className="text-sm font-medium wrap-anywhere tabular-nums">{usage}</dd>
+                    </div>
+                  </dl>
+                  <dl className="px-3 py-2 text-sm [&_dt]:w-16">
+                    {!standalone && <DetailRow label="tracker" value={task.tracker} />}
+                    <DetailRow
+                      label="agent"
+                      value={
+                        currentAgent
+                          ? `${currentAgent.role}: ${currentAgent.harness}`
+                          : runnerTask?.harness
+                            ? `implement: ${runnerTask.harness}`
+                            : null
+                      }
+                    />
+                    <DetailRow
+                      label="model"
+                      value={currentAgent?.model ?? runnerTask?.model ?? 'unknown'}
+                    />
+                    <DetailRow
+                      label="effort"
+                      value={currentAgent?.effort ?? runnerTask?.effort ?? 'unknown'}
+                    />
+                    <DetailRow
+                      label="context"
+                      value={
+                        health.contextTokens === null
+                          ? 'no usage reported yet'
+                          : health.contextWarnTokens === null
+                            ? fmtTokens(health.contextTokens)
+                            : `${fmtTokens(health.contextTokens)} / ${fmtTokens(health.contextWarnTokens)} warn · ${fmtTokens(health.contextMaxTokens ?? 0)} max`
+                      }
+                    />
+                    <DetailRow
+                      label="cost"
+                      value={
+                        !health.costSeen
+                          ? 'not reported by harness'
+                          : health.maxCostUsd > 0
+                            ? `$${health.costUsd.toFixed(2)} / $${health.maxCostUsd.toFixed(2)}`
+                            : `$${health.costUsd.toFixed(2)}`
+                      }
+                    />
+                    <DetailRow label="error" value={task.lastError} />
+                  </dl>
+                  {(task.worktree !== null || task.sessionId !== null) && (
+                    <details className="border-t border-line px-3 py-2 text-sm">
+                      <summary className="cursor-pointer text-sky-ink">
+                        Worktree &amp; session
+                      </summary>
+                      <dl className="mt-1 [&_dt]:w-16">
+                        <DetailRow label="worktree" value={task.worktree} />
+                        <DetailRow label="session" value={task.sessionId} />
+                      </dl>
+                    </details>
+                  )}
+                </section>
+              }
+            />
             {chatAvailable && <ChatPanel repo={repo} taskId={task.id} />}
-          </>
+          </div>
         )}
 
         {activeTab === 'review' && task !== undefined && (

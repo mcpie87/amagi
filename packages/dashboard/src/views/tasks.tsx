@@ -174,7 +174,7 @@ function TaskRow({
   live: boolean
   onOpen: () => void
 }) {
-  const { issue, task, stage, repo, runner } = card
+  const { id, title, priority, task, stage, repo, runner } = card
   const review = task === null ? null : reviewBadge(task)
   const worker = [runner?.workerName, runner?.seat]
     .filter((part): part is string => Boolean(part))
@@ -220,7 +220,7 @@ function TaskRow({
           <span
             className={`min-w-0 flex-1 truncate ${active ? 'font-semibold text-fg-strong' : 'font-medium'}`}
           >
-            {issue.title}
+            {title}
           </span>
           {task !== null && (
             <span className="shrink-0 text-xs tabular-nums text-fg-faint">
@@ -230,8 +230,8 @@ function TaskRow({
         </span>
         <span className="mt-0.5 flex items-center gap-2 pl-4 text-xs text-fg-faint">
           <span className="max-w-[40%] truncate text-fg-muted">{repo.name}</span>
-          <span className="shrink-0">{issue.id}</span>
-          {issue.priority !== null && <span className="shrink-0">P{issue.priority}</span>}
+          {task?.tracker !== 'amagi' && <span className="shrink-0">{id}</span>}
+          {priority !== null && <span className="shrink-0">P{priority}</span>}
           {card.epicTitle !== null && <span className="min-w-0 truncate">{card.epicTitle}</span>}
           {task !== null && (
             <span className="ml-auto shrink-0">
@@ -244,7 +244,7 @@ function TaskRow({
         )}
         {live && stage === 'Running' && task !== null && (
           <span className="block pl-4">
-            <LiveActivity repo={repo.key} taskId={issue.id} attempt={task.attempt} />
+            <LiveActivity repo={repo.key} taskId={id} attempt={task.attempt} />
           </span>
         )}
       </button>
@@ -380,11 +380,10 @@ function TaskList() {
     (card) =>
       (epicFilter === undefined || card.epicId === epicFilter) &&
       (needle === '' ||
-        card.issue.title.toLowerCase().includes(needle) ||
-        card.issue.id.toLowerCase().includes(needle)),
+        card.title.toLowerCase().includes(needle) ||
+        card.id.toLowerCase().includes(needle)),
   )
-  const byPriority = (a: BoardCard, b: BoardCard) =>
-    (a.issue.priority ?? 5) - (b.issue.priority ?? 5)
+  const byPriority = (a: BoardCard, b: BoardCard) => (a.priority ?? 5) - (b.priority ?? 5)
   const byRecent = (a: BoardCard, b: BoardCard) =>
     (b.task?.updatedAt ?? 0) - (a.task?.updatedAt ?? 0)
 
@@ -532,12 +531,12 @@ function TaskList() {
                     <ul className="divide-y divide-line">
                       {listed.map((card) => (
                         <TaskRow
-                          key={`${card.repo.key}/${card.issue.id}`}
+                          key={`${card.repo.key}/${card.id}`}
                           card={card}
                           now={now}
-                          active={card.issue.id === openId && card.repo.key === routeRepo}
+                          active={card.id === openId && card.repo.key === routeRepo}
                           live={card.repo.key === selected}
-                          onOpen={() => openTask(card.repo.key, card.issue.id)}
+                          onOpen={() => openTask(card.repo.key, card.id)}
                         />
                       ))}
                       {stage === 'Done' && inStage.length > DONE_RECENT && (

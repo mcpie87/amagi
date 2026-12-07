@@ -1,5 +1,5 @@
 import type { ExecResult } from '@amagi/core'
-import { directWorkflowSteps, workflowDemoStep } from '@amagi/core/workflow'
+import { directWorkflowSteps, workflowAtom, workflowDemoStep } from '@amagi/core/workflow'
 import { Link, useBlocker, useNavigate, useSearch } from '@tanstack/react-router'
 import { CircleCheck, Pencil, Plus, Trash2 } from 'lucide-react'
 
@@ -17,12 +17,18 @@ import {
 } from '../workflows-api.ts'
 import { input, secondary } from './settings-ui.tsx'
 import {
-  newTaskWorkflow,
   readWorkflow,
   type WorkflowDraft,
   WorkflowGraphEditor,
   workflowCounts,
 } from './workflow-fields.tsx'
+import {
+  atomCatalog,
+  atomOrigins,
+  builtInAtoms,
+  newLibraryWorkflow,
+  stepId,
+} from './workflow-templates.ts'
 
 const discardChanges = {
   title: 'Discard unsaved workflow changes?',
@@ -38,37 +44,48 @@ const countColumns = [
   ['terminal', 'Terminal'],
   ['agent', 'Agent'],
   ['human', 'Human'],
+  ['workflow', 'Workflow'],
+  ['atom', 'Atom'],
   ['maxSteps', 'Max steps'],
 ] as const
-const newLibraryWorkflow: WorkflowDraft = {
-  ...newTaskWorkflow,
-  graph: { positions: newTaskWorkflow.graph.positions, routes: {}, customOnly: true },
-}
 
 export function validateWorkflowSearch(search: Record<string, unknown>): {
-  tab?: 'editor'
+  tab?: 'editor' | 'atoms'
   workflow?: string
 } {
+  if (search.tab === 'atoms') {
+    return typeof search.workflow === 'string'
+      ? { tab: 'atoms', workflow: search.workflow }
+      : { tab: 'atoms' }
+  }
   if (typeof search.workflow === 'string') return { tab: 'editor', workflow: search.workflow }
   return search.tab === 'editor' ? { tab: 'editor' } : {}
 }
 
 export function WorkflowsView() {
   const runForm = useId()
+  const atomCategoryList = useId()
   const navigate = useNavigate()
   const { confirm } = useAlertDialog()
   const { tab, workflow: linkedId } = useSearch({ strict: false })
   const editing = tab === 'editor'
+  const atoms = tab === 'atoms'
   const { repos, selected: selectedRepo } = useDashboard()
   const [actionRepo, setActionRepo] = useState<string>()
   const [demoTaskId, setDemoTaskId] = useState('')
   const [workflows, setWorkflows] = useState<SavedWorkflow[] | null>(null)
   const [checked, setChecked] = useState(new Set<string>())
   const [selectedId, setSelectedId] = useState<string>()
+  const [editorTab, setEditorTab] = useState(tab)
   const [editorVersion, setEditorVersion] = useState(0)
   const [loadAttempt, setLoadAttempt] = useState(0)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
   const [category, setCategory] = useState<SavedWorkflow['category']>('task')
+  const [atomCategory, setAtomCategory] = useState('')
+  const [atomSearch, setAtomSearch] = useState('')
+  const [atomSource, setAtomSource] = useState('')
   const [draft, setDraft] = useState<WorkflowDraft>(newLibraryWorkflow)
   const [busy, setBusy] = useState(false)
   const [running, setRunning] = useState(false)
@@ -79,12 +96,22 @@ export function WorkflowsView() {
     output?: ExecResult
     error?: string
   }>()
+  const savedAtoms = atoms
+    ? workflows?.filter(({ workflow }) => workflowAtom(workflow.graph))
+    : undefined
+  const catalog = atoms ? atomCatalog(savedAtoms ?? [], atomSource, atomSearch) : null
   const selected = workflows?.find((workflow) => workflow.id === selectedId)
-  const linked = workflows?.find((workflow) => workflow.id === linkedId)
+  const template = atoms ? builtInAtoms.find(({ id }) => id === linkedId) : undefined
+  const linked =
+    template ?? (atoms ? savedAtoms : workflows)?.find((workflow) => workflow.id === linkedId)
+  const original = selected ?? builtInAtoms.find(({ id }) => id === selectedId)
+  const atomStep = draft.graph.steps?.[0]
   const dirty =
-    name !== (selected?.name ?? '') ||
-    category !== (selected?.category ?? 'task') ||
-    draft !== (selected?.workflow ?? newLibraryWorkflow)
+    name !== (original?.name ?? '') ||
+    description !== (original?.description ?? '') ||
+    category !== (original?.category ?? 'task') ||
+    atomCategory !== (original?.atomCategory ?? '') ||
+    draft !== (original?.workflow ?? newLibraryWorkflow)
   const canRun =
     selected !== undefined && directWorkflowSteps(selected.workflow.graph) !== undefined
   const canDemo = selected !== undefined && workflowDemoStep(selected.workflow.graph) !== undefined
@@ -116,7 +143,7 @@ export function WorkflowsView() {
       })
       .catch((cause: unknown) => {
         if (!controller.signal.aborted) {
-          setError(cause instanceof Error ? cause.message : 'Could not load workflows.')
+          setLoadError(cause instanceof Error ? cause.message : 'Could not load workflows.')
         }
       })
     return () => controller.abort()
@@ -132,7 +159,9 @@ export function WorkflowsView() {
 
   const select = (entry?: SavedWorkflow) => {
     setName(entry?.name ?? '')
+    setDescription(entry?.description ?? '')
     setCategory(entry?.category ?? 'task')
+    setAtomCategory(entry?.atomCategory ?? '')
     setDraft(entry?.workflow ?? newLibraryWorkflow)
     setSelectedId(entry?.id)
     setDemoTaskId('')
@@ -141,18 +170,19 @@ export function WorkflowsView() {
     edit()
   }
 
-  const syncSelection = useEffectEvent((entry: SavedWorkflow | undefined, editing: boolean) => {
-    if (entry?.id !== selectedId || (!editing && dirty)) select(entry)
+  const syncSelection = useEffectEvent((entry: SavedWorkflow | undefined, nextTab: typeof tab) => {
+    if (entry?.id !== selectedId || (nextTab !== editorTab && dirty)) select(entry)
+    setEditorTab(nextTab)
   })
 
   useEffect(() => {
-    syncSelection(linked, editing)
-  }, [linked, editing])
+    syncSelection(linked, tab)
+  }, [linked, tab])
 
   const setWorkflowInUrl = (id: string | undefined, replace = false) =>
     navigate({
       to: '.',
-      search: { tab: 'editor', workflow: id },
+      search: { tab: atoms ? 'atoms' : 'editor', workflow: id },
       replace,
       ignoreBlocker: replace,
     })
@@ -176,7 +206,11 @@ export function WorkflowsView() {
     setStatus(null)
     const trimmedName = name.trim()
     if (!trimmedName) {
-      setError('Enter a workflow name.')
+      setError(atoms ? 'Enter an atom name.' : 'Enter a workflow name.')
+      return
+    }
+    if (atoms && !workflowAtom(draft.graph)) {
+      setError('Enter an atom command.')
       return
     }
     const result = readWorkflow(draft)
@@ -188,8 +222,14 @@ export function WorkflowsView() {
     setBusy(true)
     try {
       const saved = await saveWorkflow(
-        { name: trimmedName, category, workflow: result.workflow },
-        selectedId,
+        {
+          name: trimmedName,
+          description: description.trim() || undefined,
+          category: atoms && selected === undefined ? 'chore' : category,
+          atomCategory: atoms ? atomCategory.trim() || undefined : selected?.atomCategory,
+          workflow: result.workflow,
+        },
+        selected?.id,
       )
       setWorkflows(
         selected === undefined
@@ -198,8 +238,13 @@ export function WorkflowsView() {
       )
       setSelectedId(saved.id)
       setName((current) => (current === name ? saved.name : current))
+      setDescription((current) => (current === description ? (saved.description ?? '') : current))
       setCategory((current) => (current === category ? saved.category : current))
+      setAtomCategory((current) =>
+        current === atomCategory ? (saved.atomCategory ?? '') : current,
+      )
       setDraft((current) => (current === draft ? saved.workflow : current))
+      if (atoms && selected === undefined && atomSource === 'Built-in') setAtomSource('')
       if (saved.id !== linkedId) await setWorkflowInUrl(saved.id, true)
       setStatus({ message: `Saved ${saved.name}.`, exiting: false })
     } catch (cause) {
@@ -278,7 +323,9 @@ export function WorkflowsView() {
       if (selected !== undefined && removed.has(selected.id)) {
         setSelectedId(undefined)
         setName((current) => (current === name ? '' : current))
+        setDescription((current) => (current === description ? '' : current))
         setCategory('task')
+        setAtomCategory('')
         setDraft((current) => (current === draft ? newLibraryWorkflow : current))
         setEditorVersion((version) => version + 1)
         await setWorkflowInUrl(undefined, true)
@@ -300,7 +347,7 @@ export function WorkflowsView() {
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <nav
         aria-label="Workflow views"
-        className="flex shrink-0 items-center gap-2 border-b border-line pr-3 pl-14 md:pl-3"
+        className="flex shrink-0 flex-wrap items-center gap-x-2 border-b border-line pr-3 pl-14 md:pl-3"
       >
         <Link
           to="."
@@ -314,7 +361,7 @@ export function WorkflowsView() {
         </Link>
         <Link
           to="."
-          search={{ tab: 'editor', workflow: linkedId }}
+          search={{ tab: 'editor', workflow: template ? undefined : linkedId }}
           activeOptions={{ exact: true }}
           className={tabClass}
           activeProps={activeTab}
@@ -322,13 +369,23 @@ export function WorkflowsView() {
         >
           Workflow editor
         </Link>
+        <Link
+          to="."
+          search={{ tab: 'atoms', workflow: atoms ? linkedId : undefined }}
+          activeOptions={{ exact: true }}
+          className={tabClass}
+          activeProps={activeTab}
+          inactiveProps={inactiveTab}
+        >
+          Atoms
+        </Link>
       </nav>
-      {(error !== null || (editing && runError !== undefined)) && (
+      {(loadError !== null || error !== null || (editing && runError !== undefined)) && (
         <p
           role="alert"
           className="shrink-0 py-1 pr-4 pl-14 text-sm whitespace-pre-line text-red-ink md:pl-4"
         >
-          {error ?? runError}
+          {loadError ?? error ?? runError}
         </p>
       )}
       {editing && runStatus !== undefined && (
@@ -368,8 +425,219 @@ export function WorkflowsView() {
           )}
         </form>
       )}
-      {workflows === null ? (
-        error === null ? (
+      {catalog !== null ? (
+        <section
+          aria-labelledby="workflow-atoms"
+          className="grid min-h-0 flex-1 content-start items-start gap-4 overflow-auto px-4 py-5 sm:px-6 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]"
+        >
+          <header className="flex flex-wrap items-start justify-between gap-3 md:col-span-2">
+            <div>
+              <h1 id="workflow-atoms" className="text-lg font-semibold text-fg-strong">
+                Workflow atoms
+              </h1>
+              <p className="mt-1 text-sm text-fg-muted">
+                An atom is one shell command. Save a built-in template as an atom to reuse it from a
+                Workflow step. Saving does not run the command.
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || workflows === null}
+              onClick={() => void switchWorkflow()}
+            >
+              <Plus aria-hidden />
+              New blank atom
+            </Button>
+          </header>
+          <div className="flex flex-wrap gap-2 md:col-span-2">
+            <input
+              type="search"
+              className={`${input} min-w-0 flex-[1_1_12rem]`}
+              aria-label="Search atoms"
+              placeholder="Search atoms by name or purpose"
+              value={atomSearch}
+              onChange={(event) => setAtomSearch(event.target.value)}
+            />
+            <label>
+              <span className="sr-only">Atom source</span>
+              <select
+                className={input}
+                value={atomSource}
+                onChange={(event) => setAtomSource(event.target.value)}
+              >
+                <option value="">All sources</option>
+                {atomOrigins.map((origin) => (
+                  <option key={origin}>{origin}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <nav aria-label="Atom library" className="grid min-w-0 gap-3">
+            {catalog.groups.map(({ heading, entries }) => (
+              <section
+                key={heading}
+                aria-label={heading}
+                className="overflow-hidden rounded-lg border border-line-strong bg-surface"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-line bg-sunken px-4 py-2">
+                  <h2 className="text-sm font-medium wrap-anywhere text-fg-strong">{heading}</h2>
+                  <span className="text-xs text-fg-muted tabular-nums">{entries.length}</span>
+                </div>
+                <ul className="divide-y divide-line">
+                  {entries.map(({ atom: { id, name, description }, origin }) => (
+                    <li key={id}>
+                      <Link
+                        to="."
+                        search={{ tab: 'atoms', workflow: id }}
+                        activeOptions={{ exact: true }}
+                        activeProps={{ 'aria-current': 'true', className: 'bg-raised-strong' }}
+                        className="block px-4 py-3 text-sm wrap-anywhere text-fg-strong hover:underline"
+                      >
+                        <span className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+                          <span className="min-w-0 font-medium">{name}</span>
+                          <span
+                            className={`rounded border px-1.5 text-xs ${
+                              origin === 'Saved'
+                                ? 'border-emerald-edge text-emerald-ink'
+                                : 'border-line-strong text-fg-muted'
+                            }`}
+                          >
+                            {origin}
+                          </span>
+                        </span>
+                        {description && (
+                          <span className="mt-1 block text-xs whitespace-pre-line text-fg-muted">
+                            {description}
+                          </span>
+                        )}
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
+            {workflows === null && loadError === null && atomSource !== 'Built-in' && (
+              <p role="status" className="text-sm text-fg-muted">
+                Loading atoms...
+              </p>
+            )}
+            {catalog.groups.length === 0 && (workflows !== null || atomSource === 'Built-in') && (
+              <p className="rounded-lg border border-dashed border-line p-4 text-sm text-fg-muted">
+                No atoms match this view.
+              </p>
+            )}
+          </nav>
+          {(workflows !== null || template !== undefined) && (
+            <div className="min-w-0 rounded-lg border border-line-strong bg-surface p-4">
+              <h2 className="mb-2 text-sm font-medium text-fg-strong">Atom editor</h2>
+              {linkedId !== undefined && linked === undefined ? (
+                <p className="text-sm text-fg-muted">Atom not found.</p>
+              ) : (
+                <form onSubmit={(event) => void save(event)}>
+                  <fieldset disabled={busy} className="space-y-3">
+                    <label className="block text-sm">
+                      Atom name
+                      <input
+                        className={input}
+                        value={name}
+                        onChange={(event) => {
+                          setName(event.target.value)
+                          edit()
+                        }}
+                        maxLength={100}
+                        required
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      Atom category (optional)
+                      <input
+                        className={input}
+                        list={atomCategoryList}
+                        maxLength={40}
+                        placeholder="Uncategorized"
+                        value={atomCategory}
+                        onChange={(event) => {
+                          setAtomCategory(event.target.value)
+                          edit()
+                        }}
+                      />
+                    </label>
+                    <datalist id={atomCategoryList}>
+                      {catalog.categories.map((category) => (
+                        <option key={category} value={category} />
+                      ))}
+                    </datalist>
+                    <label className="block text-sm">
+                      Description (optional)
+                      <textarea
+                        className={input}
+                        rows={2}
+                        maxLength={500}
+                        value={description}
+                        onChange={(event) => {
+                          setDescription(event.target.value)
+                          edit()
+                        }}
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      Shell command
+                      <textarea
+                        className={`${input} font-mono`}
+                        rows={4}
+                        value={atomStep?.command ?? ''}
+                        onChange={(event) => {
+                          const step = {
+                            ...(atomStep ?? {
+                              id: stepId(),
+                              kind: 'terminal' as const,
+                              title: 'Terminal #1',
+                              prompt: '',
+                              position: draft.graph.positions.plan,
+                            }),
+                            command: event.target.value,
+                          }
+                          setDraft({
+                            ...draft,
+                            graph: {
+                              ...draft.graph,
+                              routes: { ...draft.graph.routes, start: step.id },
+                              steps: [step],
+                            },
+                          })
+                          edit()
+                        }}
+                        required
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      Required inputs (one name per line)
+                      <textarea
+                        className={`${input} font-mono`}
+                        rows={3}
+                        value={draft.inputs?.join('\n') ?? ''}
+                        onChange={(event) => {
+                          setDraft({ ...draft, inputs: event.target.value.split('\n') })
+                          edit()
+                        }}
+                      />
+                    </label>
+                    <Button type="submit" size="sm" disabled={workflows === null}>
+                      {template
+                        ? 'Save as atom'
+                        : linked === undefined
+                          ? 'Save atom'
+                          : 'Save changes'}
+                    </Button>
+                  </fieldset>
+                </form>
+              )}
+            </div>
+          )}
+        </section>
+      ) : workflows === null ? (
+        loadError === null ? (
           <p role="status" className="py-4 pr-4 pl-14 text-sm text-fg-muted md:pl-4">
             Loading workflows...
           </p>
@@ -379,7 +647,7 @@ export function WorkflowsView() {
               type="button"
               className={secondary}
               onClick={() => {
-                setError(null)
+                setLoadError(null)
                 setLoadAttempt((attempt) => attempt + 1)
               }}
             >
@@ -678,12 +946,14 @@ export function WorkflowsView() {
             <WorkflowGraphEditor
               key={editorVersion}
               workflow={draft}
-              library={workflows.filter(({ id }) => id !== selectedId)}
+              library={workflows}
+              workflowId={selectedId}
               onChange={(workflow) => {
                 setDraft(workflow)
                 edit()
               }}
               workspace
+              standaloneLaunch={category === 'task'}
             >
               {output !== undefined && (
                 <div className="text-sm" aria-live="polite">

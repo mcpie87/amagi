@@ -1,29 +1,34 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import * as z from 'zod'
-import {
-  materializeAttachments,
-  snapshotDeclaredAttachments,
-  worktreeAttachments,
-} from './attachments.ts'
-import { checkWorktreeTooling } from './check-tooling.ts'
+import { snapshotDeclaredAttachments } from './attachments.ts'
 import { stageAndCommit } from './commit.ts'
 import { activeReviewerConfig, type Config, reviewerHarnessConfig } from './config.ts'
 import { type ClaimWorker, claimEligible } from './difficulty.ts'
 import { isForgeAuthError } from './drivers/forge-api.ts'
-import { forgeToken, gitTokenConfig } from './drivers/forge-cred.ts'
 import { sandboxProjectCommand } from './drivers/harness/sandbox.ts'
-import { amagiLabels, type CreatePrOptions, makePrDriver, type PrDriver } from './drivers/pr.ts'
+import {
+  amagiLabels,
+  type CreatePrOptions,
+  makePrDriver,
+  type PrDriver,
+  type PullRequest,
+} from './drivers/pr.ts'
 import { PROPOSED_LABEL } from './drivers/tracker/beads.ts'
-import type { AgentProcess, Harness, Tracker, TrackerTask } from './drivers/types.ts'
+import type {
+  AgentProcess,
+  AgentStartOptions,
+  Harness,
+  Tracker,
+  TrackerTask,
+} from './drivers/types.ts'
 import { errMsg } from './errors.ts'
 import {
   type AgentEvent,
   type AgentRole,
-  type CheckResult,
   currentAttemptEvents,
   type EventBody,
+  type ExecutionNode,
   Finding,
   FindingReply,
   findingSeverityAtOrAbove,
@@ -34,9 +39,9 @@ import {
   SuggestedPriority,
   type TaskState,
 } from './events.ts'
-import { exec as defaultExec, type Exec, execOk } from './exec.ts'
+import { exec as defaultExec, type Exec } from './exec.ts'
 import { harnessStartOpts, makeHarness } from './factory.ts'
-import { headReflog, headReflogEntriesSince } from './git-bypass.ts'
+import { headReflogEntriesSince } from './git-bypass.ts'
 import { rejectedGitLogPath, runStateDir } from './paths.ts'
 import {
   changesSinceBase,
@@ -70,6 +75,7 @@ import {
   whyNoChangesPrompt,
   withRestartHandoff,
 } from './prompt.ts'
+import { NodeExecutionLostError } from './remote-task-workspace.ts'
 import {
   backoffDelayMs,
   isMissingSession,
@@ -83,6 +89,20 @@ import { acquireSeat, SeatAcquireAbortedError } from './seat-lock.ts'
 import { startServices } from './services.ts'
 import type { ProjectedTask, Store } from './store/store.ts'
 import {
+  LocalTaskWorkspace,
+  MAX_WORKSPACE_DELTA_BYTES,
+  type NodeTaskWorkspace,
+  nodeWorkflowRejection,
+  nodeWorkspaceAttachments,
+  type PreparedLocalTaskWorkspace,
+  prepareLocalTaskWorkspace,
+  TASK_SCRATCH_DIR,
+  type TaskWorkspace,
+  type TaskWorkspaceBackend,
+  type WorkspaceAgentRequest,
+  type WorkspaceDelta,
+} from './task-workspace.ts'
+import {
   acquireUsageProbe,
   clearUsageHold,
   readUsageHold,
@@ -91,25 +111,30 @@ import {
 } from './usage-hold.ts'
 import { parseVerdict, type Verdict, withVerdictLine } from './verdict.ts'
 import {
+  expandWorkflowGraph,
   isWorkflowPark,
   type TaskWorkflow,
   WORKFLOW_HUMAN_QUESTION_PREFIX,
   WORKFLOW_PLAN_QUESTION_PREFIX,
   type WorkflowAgentStep,
   type WorkflowCustomRoute,
+  type WorkflowCustomStep,
   type WorkflowIntervention,
   type WorkflowNode,
   type WorkflowRoute,
+  workflowNodeKinds,
   workflowRouteDefault,
   workflowRouteTarget,
 } from './workflow.ts'
+import { managedCodexWorkflow, WorkflowCodexSandbox } from './workflow-codex-sandbox.ts'
+import { WorkflowSandbox } from './workflow-sandbox.ts'
 import {
-  applyRepoIdentity,
-  createWorktree,
-  excludeFromGit,
-  type WorktreeSpec,
-  worktreeDirName,
-} from './worktree.ts'
+  prepareWorktreeCommand,
+  removeWorktreeCommand,
+  startNetworkSandboxCommand,
+  stopSandboxCommand,
+} from './workflow-sandbox-atoms.ts'
+import { branchName, type WorktreeSpec } from './worktree.ts'
 import type { WorktreePool } from './worktree-pool.ts'
 
 export type RunnerDeps = {
@@ -139,9 +164,50 @@ export type RunnerDeps = {
   /** Fleet worker `runOnce` claims for, so its difficulty levels gate the claim. */
   worker?: ClaimWorker | undefined
   worktreePool?: WorktreePool | undefined
+  nodeWorkspace?: {
+    nodeId: string
+    baseCommit: string
+    backend: TaskWorkspaceBackend
+    /** Assignment identity recorded on `task.claimed`, so the dashboard names the seat. */
+    executionNode?: ExecutionNode
+    /** Repository key the node is assigned to, for launch-side rejection messages. */
+    repoKey?: string
+    /**
+     * Throws `NodeExecutionLostError` when the lease to the node is no longer
+     * live. The runner calls it before every await or outward action.
+     */
+    assertLive?: () => void
+    /**
+     * Validate and import this attempt's delta into a fresh controller-owned
+     * publish worktree. `exec` and `release` are optional: without them the
+     * runner uses its own exec and leaves cleanup to the caller.
+     */
+    materializeForPublish(
+      delta: WorkspaceDelta,
+      input: { taskId: string; branch: string; signal: AbortSignal },
+    ): Promise<WorktreeSpec & { exec?: Exec; release?: () => Promise<void> }>
+    /**
+     * Push the prepared publish worktree and open the MR, reconciling an
+     * uncertain result by branch so a retried boundary cannot open two MRs.
+     */
+    publish?: (
+      forge: PrDriver,
+      opts: CreatePrOptions,
+      exec: Exec,
+      assertLive: () => void,
+    ) => Promise<PullRequest>
+  }
   workflow?: TaskWorkflow
   workflowName?: string | undefined
+  holdDiscussionSeat?: (held: boolean) => boolean
   approvePlan?: (proposal: string, signal: AbortSignal) => Promise<boolean>
+}
+
+export type WorkflowTask = {
+  id: string
+  title: string
+  inputs: Record<string, string>
+  steps: Pick<WorkflowCustomStep, 'id' | 'title' | 'kind'>[]
 }
 
 export type RunOnceResult = {
@@ -160,19 +226,34 @@ type AgentRun = {
   effort: string | null
 }
 
-type RunnerAgentOptions = Parameters<Harness['start']>[0] & {
+type RunnerAgentOptions = Omit<AgentStartOptions, 'cwd' | 'env' | 'outputSchema'> & {
+  workspace: TaskWorkspace
+  outputSchema?: object
   customStep?: true
+  oneShotSandbox?: true
 }
+
+type RunningAgent = Omit<AgentProcess, 'pid'> & { readonly pid?: number }
 
 type ActiveWorkflowAgent = {
   id: string
   phase: string
-  process: AgentProcess
+  process: RunningAgent
   exited: boolean
+  oneShotSandbox?: true
   stop: Promise<void> | null
   pauseRequested: boolean
   quiesced: boolean
   guidance: string | null
+}
+
+type DiscussionRequest = Extract<WorkflowIntervention, { action: 'reply' | 'finishDiscussion' }>
+type ActiveDiscussion = {
+  id: string
+  phase: string
+  stepSeq: number
+  waiting: false | 'waitingForOpening' | 'waitingForReply'
+  request: DiscussionRequest | null
 }
 
 /** Merge a newer run into the accumulated state, keeping the earlier value where the newer run is null. */
@@ -195,9 +276,6 @@ function mergeFixRun(prev: AgentRun, next: AgentRun): AgentRun {
   if (withAgentSections('', next.summary) !== null) return merged
   return { ...merged, summary: prev.summary ?? merged.summary }
 }
-
-/** Worktree dir for agent-to-runner hand-off files; excluded from git, removed before commit. */
-const SCRATCH_DIR = '.amagi-tmp'
 
 /** How often the parked runner re-checks the store for an answer. */
 const PARK_POLL_MS = 100
@@ -423,22 +501,25 @@ export class Lease {
   private lost = false
 
   constructor(
-    private readonly tracker: Tracker,
+    private readonly tracker: Tracker | null,
     private readonly store: Store,
     private readonly taskId: string,
     private readonly heartbeatMs?: number,
   ) {}
 
   start(): void {
-    const period = this.heartbeatMs ?? Math.max(30_000, Math.floor(this.tracker.leaseTtlMs / 3))
-    this.timer = setInterval(() => {
-      this.tracker.heartbeat(this.taskId).then(
-        (alive) => {
-          if (!alive) this.lost = true
-        },
-        (err) => console.warn(`lease heartbeat failed for ${this.taskId}: ${String(err)}`),
-      )
-    }, period)
+    const tracker = this.tracker
+    if (tracker !== null) {
+      const period = this.heartbeatMs ?? Math.max(30_000, Math.floor(tracker.leaseTtlMs / 3))
+      this.timer = setInterval(() => {
+        tracker.heartbeat(this.taskId).then(
+          (alive) => {
+            if (!alive) this.lost = true
+          },
+          (err) => console.warn(`lease heartbeat failed for ${this.taskId}: ${String(err)}`),
+        )
+      }, period)
+    }
     this.heartbeatTimer = setInterval(() => {
       this.store.heartbeat(this.taskId)
     }, WORKER_HEARTBEAT_MS)
@@ -480,8 +561,9 @@ export class Runner {
   private cancelled = false
   private retryNowRequested = false
   private readonly checksAbort = new AbortController()
-  private currentProcess: AgentProcess | null = null
+  private currentProcess: RunningAgent | null = null
   private workflowAgent: ActiveWorkflowAgent | null = null
+  private discussion: ActiveDiscussion | null = null
   private workflowLease: Lease | null = null
   private workflowRunSeq: number | null = null
   private workflowStepSeq: number | null = null
@@ -497,6 +579,19 @@ export class Runner {
 
   constructor(private readonly deps: RunnerDeps) {
     this.exec = deps.exec ?? defaultExec
+    const workflow = deps.workflow
+    if (workflow !== undefined) {
+      const graph = expandWorkflowGraph(workflow.graph)
+      if (graph !== workflow.graph) this.deps = { ...deps, workflow: { ...workflow, graph } }
+    }
+  }
+
+  private localWorkspace(cwd: string): LocalTaskWorkspace {
+    return new LocalTaskWorkspace(cwd, {
+      exec: this.exec,
+      repoRoot: this.deps.repoRoot,
+      config: this.deps.config,
+    })
   }
 
   /** Run one schema-checked review round. The review session is kept separate from the implementer session. */
@@ -504,31 +599,23 @@ export class Runner {
     options: ReviewRoundOptions,
     budget: TaskBudget | null = null,
   ): Promise<ReviewRoundResult> {
+    if (this.deps.nodeWorkspace !== undefined)
+      throw new Error('Standalone review requires a local workspace')
+    const { cwd, ...round } = options
+    return this.reviewWorkspace(this.localWorkspace(cwd), round, budget)
+  }
+
+  private async reviewWorkspace(
+    workspace: TaskWorkspace,
+    options: Omit<ReviewRoundOptions, 'cwd'>,
+    budget: TaskBudget | null = null,
+  ): Promise<ReviewRoundResult> {
     const { store, config } = this.deps
-    const { task, cwd, round } = options
+    const { task, round } = options
     if (!Number.isInteger(round) || round < 1) throw new Error('review round must be positive')
     const finalPass = options.finalPass ?? false
-    const runState = runStateDir(task.id)
-    mkdirSync(runState, { recursive: true })
-    const beforeTree = await this.snapshotTree(cwd)
-    let fromTree: string
-    if (options.previousSnapshot) {
-      fromTree = options.previousSnapshot
-    } else {
-      const base = await diffBase(this.exec, cwd, config.forge.remote, config.repo.baseBranch)
-      fromTree = (await execOk(this.exec, ['git', 'merge-base', base, 'HEAD'], { cwd })).trim()
-    }
-    const diff = await execOk(this.exec, ['git', 'diff', '--binary', fromTree, beforeTree], { cwd })
-    const changedFiles = (
-      await execOk(this.exec, ['git', 'diff', '--name-only', fromTree, beforeTree], {
-        cwd,
-      })
-    )
-      .split('\n')
-      .filter(Boolean)
+    const { diff, changedFiles } = await workspace.reviewChanges(options.previousSnapshot)
     const openIssues = await this.deps.tracker.ready(200)
-    const outputPath = join(runState, `review-${round}-${Date.now()}.json`)
-    const schemaPath = join(runState, `review-${round}-${Date.now()}.schema.json`)
     const workflow = this.deps.workflow
     const reviewerConfig =
       workflow === undefined
@@ -540,7 +627,6 @@ export class Runner {
       workflow === undefined
         ? (this.deps.reviewerHarness ?? makeHarness(reviewerConfig))
         : this.deps.harness
-    writeFileSync(schemaPath, JSON.stringify(z.toJSONSchema(ReviewOutput), null, 2))
     const instructions = [
       `Task: ${task.id} ${task.title}`,
       `Description:\n${task.description}`,
@@ -561,8 +647,10 @@ export class Runner {
         : '',
       `Open issue ids and titles for covers:\n${openIssues.map((issue) => `${issue.id}: ${issue.title}`).join('\n') || '(none)'}`,
       `Change under review:\n${diff || '(no diff)'}`,
-      attachmentsBlock(worktreeAttachments(cwd)).join('\n').trim(),
-      `Return only a JSON object {"findings": [...]} holding the findings array. The runner stores your final response at ${outputPath} outside the worktree. Do not modify repository files, use git-request, create commits, or contact the tracker or forge.`,
+      attachmentsBlock(await workspace.attachments())
+        .join('\n')
+        .trim(),
+      'Return only a JSON object {"findings": [...]} holding the findings array. The runner stores your final response with the review record. Do not modify repository files, use git-request, create commits, or contact the tracker or forge.',
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -586,7 +674,7 @@ export class Runner {
     let reason: string | null = null
     let findings: ReviewFinding[] | null = null
     const runOpts = {
-      cwd,
+      workspace,
       prompt,
       permissions: 'read-only' as const,
       seatMaxWaitMs: null,
@@ -594,16 +682,9 @@ export class Runner {
       ...(reviewerConfig.seat === undefined ? {} : { seat: reviewerConfig.seat }),
       ...(reviewerConfig.model === undefined ? {} : { model: reviewerConfig.model }),
       ...(reviewerConfig.effort === undefined ? {} : { effort: reviewerConfig.effort }),
-      outputSchema: schemaPath,
+      outputSchema: z.toJSONSchema(ReviewOutput),
     }
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) {
-        try {
-          rmSync(outputPath, { force: true })
-        } catch {
-          /* no previous output */
-        }
-      }
       const run = await this.runAgentWithRetry(
         task.id,
         reviewerSession,
@@ -626,8 +707,7 @@ export class Runner {
         break
       }
       try {
-        writeFileSync(outputPath, run.summary ?? '')
-        const parsed: unknown = JSON.parse(readFileSync(outputPath, 'utf8'))
+        const parsed: unknown = JSON.parse(run.summary ?? '')
         findings = parseFindings(parsed)
         reason = null
         break
@@ -636,9 +716,7 @@ export class Runner {
       }
     }
 
-    const snapshot = await this.snapshotTree(cwd)
-    rmSync(outputPath, { force: true })
-    rmSync(schemaPath, { force: true })
+    const snapshot = await workspace.snapshot()
     if (findings === null) {
       const failure = reason ?? 'reviewer did not produce findings JSON'
       store.append(task.id, { type: 'review.failed', round, reason: failure, snapshot })
@@ -677,25 +755,6 @@ export class Runner {
     )
   }
 
-  private async snapshotTree(cwd: string): Promise<string> {
-    const index = join(tmpdir(), `amagi-review-index-${crypto.randomUUID()}`)
-    const env = { GIT_INDEX_FILE: index }
-    try {
-      await execOk(this.exec, ['git', 'read-tree', 'HEAD'], { cwd, env })
-      await execOk(this.exec, ['git', 'add', '--all'], { cwd, env })
-      return (await execOk(this.exec, ['git', 'write-tree'], { cwd, env })).trim()
-    } finally {
-      rmSync(index, { force: true })
-    }
-  }
-
-  private async snapshotWorktree(cwd: string): Promise<string[]> {
-    return [
-      await execOk(this.exec, ['git', 'status', '--porcelain=v2', '--branch', '-z'], { cwd }),
-      await this.snapshotTree(cwd),
-    ]
-  }
-
   /**
    * Ask the run to stop: kill the owned agent or check process and unwind through the
    * next phase boundary into the cancelled state, keeping the worktree.
@@ -709,8 +768,18 @@ export class Runner {
   }
 
   currentWorkflowStep(): WorkflowAgentStep | null {
+    if (this.cancelled) return null
+    const discussion = this.discussion
+    if (discussion !== null) {
+      return {
+        id: discussion.id,
+        phase: discussion.phase,
+        stepSeq: discussion.stepSeq,
+        state: discussion.waiting || 'discussing',
+      }
+    }
     const step = this.workflowAgent
-    if (step === null || this.cancelled || step.guidance !== null) return null
+    if (step === null || step.oneShotSandbox || step.guidance !== null) return null
     if (!step.pauseRequested && (step.exited || step.stop !== null)) return null
     return {
       id: step.id,
@@ -720,15 +789,18 @@ export class Runner {
   }
 
   intervene(taskId: string, request: WorkflowIntervention): boolean {
-    const step = this.workflowAgent
-    if (
-      step === null ||
-      step.id !== request.stepId ||
-      this.isCancelled(taskId) ||
-      !this.workflowClaimActive(taskId)
-    ) {
-      return false
+    if (this.isCancelled(taskId) || !this.workflowClaimActive(taskId)) return false
+    const discussion = this.discussion
+    if ('message' in request) {
+      if (!discussion?.waiting || discussion.id !== request.stepId) return false
+      if (discussion.waiting === 'waitingForOpening' && request.action !== 'reply') return false
+      discussion.waiting = false
+      discussion.request = request
+      return true
     }
+    if (discussion !== null) return false
+    const step = this.workflowAgent
+    if (step === null || step.oneShotSandbox || step.id !== request.stepId) return false
     if (request.action === 'pause') {
       if (step.exited || step.stop !== null) return false
       step.pauseRequested = true
@@ -740,7 +812,7 @@ export class Runner {
     return true
   }
 
-  private stopAgent(proc: AgentProcess): Promise<void> {
+  private stopAgent(proc: RunningAgent): Promise<void> {
     const step = this.workflowAgent
     if (step?.process !== proc) return proc.kill()
     step.stop ??= Promise.resolve().then(() => proc.kill())
@@ -761,6 +833,7 @@ export class Runner {
   private assertWorkflowClaim(taskId: string): void {
     this.throwIfCancelled(taskId)
     if (!this.workflowClaimActive(taskId)) throw new LeaseLostError(taskId)
+    this.deps.nodeWorkspace?.assertLive?.()
   }
 
   /**
@@ -792,6 +865,7 @@ export class Runner {
    * drives it as far as the current milestone goes.
    */
   async runOnce(taskId?: string): Promise<RunOnceResult> {
+    this.assertWorkspaceSupported(false)
     const { store, tracker, config } = this.deps
     const task =
       taskId === undefined
@@ -813,27 +887,43 @@ export class Runner {
    * so it can answer a launch request with the exact task id).
    */
   async runClaimed(task: TrackerTask): Promise<RunOnceResult> {
+    return this.runTask(task)
+  }
+
+  async runWorkflowTask(task: WorkflowTask): Promise<RunOnceResult> {
+    return this.runTask(task)
+  }
+
+  private async runTask(task: TrackerTask | WorkflowTask): Promise<RunOnceResult> {
     const { store } = this.deps
+    const executionNode = this.deps.nodeWorkspace?.executionNode
+    const standalone = 'inputs' in task
+    this.assertWorkspaceSupported(standalone)
     this.peakContext = 0
     this.contextWarned = false
     this.contextRestarts = 0
-    const claimEvent = store.append(task.id, {
-      type: 'task.claimed',
-      title: task.title,
-      tracker: this.deps.tracker.kind,
-      description: task.description,
-      priority: task.priority,
-      taskType: task.type,
-      url: task.url,
-      ...(task.difficulty === undefined || task.difficulty === null
-        ? {}
-        : { difficulty: task.difficulty }),
-    })
+    const claimEvent = store.append(
+      task.id,
+      standalone
+        ? { type: 'task.created', title: task.title }
+        : {
+            type: 'task.claimed',
+            title: task.title,
+            tracker: this.deps.tracker.kind,
+            description: task.description,
+            priority: task.priority,
+            taskType: task.type,
+            url: task.url,
+            ...(task.difficulty == null ? {} : { difficulty: task.difficulty }),
+            ...(executionNode === undefined ? {} : { executionNode }),
+          },
+    )
     this.claimSeq = claimEvent.seq
     if (this.deps.workflow !== undefined) {
       this.workflowRunSeq = store.append(task.id, {
         type: 'workflow.started',
         name: this.deps.workflowName ?? null,
+        ...(standalone ? { steps: task.steps } : {}),
       }).seq
       this.workflowCompleted = false
       this.workflowFailed = false
@@ -864,7 +954,20 @@ export class Runner {
     } catch (err) {
       if (err instanceof RunCancelledError) {
         workflowStatus = 'cancelled'
-        await this.finishCancelled(task.id)
+        await this.finishCancelled(task.id, standalone)
+      } else if (
+        this.deps.nodeWorkspace !== undefined &&
+        (err instanceof NodeExecutionLostError || err instanceof LeaseLostError)
+      ) {
+        workflowStatus = 'interrupted'
+        if (
+          !store.claimReplaced(task.id, claimEvent.seq) &&
+          store.task(task.id)?.prNumber == null
+        ) {
+          const message = errMsg(err)
+          store.append(task.id, { type: 'error', message, fatal: true })
+          this.transition(task.id, 'needs_human', message)
+        }
       } else if (err instanceof LeaseLostError) {
         workflowStatus = 'interrupted'
         // A reclaim outside this process (for example, `bd reclaim`) has no
@@ -881,7 +984,7 @@ export class Runner {
       // Best effort: surface the shim's rejected git attempts next to the
       // run's own commit/pr events, so a rule-fighting agent is visible
       // without a chat session to discover it.
-      await this.drainGitBlocked(task.id)
+      if (this.deps.nodeWorkspace === undefined) await this.drainGitBlocked(task.id)
       if (this.workflowRunSeq !== null) {
         const row = store.task(task.id)
         const status =
@@ -909,7 +1012,7 @@ export class Runner {
    * and hand the tracker lease back, but leave the recorded worktree and
    * branch untouched so the existing reclaim path can resume the work later.
    */
-  private async finishCancelled(taskId: string): Promise<void> {
+  private async finishCancelled(taskId: string, standalone: boolean): Promise<void> {
     const { store, tracker } = this.deps
     const current = store.task(taskId)
     if (current !== null && !isTerminal(current.state)) {
@@ -920,6 +1023,7 @@ export class Runner {
         reason: 'operator stopped the run',
       })
     }
+    if (standalone) return
     try {
       await tracker.release(taskId)
     } catch (err) {
@@ -946,16 +1050,17 @@ export class Runner {
     })
   }
 
-  private startWorkflowStep(taskId: string, nodeId: WorkflowNode): void
-  private startWorkflowStep(taskId: string, nodeId: string, title: string): void
-  private startWorkflowStep(taskId: string, nodeId: string, title?: string): void {
+  private startWorkflowStep(taskId: string, node: WorkflowNode | WorkflowCustomStep): void {
     if (this.workflowRunSeq === null) return
-    const builtIn = nodeId as WorkflowNode
+    const builtIn = typeof node === 'string'
     this.workflowStepSeq = this.deps.store.append(taskId, {
       type: 'workflow.step.started',
       runSeq: this.workflowRunSeq,
-      nodeId,
-      title: title ?? this.deps.workflow?.graph.titles?.[builtIn] ?? workflowTitles[builtIn],
+      nodeId: builtIn ? node : node.id,
+      title: builtIn
+        ? (this.deps.workflow?.graph.titles?.[node] ?? workflowTitles[node])
+        : node.title,
+      kind: builtIn ? workflowNodeKinds[node] : node.kind,
     }).seq
   }
 
@@ -984,7 +1089,7 @@ export class Runner {
 
   private async reviewAndFix(
     task: TrackerTask,
-    cwd: string,
+    workspace: TaskWorkspace,
     initialRun: AgentRun,
     lease: Lease,
     budget: TaskBudget,
@@ -1023,10 +1128,10 @@ export class Runner {
       finalPassPending = false
       let result: ReviewRoundResult
       try {
-        result = await this.review(
+        result = await this.reviewWorkspace(
+          workspace,
           {
             task,
-            cwd,
             round,
             ...(finalPass ? { finalPass: true } : {}),
             ...(!finalPass && snapshot !== undefined ? { previousSnapshot: snapshot } : {}),
@@ -1115,22 +1220,16 @@ export class Runner {
           finding.scope === 'in-scope' &&
           !findingSeverityAtOrAbove(finding.severity, config.review.threshold),
       )
-      // The reply file lives in the worktree because a sandboxed implementer cannot write the
-      // state dir.
-      const scratchDir = join(cwd, SCRATCH_DIR)
-      await excludeFromGit(this.exec, cwd, SCRATCH_DIR)
-      mkdirSync(scratchDir, { recursive: true })
-      const replyPath = join(scratchDir, `review-replies-${round}-${Date.now()}.json`)
-      const schemaPath = `${replyPath}.schema.json`
-      writeFileSync(schemaPath, JSON.stringify(z.toJSONSchema(z.array(FindingReply)), null, 2))
+      const schema = z.toJSONSchema(z.array(FindingReply))
+      const replyFile = await workspace.reviewReplies(round, schema)
       const prompt = this.scopeImplementation(
         [
           'Fix the blocking review findings below. Resume this implementer session and preserve the existing work.',
           `Blocking findings, each must be answered as fixed or wont-fix with a reason:\n${JSON.stringify(blocking, null, 2)}`,
           `Below-threshold in-scope findings are optional; consider these while fixing:\n${JSON.stringify(optional, null, 2)}`,
-          `Write only a JSON array of FindingReply objects to ${replyPath}\nRequired schema: ${JSON.stringify(z.toJSONSchema(z.array(FindingReply)))}`,
+          `Write only a JSON array of FindingReply objects to ${replyFile.agentPath}\nRequired schema: ${JSON.stringify(schema)}`,
           'Every blocking finding id must appear exactly once. Do not omit a finding. A wont-fix reply needs a specific reason.',
-          `${SCRATCH_DIR}/ is runner scratch: write only that reply file there and touch nothing else in it.`,
+          `${TASK_SCRATCH_DIR}/ is runner scratch: write only that reply file there and touch nothing else in it.`,
           WHOLE_TASK_FINAL_MESSAGE.join('\n'),
         ].join('\n\n'),
         approvedPlan,
@@ -1138,65 +1237,66 @@ export class Runner {
       this.finishWorkflowStep(task.id, 'Can retry', `${blocking.length} blocking findings`)
       this.startWorkflowStep(task.id, 'fix')
       this.transition(task.id, 'fixing')
-      // A fix killed by the budget can leave half an edit behind, so its BudgetExhaustedError
-      // parks the task instead of ending review with the unchecked tree.
-      const fix = await this.runAgentWithRetry(
-        task.id,
-        run.sessionId,
-        {
-          cwd,
-          prompt,
-          permissions: config.harness.implement.permissions,
-          extraArgs: config.harness.implement.extraArgs,
-        },
-        'fix review',
-        lease,
-        budget,
-      )
-      if (fix.stopped) return null
-      run = mergeFixRun(run, fix)
-      const resumed = await this.parkAndResume(
-        task.id,
-        run.sessionId,
-        cwd,
-        lease,
-        budget,
-        approvedPlan,
-      )
-      if (resumed === null) return null
-      run = mergeFixRun(run, resumed)
       let replies: FindingReply[]
       try {
-        replies = z.array(FindingReply).parse(JSON.parse(readFileSync(replyPath, 'utf8')))
-        const replyIds = replies.map((reply) => reply.id)
-        if (
-          new Set(replyIds).size !== replyIds.length ||
-          blocking.some((finding) => !replyIds.includes(finding.id)) ||
-          replies.some((reply) => !blocking.some((finding) => finding.id === reply.id))
-        ) {
-          throw new Error('replies must cover every blocking finding exactly once')
+        // A fix killed by the budget can leave edits that have not been checked.
+        const fix = await this.runAgentWithRetry(
+          task.id,
+          run.sessionId,
+          {
+            workspace,
+            prompt,
+            permissions: config.harness.implement.permissions,
+            extraArgs: config.harness.implement.extraArgs,
+          },
+          'fix review',
+          lease,
+          budget,
+        )
+        if (fix.stopped) return null
+        run = mergeFixRun(run, fix)
+        const resumed = await this.parkAndResume(
+          task.id,
+          run.sessionId,
+          workspace,
+          lease,
+          budget,
+          approvedPlan,
+        )
+        if (resumed === null) return null
+        run = mergeFixRun(run, resumed)
+        try {
+          replies = z.array(FindingReply).parse(JSON.parse(await replyFile.read()))
+          const replyIds = replies.map((reply) => reply.id)
+          if (
+            new Set(replyIds).size !== replyIds.length ||
+            blocking.some((finding) => !replyIds.includes(finding.id)) ||
+            replies.some((reply) => !blocking.some((finding) => finding.id === reply.id))
+          ) {
+            throw new Error('replies must cover every blocking finding exactly once')
+          }
+        } catch (error) {
+          failure = `implementer replies were invalid: ${errMsg(error)}`
+          unresolvedIds = blocking.map((finding) => finding.id)
+          stopReason = 'rounds'
+          break
         }
-      } catch (error) {
-        failure = `implementer replies were invalid: ${errMsg(error)}`
-        unresolvedIds = blocking.map((finding) => finding.id)
-        stopReason = 'rounds'
-        rmSync(scratchDir, { recursive: true, force: true })
-        break
+      } finally {
+        await replyFile.remove()
       }
-      rmSync(scratchDir, { recursive: true, force: true })
       store.append(task.id, { type: 'review.fixed', round, replies })
       this.finishWorkflowStep(task.id, 'Fixed')
       priorReplies = replies
       for (const reply of replies) if (reply.outcome === 'fixed') fixedIds.add(reply.id)
       const notes = await this.runCustomWorkflowSteps(
         task.id,
-        cwd,
+        workspace,
         'fixed',
         `Task ${task.id}: ${task.title}\n${task.description}\n\nApproved scope:\n${approvedPlan ?? ''}`,
         budget,
         'Review fix finished',
       )
-      if (notes === null || !(await this.verifyWorktree(task.id, cwd, budget))) return null
+      if (notes === null || !(await this.verifyWorktree(task.id, workspace, budget))) return null
       const sinceReview = store
         .events({ taskId: task.id, limit: 1_000_000 })
         .filter((event) => event.seq > reviewStartSeq)
@@ -1280,9 +1380,23 @@ export class Runner {
     return this.cancelled || this.deps.store.task(taskId)?.state === 'cancelled'
   }
 
-  private async drive(task: TrackerTask): Promise<void> {
+  private assertWorkspaceSupported(standalone: boolean): void {
+    const { nodeWorkspace, workflow, config } = this.deps
+    if (nodeWorkspace === undefined) return
+    if (standalone) throw new Error('Node execution requires a tracker-backed coding workflow')
+    const reason = nodeWorkflowRejection(workflow, config.harness.implement)
+    if (reason !== null) throw new Error(reason)
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(nodeWorkspace.baseCommit)) {
+      throw new Error('Node execution requires a pinned base commit')
+    }
+  }
+
+  private async drive(task: TrackerTask | WorkflowTask): Promise<void> {
     const { store, config } = this.deps
+    const standalone = 'inputs' in task
     const graph = this.deps.workflow?.graph
+    const managed =
+      graph !== undefined && managedCodexWorkflow(graph, standalone, this.deps.harness.kind)
     const target = graph === undefined ? 'plan' : workflowRouteTarget(graph, 'start')
     if (isWorkflowPark(target)) {
       this.finishWorkflowStep(task.id, 'Started')
@@ -1301,8 +1415,15 @@ export class Runner {
       prior.costSeen,
     )
 
-    let worktree: WorktreeSpec
-    let resume: boolean
+    if (standalone && !graph?.createWorktree) {
+      this.finishWorkflowStep(task.id, 'Started')
+      return this.driveWorkflowTask(task, this.deps.repoRoot, budget, managed)
+    }
+    if (!standalone && this.deps.nodeWorkspace !== undefined) {
+      return this.driveNodeWorkspace(task, budget)
+    }
+
+    let prepared: PreparedLocalTaskWorkspace
     const worktreeLease = await acquireSeat(`amagi-worktree:${this.deps.repoRoot}:${task.id}`, {
       signal: this.checksAbort.signal,
     }).catch((err: unknown) => {
@@ -1320,97 +1441,159 @@ export class Runner {
         recorded !== null && recorded.worktree !== null && recorded.branch !== null
           ? { path: recorded.worktree, branch: recorded.branch }
           : null
-      // Reuse only what still exists on disk: a reboot that cleared the worktree
-      // root must fall back to a fresh worktree, not run the agent in a dir that
-      // is gone.
-      resume = recordedWorktree !== null && existsSync(recordedWorktree.path)
-
-      let pooled = false
-      if (recordedWorktree !== null && resume) {
-        worktree = recordedWorktree
-        const reservation = this.deps.worktreePool?.reservation(task.id, task.title)
-        if (
-          reservation?.path === recordedWorktree.path &&
-          reservation.branch === recordedWorktree.branch
-        ) {
-          this.deps.worktreePool?.recorded(recordedWorktree.branch)
-        }
-      } else {
-        // With a token present, base the worktree on a fresh origin fetch over
-        // https; without one, fall back to the local base branch so git never
-        // prompts during an unattended run.
-        const tokenCfg = await gitTokenConfig(
-          this.exec,
-          this.deps.repoRoot,
-          config.forge.remote,
-          forgeToken(config.forge.kind, this.deps.repoRoot),
-          config.forge.kind,
-        )
-        if (Object.keys(tokenCfg).length > 0) {
-          await execOk(this.exec, ['git', 'fetch', config.forge.remote, config.repo.baseBranch], {
-            cwd: this.deps.repoRoot,
-            env: tokenCfg,
-          })
-        }
-        const base =
-          Object.keys(tokenCfg).length > 0
-            ? `${config.forge.remote}/${config.repo.baseBranch}`
-            : config.repo.baseBranch
-        const existingPath = join(
-          config.repo.worktreeRoot,
-          worktreeDirName(this.deps.repoName, task.id, task.title),
-        )
-        const prepared =
-          recordedWorktree !== null || existsSync(existingPath)
-            ? null
-            : await this.deps.worktreePool?.take(
-                task.id,
-                task.title,
-                base,
-                config.repo.setupCmd,
-                (command) => store.append(task.id, { type: 'setup.started', command }),
-                (report) => store.append(task.id, { type: 'setup.finished', ...report }),
-              )
-        pooled = prepared != null
-        worktree =
-          prepared ??
-          (await createWorktree({
-            repoRoot: this.deps.repoRoot,
-            repoName: this.deps.repoName,
-            taskId: task.id,
-            title: task.title,
-            baseBranch: base,
-            worktreeRoot: config.repo.worktreeRoot,
-            setupCmd: config.repo.setupCmd,
-            persona: config.repo.persona,
-            exec: this.exec,
-            onSetupStarted: (command) => store.append(task.id, { type: 'setup.started', command }),
-            onSetupFinished: (report) =>
-              store.append(task.id, { type: 'setup.finished', ...report }),
-          }))
-      }
-      await applyRepoIdentity(this.exec, worktree.path, this.deps.repoRoot, config.repo.persona)
-      store.append(task.id, {
-        type: 'worktree.created',
-        path: worktree.path,
-        branch: worktree.branch,
+      prepared = await prepareLocalTaskWorkspace({
+        exec: this.exec,
+        config,
+        repoRoot: this.deps.repoRoot,
+        repoName: this.deps.repoName,
+        taskId: task.id,
+        title: standalone ? (this.deps.workflowName ?? task.title) : task.title,
+        standalone,
+        recorded: recordedWorktree,
+        pool: this.deps.worktreePool,
+        onSetupStarted: (command) => store.append(task.id, { type: 'setup.started', command }),
+        onSetupFinished: (report) => store.append(task.id, { type: 'setup.finished', ...report }),
+        record: ({ path, branch }) =>
+          store.append(task.id, { type: 'worktree.created', path, branch }),
       })
-      if (pooled) this.deps.worktreePool?.recorded(worktree.branch)
       this.transition(task.id, 'worktree_ready')
     } finally {
       worktreeLease.release()
     }
     this.throwIfCancelled(task.id)
 
-    snapshotDeclaredAttachments(this.deps.repoRoot, task.id, task.attachments ?? [])
-    await materializeAttachments(this.exec, worktree.path, this.deps.repoRoot, task.id)
+    const { workspace, branch, resumed } = prepared
+    if (!standalone) await workspace.attach(task.id, task.attachments ?? [])
     this.finishWorkflowStep(task.id, 'Ready')
+    if (standalone) return this.driveWorkflowTask(task, workspace.cwd, budget)
+    return this.withTrackerLease(task.id, (lease) =>
+      this.implementAndReview(task, workspace, branch, lease, budget, resumed),
+    )
+  }
 
-    const lease = new Lease(this.deps.tracker, this.deps.store, task.id, this.deps.leaseHeartbeatMs)
+  private async driveNodeWorkspace(task: TrackerTask, budget: TaskBudget): Promise<void> {
+    const { config, nodeWorkspace, store, repoName, repoRoot } = this.deps
+    if (nodeWorkspace === undefined) throw new Error('No node workspace is bound to this run')
+    const branch = branchName(task.id, task.title)
+    const signal = this.checksAbort.signal
+    return this.withTrackerLease(task.id, async (lease) => {
+      this.assertWorkflowClaim(task.id)
+      const workspace = await nodeWorkspace.backend
+        .prepare({
+          repo: nodeWorkspace.repoKey ?? repoName,
+          taskId: task.id,
+          branch,
+          baseCommit: nodeWorkspace.baseCommit,
+          setupCommand: config.repo.setupCmd ?? null,
+          signal,
+          onSetupStarted: (command) => store.append(task.id, { type: 'setup.started', command }),
+          onSetupFinished: (report) => store.append(task.id, { type: 'setup.finished', ...report }),
+        })
+        .catch((error: unknown) => {
+          this.throwIfCancelled(task.id)
+          throw error
+        })
+      try {
+        this.assertWorkflowClaim(task.id)
+        snapshotDeclaredAttachments(repoRoot, task.id, task.attachments ?? [])
+        await workspace.attach(nodeWorkspaceAttachments(repoRoot, task.id))
+        this.assertWorkflowClaim(task.id)
+        this.transition(task.id, 'worktree_ready')
+        this.finishWorkflowStep(task.id, 'Ready')
+        await this.implementAndReview(task, workspace, branch, lease, budget)
+      } catch (error) {
+        this.throwIfCancelled(task.id)
+        throw error
+      } finally {
+        await workspace.release().catch((error: unknown) => {
+          store.append(task.id, {
+            type: 'error',
+            message: `Node workspace cleanup: ${errMsg(error)}`,
+            fatal: false,
+          })
+        })
+      }
+    })
+  }
+
+  private async withTrackerLease(
+    taskId: string,
+    run: (lease: Lease) => Promise<void>,
+  ): Promise<void> {
+    const { store, tracker, leaseHeartbeatMs } = this.deps
+    const lease = new Lease(tracker, store, taskId, leaseHeartbeatMs)
     if (this.deps.workflow !== undefined) this.workflowLease = lease
     lease.start()
     try {
-      await this.implementAndReview(task, worktree.path, worktree.branch, lease, budget, resume)
+      await run(lease)
+    } finally {
+      lease.stop()
+      this.workflowLease = null
+    }
+  }
+
+  private async driveWorkflowTask(
+    task: WorkflowTask,
+    cwd: string,
+    budget: TaskBudget,
+    useManagedSandbox = false,
+  ) {
+    this.throwIfCancelled(task.id)
+    const lease = new Lease(null, this.deps.store, task.id)
+    this.workflowLease = lease
+    lease.start()
+    let managed: WorkflowCodexSandbox | undefined
+    try {
+      const { store, config, repoRoot } = this.deps
+      if (useManagedSandbox) {
+        managed = new WorkflowCodexSandbox(
+          this.exec,
+          repoRoot,
+          config.repo.worktreeRoot,
+          task.inputs,
+          (text) => store.append(task.id, { type: 'checks.output', text }),
+          (path, created) => {
+            store.append(
+              task.id,
+              created
+                ? { type: 'worktree.created', path, branch: null }
+                : { type: 'worktree.removed', path },
+            )
+          },
+        )
+      }
+      this.transition(task.id, 'implementing')
+      const context =
+        managed === undefined && Object.keys(task.inputs).length
+          ? `Workflow inputs:\n${JSON.stringify(task.inputs, null, 2)}`
+          : ''
+      await this.runCustomWorkflowSteps(
+        task.id,
+        this.localWorkspace(cwd),
+        'start',
+        context,
+        budget,
+        undefined,
+        task.inputs,
+        managed,
+      )
+      if (managed !== undefined) {
+        await managed.remove()
+        this.throwIfCancelled(task.id)
+      }
+      this.workflowCompleted = true
+      this.transition(task.id, 'done')
+    } catch (error) {
+      try {
+        await managed?.remove()
+      } catch (cleanupError) {
+        this.deps.store.append(task.id, {
+          type: 'error',
+          message: `Workflow sandbox cleanup failed: ${errMsg(cleanupError)}`,
+          fatal: true,
+        })
+      }
+      throw error
     } finally {
       lease.stop()
       this.workflowLease = null
@@ -1419,7 +1602,7 @@ export class Runner {
 
   private async workflowSummary(
     taskId: string,
-    cwd: string,
+    workspace: TaskWorkspace,
     prompt: string,
     nodeId: 'plan' | 'planReview' | 'pullRequest',
     phase: string,
@@ -1431,7 +1614,7 @@ export class Runner {
       taskId,
       null,
       {
-        cwd,
+        workspace,
         prompt,
         permissions: 'read-only',
         systemPrompt:
@@ -1454,29 +1637,47 @@ export class Runner {
 
   private async runCustomWorkflowSteps(
     taskId: string,
-    cwd: string,
+    workspace: TaskWorkspace,
     route: WorkflowCustomRoute,
     context: string,
     budget: TaskBudget,
     reason = 'Workflow step finished',
+    standaloneInputs?: Record<string, string>,
+    managed?: WorkflowCodexSandbox,
   ): Promise<string | null> {
     const graph = this.deps.workflow?.graph
     if (graph === undefined) return ''
     const to = workflowRouteDefault(route)
     let target = workflowRouteTarget(graph, route)
     if (this.parkWorkflow(taskId, target, reason)) return null
+    if (target === to) return ''
+    if (workspace.kind !== 'local')
+      throw new Error('Custom workflow steps require a local workspace')
+    const { cwd } = workspace
+    await using sandbox = new WorkflowSandbox(this.exec)
     let notes = ''
+    let managedFailure: string | undefined
     while (target !== to) {
       const step = graph.steps?.find((item) => item.id === target)
       if (step === undefined) throw new Error(`Unknown workflow step ${target}`)
-      if (step.next === undefined && (route !== 'start' || step.kind !== 'terminal'))
+      if (step.sandboxImage === undefined) {
+        const closing = sandbox.close()
+        if (closing) await closing
+      }
+      if (
+        standaloneInputs === undefined &&
+        step.next === undefined &&
+        (route !== 'start' || step.kind !== 'terminal')
+      )
         throw new Error(`Connect the completed outcome of ${step.title}`)
-      this.startWorkflowStep(taskId, step.id, step.title)
+      this.startWorkflowStep(taskId, step)
       target = step.next ?? to
       const fail = (reason: string): boolean => {
         this.finishWorkflowStep(taskId, 'Failed', reason)
-        if (step.failed === undefined) throw new Error(reason)
-        target = step.failed
+        if (managed !== undefined) managedFailure ??= reason
+        const destination = step.continueOnFailure ? step.next : step.failed
+        if (destination === undefined) throw new Error(managedFailure ?? reason)
+        target = destination
         if (this.parkWorkflow(taskId, target, reason)) return true
         this.deps.store.append(taskId, { type: 'error', message: reason, fatal: false })
         return false
@@ -1492,7 +1693,9 @@ export class Runner {
         store.append(taskId, {
           type: 'question.asked',
           questionId,
-          question: `${step.title}\n\n${step.prompt ?? ''}\n\n${context}${notes}`,
+          question: [step.title, step.prompt, `${context}${notes}`.trim()]
+            .filter(Boolean)
+            .join('\n\n'),
           options: [],
           gateRef: null,
         })
@@ -1528,12 +1731,39 @@ export class Runner {
         if (this.parkWorkflow(taskId, target, `${step.title} answered`)) return null
         continue
       }
+      if (managed !== undefined && step.kind === 'terminal') {
+        try {
+          switch (step.command) {
+            case prepareWorktreeCommand:
+              await managed.prepare()
+              break
+            case startNetworkSandboxCommand:
+              await managed.start()
+              break
+            case stopSandboxCommand:
+              await managed.stop()
+              break
+            case removeWorktreeCommand:
+              await managed.remove()
+              break
+            default:
+              throw new Error('Unsupported managed sandbox command')
+          }
+        } catch (error) {
+          this.assertWorkflowClaim(taskId)
+          if (fail(`${step.title} failed: ${errMsg(error)}`)) return null
+          continue
+        }
+        this.finishWorkflowStep(taskId, 'Completed')
+        this.assertWorkflowClaim(taskId)
+        continue
+      }
       if (step.kind === 'terminal') {
         const log = (text: string) =>
           this.deps.store.append(taskId, { type: 'checks.output', text })
         if (!step.command) throw new Error(`${step.title} needs a terminal command`)
         log(`$ ${step.command}\n`)
-        const [unsafe] = await this.worktreeToolingFailures(cwd)
+        const [unsafe] = await workspace.check()
         if (unsafe) throw new Error(unsafe.output)
         this.throwIfCancelled(taskId)
         this.assertWorkflowClaim(taskId)
@@ -1546,15 +1776,18 @@ export class Runner {
         let streamed = false
         let logged = 0
         try {
-          const isolated = await sandboxProjectCommand(step.command, cwd)
-          if (isolated.servicesLog) log(isolated.servicesLog)
+          const environment =
+            step.sandboxImage === undefined
+              ? await sandboxProjectCommand(step.command, cwd)
+              : { image: step.sandboxImage }
+          const servicesLog = 'servicesLog' in environment ? environment.servicesLog : ''
+          if (servicesLog) log(servicesLog)
           const timeoutMs = budget.remainingMs()
-          const result = await this.exec(isolated.command, {
+          const options = {
             cwd,
-            env: isolated.env,
             ...(timeoutMs === undefined ? {} : { timeoutMs }),
             signal: AbortSignal.any([this.checksAbort.signal, leaseAbort.signal]),
-            onOutput: (text) => {
+            onOutput: (text: string) => {
               const remaining = 64 * 1024 - logged
               logged += text.length
               streamed = true
@@ -1562,11 +1795,24 @@ export class Runner {
               if (remaining > 0) log(text.slice(0, remaining))
               if (text.length > remaining) log('\n[Step output truncated]\n')
             },
-          })
+          }
+          const result =
+            'image' in environment
+              ? await sandbox.run(environment.image, step.command, {
+                  ...options,
+                  ...(standaloneInputs && { env: standaloneInputs }),
+                })
+              : await this.exec(environment.command, {
+                  ...options,
+                  env:
+                    standaloneInputs === undefined
+                      ? environment.env
+                      : { ...environment.env, ...standaloneInputs },
+                })
           if (!streamed && (result.stdout || result.stderr)) {
             log(`${result.stdout}${result.stderr}`.slice(-8000))
           }
-          output = `${isolated.servicesLog}${result.stdout}${result.stderr}`.trim()
+          output = `${servicesLog}${result.stdout}${result.stderr}`.trim()
           exitCode = result.exitCode
         } finally {
           clearInterval(leaseCheck)
@@ -1579,7 +1825,7 @@ export class Runner {
           continue
         }
         this.finishWorkflowStep(taskId, 'Completed')
-        if (step.next === undefined) {
+        if (step.next === undefined && standaloneInputs === undefined) {
           this.workflowCompleted = true
           this.transition(
             taskId,
@@ -1592,26 +1838,45 @@ export class Runner {
         if (this.parkWorkflow(taskId, target, `${step.title} completed`)) return null
         continue
       }
-      const readOnly = route !== 'implemented' && route !== 'fixed'
-      const run = await this.runAgent(
-        taskId,
-        null,
-        {
-          cwd,
-          prompt: `${context}${notes}\n\nInstructions for ${step.title}:\n${step.prompt ?? ''}`,
-          permissions: readOnly ? 'read-only' : 'workspace-write',
-          systemPrompt: [
-            readOnly
-              ? 'Inspect the task worktree without modifying files.'
-              : 'Make any requested edits within the approved scope. Leave them uncommitted for the runner to check and review.',
-            'Do not write to git or contact the tracker or forge. Return your findings in the final response.',
-          ].join(' '),
-          customStep: true,
-        },
-        step.title,
-        budget,
-        readOnly ? 'verify' : 'implement',
-      )
+      const readOnly =
+        step.discussion === undefined
+          ? route !== 'implemented' && route !== 'fixed'
+          : step.discussion === 'read-only'
+      const opts: RunnerAgentOptions = {
+        workspace: managed === undefined ? workspace : this.localWorkspace(managed.cwd()),
+        prompt:
+          standaloneInputs === undefined
+            ? `${context}${notes}\n\nInstructions for ${step.title}:\n${step.prompt ?? ''}`
+            : managed === undefined
+              ? [step.prompt, `${context}${notes}`.trim()].filter(Boolean).join('\n\n')
+              : (step.prompt ?? ''),
+        permissions: readOnly ? 'read-only' : 'workspace-write',
+        systemPrompt: [
+          readOnly
+            ? 'Inspect the task worktree without modifying files.'
+            : step.discussion === undefined
+              ? 'Make any requested edits within the approved scope. Leave them uncommitted for the runner to check and review.'
+              : 'Make requested edits in the worktree and leave them uncommitted.',
+          'Do not write to git or contact the tracker or forge.',
+          step.discussion === undefined
+            ? 'Return your findings in the final response.'
+            : 'Discuss the topic with the operator. Read available evidence before asking. Ask one question at a time and end your turn so the operator can reply. Only the operator can finish this step.',
+        ].join(' '),
+        customStep: true,
+        ...(managed !== undefined && { oneShotSandbox: true }),
+      }
+      const run =
+        step.discussion === undefined
+          ? await this.runAgent(
+              taskId,
+              null,
+              opts,
+              step.title,
+              budget,
+              readOnly ? 'verify' : 'implement',
+              managed?.harness(),
+            )
+          : await this.runDiscussion(taskId, opts, step.title, budget)
       this.throwIfCancelled(taskId)
       this.throwIfBudgetExhausted(taskId, budget)
       if (!run.ok || run.contextExceeded) {
@@ -1623,17 +1888,112 @@ export class Runner {
       this.finishWorkflowStep(taskId, 'Completed')
       if (this.parkWorkflow(taskId, target, `${step.title} completed`)) return null
     }
+    if (managedFailure !== undefined) throw new Error(managedFailure)
     return notes
   }
 
+  private async runDiscussion(
+    taskId: string,
+    opts: RunnerAgentOptions,
+    phase: string,
+    budget: TaskBudget,
+  ) {
+    const { store, channel, holdDiscussionSeat } = this.deps
+    const stepSeq = this.workflowStepSeq
+    if (!channel || stepSeq === null)
+      throw new Error('Discussion requires a dashboard workflow run')
+    const discussion: ActiveDiscussion = {
+      id: crypto.randomUUID(),
+      phase,
+      stepSeq,
+      waiting: false,
+      request: null,
+    }
+    this.discussion = discussion
+    let sessionId: string | null = null
+    try {
+      for (;;) {
+        this.assertWorkflowClaim(taskId)
+        this.throwIfBudgetExhausted(taskId, budget)
+        const opening = sessionId === null
+        const canPark = store.task(taskId)?.state === 'implementing'
+        if (canPark) this.transition(taskId, 'awaiting_answer')
+        holdDiscussionSeat?.(false)
+        discussion.waiting = opening ? 'waitingForOpening' : 'waitingForReply'
+        budget.pause()
+        let request: DiscussionRequest
+        try {
+          while (discussion.request === null) {
+            await Bun.sleep(PARK_POLL_MS)
+            this.assertWorkflowClaim(taskId)
+          }
+          request = discussion.request
+          discussion.request = null
+          while (holdDiscussionSeat?.(true) === false) {
+            await Bun.sleep(PARK_POLL_MS)
+            this.assertWorkflowClaim(taskId)
+          }
+        } finally {
+          budget.resume()
+        }
+        if (canPark) this.transition(taskId, 'implementing')
+        const finished = request.action === 'finishDiscussion'
+        store.append(taskId, {
+          type: 'workflow.discussion.message',
+          stepSeq,
+          author: finished ? 'summary' : 'operator',
+          text: request.message,
+        })
+        if (finished)
+          return { ok: true, contextExceeded: false, detail: null, summary: request.message }
+        const prompt = opening
+          ? [opts.prompt, `Operator opening message:\n${request.message}`]
+              .filter(Boolean)
+              .join('\n\n')
+          : request.message
+        const run = await this.runAgent(
+          taskId,
+          sessionId,
+          { ...opts, prompt },
+          phase,
+          budget,
+          'verify',
+        )
+        this.throwIfBudgetExhausted(taskId, budget)
+        if (!run.ok || run.contextExceeded) return run
+        const text = run.summary?.trim()
+        sessionId = run.sessionId ?? sessionId
+        if (!text || sessionId === null) {
+          return {
+            ...run,
+            ok: false,
+            detail: !text
+              ? 'Agent returned no discussion reply'
+              : 'Agent returned no session to resume',
+          }
+        }
+        store.append(taskId, {
+          type: 'workflow.discussion.message',
+          stepSeq,
+          author: 'agent',
+          text,
+        })
+        discussion.id = crypto.randomUUID()
+      }
+    } finally {
+      this.discussion = null
+    }
+  }
+
   private async approveWorkflowPlan(
+    workspace: TaskWorkspace,
     ctx: PromptContext,
     workflow: TaskWorkflow,
     lease: Lease,
     budget: TaskBudget,
   ): Promise<{ scope: string; notes: string } | null> {
     const { store, config, approvePlan } = this.deps
-    const { task, worktree } = ctx
+    const { task } = ctx
     let taskContext = [
       `Task ${task.id}: ${task.title}`,
       task.description,
@@ -1647,7 +2007,7 @@ export class Runner {
     this.transition(task.id, 'implementing', 'preparing a plan for operator approval')
     const startNotes = await this.runCustomWorkflowSteps(
       task.id,
-      worktree,
+      workspace,
       'start',
       taskContext,
       budget,
@@ -1656,7 +2016,7 @@ export class Runner {
     taskContext += startNotes
     const plan = await this.workflowSummary(
       task.id,
-      worktree,
+      workspace,
       `${taskContext}\n\nPlanning instructions:\n${workflow.plan}\n\nReturn the proposed plan.`,
       'plan',
       'plan',
@@ -1666,7 +2026,7 @@ export class Runner {
     if (this.parkOnOutcome(task.id, 'planned', 'Plan drafted')) return null
     const review = await this.workflowSummary(
       task.id,
-      worktree,
+      workspace,
       `${taskContext}\n\nProposed plan:\n${plan}\n\nPlan review instructions:\n${workflow.planReview}\n\nReturn the plan review.`,
       'planReview',
       'plan review',
@@ -1676,7 +2036,7 @@ export class Runner {
     const proposal = `Proposed plan:\n${plan}\n\nPlan review:\n${review}`
     const notes = await this.runCustomWorkflowSteps(
       task.id,
-      worktree,
+      workspace,
       'planReviewed',
       `${taskContext}\n\n${proposal}`,
       budget,
@@ -1710,6 +2070,7 @@ export class Runner {
       }
       while (Date.now() < deadline) {
         this.throwIfCancelled(task.id)
+        this.deps.nodeWorkspace?.assertLive?.()
         this.throwIfBudgetExhausted(task.id, budget)
         if (
           lease.isLost ||
@@ -1738,7 +2099,7 @@ export class Runner {
             this.transition(task.id, 'implementing', 'operator approved the plan')
             const approvedNotes = await this.runCustomWorkflowSteps(
               task.id,
-              worktree,
+              workspace,
               'approved',
               approvalProposal,
               budget,
@@ -1748,7 +2109,7 @@ export class Runner {
           this.finishWorkflowStep(task.id, 'Rejected')
           await this.runCustomWorkflowSteps(
             task.id,
-            worktree,
+            workspace,
             'rejected',
             approvalProposal,
             budget,
@@ -1765,7 +2126,7 @@ export class Runner {
       this.finishWorkflowStep(task.id, 'Timed out')
       await this.runCustomWorkflowSteps(
         task.id,
-        worktree,
+        workspace,
         'rejected',
         approvalProposal,
         budget,
@@ -1794,7 +2155,7 @@ export class Runner {
 
   private async implementAndReview(
     task: TrackerTask,
-    cwd: string,
+    workspace: TaskWorkspace,
     branch: string,
     lease: Lease,
     budget: TaskBudget,
@@ -1812,14 +2173,14 @@ export class Runner {
     }
     const promptCtx = {
       task: currentTask,
-      worktree: cwd,
+      worktree: workspace.kind === 'local' ? workspace.cwd : 'the current working directory',
       branch,
-      // The channel commands only exist under amagi serve, so a standalone run
-      // is never told to use them.
-      ...(this.deps.channel ? { askCommand: 'amagi ask "<question>"' } : {}),
-      ...(this.deps.channel ? { gitRequestCommand: 'amagi git-request commit' } : {}),
-      baseBranch: config.repo.baseBranch,
-      attachments: worktreeAttachments(cwd),
+      // These shims authorize controller-local worktree effects.
+      ...(this.deps.channel && workspace.kind === 'local'
+        ? { askCommand: 'amagi ask "<question>"', gitRequestCommand: 'amagi git-request commit' }
+        : {}),
+      baseBranch: this.deps.nodeWorkspace?.baseCommit ?? config.repo.baseBranch,
+      attachments: await workspace.attachments(),
     }
 
     this.throwIfCancelled(task.id)
@@ -1828,7 +2189,7 @@ export class Runner {
     const approval =
       workflow === undefined
         ? null
-        : await this.approveWorkflowPlan(promptCtx, workflow, lease, budget)
+        : await this.approveWorkflowPlan(workspace, promptCtx, workflow, lease, budget)
     if (workflow !== undefined && approval === null) return
     const approvedPlan = approval?.scope ?? null
     const recoverImplementation = workflow === undefined && resume
@@ -1845,7 +2206,7 @@ export class Runner {
       this.startWorkflowStep(task.id, 'implement')
       const implemented = await this.implement(
         task,
-        cwd,
+        workspace,
         branch,
         promptCtx,
         lease,
@@ -1862,7 +2223,7 @@ export class Runner {
     if (approvedPlan !== null) {
       const notes = await this.runCustomWorkflowSteps(
         task.id,
-        cwd,
+        workspace,
         'implemented',
         `Task ${currentTask.id}: ${currentTask.title}\n${currentTask.description}\n\nApproved scope:\n${approvedPlan}`,
         budget,
@@ -1870,7 +2231,7 @@ export class Runner {
       if (notes === null) return
     }
 
-    if (!(await this.verifyWorktree(task.id, cwd, budget))) return
+    if (!(await this.verifyWorktree(task.id, workspace, budget))) return
 
     let reviewSummary: ReviewPrSummary | null = null
     if (
@@ -1879,7 +2240,7 @@ export class Runner {
     ) {
       reviewSummary = await this.reviewAndFix(
         currentTask,
-        cwd,
+        workspace,
         current,
         lease,
         budget,
@@ -1901,14 +2262,14 @@ export class Runner {
       workflow === undefined &&
       agentCommitMessage(current.summary) === null &&
       current.sessionId !== null &&
-      (await execOk(this.exec, ['git', 'status', '--porcelain'], { cwd })).trim() !== ''
+      (await workspace.status()).trim() !== ''
     ) {
       this.transition(task.id, 'implementing', 'final message has no commit message')
       const rewritten = await this.runAgentWithRetry(
         task.id,
         current.sessionId,
         {
-          cwd,
+          workspace,
           prompt: rewriteFinalMessagePrompt(
             promptCtx,
             'Your final message has no `### Commit message` section.',
@@ -1928,70 +2289,123 @@ export class Runner {
 
     this.throwIfCancelled(task.id)
     if (workflow !== undefined) this.assertWorkflowClaim(task.id)
-    const committed = await this.commit(task, cwd, config.repo.baseBranch, {
-      summary: commitSummary(current.summary),
-      authored: agentCommitMessage(current.summary),
-      model: current.model,
-      effort: current.effort,
-    })
-    if (!committed) {
-      let reason = current.summary?.trim() !== '' ? current.summary : null
-      const viabilityEchoReason =
-        'the implementation agent returned a viability check instead of making changes; inspect the task log before retrying'
-      const repeatedViability = reason !== null && parseViabilityDecision(reason) !== null
-      // The verdict is what the operator acts on for a task with no PR, so a
-      // summary that skipped it sends the agent back to classify the outcome.
-      if (
-        workflow === undefined &&
-        !repeatedViability &&
-        parseVerdict(reason) === null &&
-        current.sessionId !== null
-      ) {
-        this.transition(task.id, 'implementing')
-        const why = await this.runAgentWithRetry(
-          task.id,
-          current.sessionId,
+    const publishWorkspace: {
+      workspace: LocalTaskWorkspace
+      exec?: Exec
+      release?: () => Promise<void>
+    } | null =
+      workspace.kind === 'local'
+        ? { workspace }
+        : await this.materializeNodeChanges(task.id, branch, workspace)
+    try {
+      if (workflow !== undefined) this.assertWorkflowClaim(task.id)
+      const committed =
+        publishWorkspace !== null &&
+        (await this.commit(
+          task,
+          publishWorkspace.workspace,
+          this.deps.nodeWorkspace?.baseCommit ?? config.repo.baseBranch,
           {
-            cwd,
-            prompt: whyNoChangesPrompt(currentTask),
-            permissions: config.harness.implement.permissions,
-            extraArgs: config.harness.implement.extraArgs,
+            summary: commitSummary(current.summary),
+            authored: agentCommitMessage(current.summary),
+            model: current.model,
+            effort: current.effort,
           },
-          'why no changes',
-          lease,
-          budget,
+          publishWorkspace.exec,
+        ))
+      if (!committed) {
+        let reason = current.summary?.trim() !== '' ? current.summary : null
+        const viabilityEchoReason =
+          'the implementation agent returned a viability check instead of making changes; inspect the task log before retrying'
+        const repeatedViability = reason !== null && parseViabilityDecision(reason) !== null
+        // The verdict is what the operator acts on for a task with no PR, so a
+        // summary that skipped it sends the agent back to classify the outcome.
+        if (
+          workflow === undefined &&
+          !repeatedViability &&
+          parseVerdict(reason) === null &&
+          current.sessionId !== null
+        ) {
+          this.transition(task.id, 'implementing')
+          const why = await this.runAgentWithRetry(
+            task.id,
+            current.sessionId,
+            {
+              workspace,
+              prompt: whyNoChangesPrompt(currentTask),
+              permissions: config.harness.implement.permissions,
+              extraArgs: config.harness.implement.extraArgs,
+            },
+            'why no changes',
+            lease,
+            budget,
+          )
+          if (why.stopped) return
+          if (why.summary?.trim()) reason = why.summary
+        }
+        if (reason !== null && parseViabilityDecision(reason) !== null) reason = viabilityEchoReason
+        // No changes AND no agent-written explanation: never read as "already done".
+        this.transition(
+          task.id,
+          'no_pr',
+          withVerdictLine(
+            reason ??
+              'the agent produced no changes and wrote no summary explaining why; treat ' +
+                'this as unverified rather than done; investigate before closing, it will ' +
+                'not be closed automatically',
+          ),
         )
-        if (why.stopped) return
-        if (why.summary?.trim()) reason = why.summary
+        return
       }
-      if (reason !== null && parseViabilityDecision(reason) !== null) reason = viabilityEchoReason
-      // No changes AND no agent-written explanation: never read as "already done".
-      this.transition(
-        task.id,
-        'no_pr',
-        withVerdictLine(
-          reason ??
-            'the agent produced no changes and wrote no summary explaining why; treat ' +
-              'this as unverified rather than done; investigate before closing, it will ' +
-              'not be closed automatically',
-        ),
+      if (publishWorkspace === null) throw new Error('No controller worktree for publication')
+      this.transition(task.id, 'committed')
+      if (reviewSummary !== null) await this.fileFollowUps(task, reviewSummary)
+      await this.openPullRequest(
+        task,
+        publishWorkspace.workspace.cwd,
+        workspace,
+        branch,
+        current.sessionId,
+        budget,
+        current.model,
+        current.effort,
+        current.summary,
+        reviewSummary,
+        publishWorkspace.exec,
       )
-      return
+      if (workspace.kind === 'local') this.throwIfCancelled(task.id)
+    } finally {
+      await publishWorkspace?.release?.().catch((error: unknown) => {
+        this.deps.store.append(task.id, {
+          type: 'error',
+          fatal: false,
+          message: `Publish worktree cleanup: ${errMsg(error)}`,
+        })
+      })
     }
-    this.transition(task.id, 'committed')
-    if (reviewSummary !== null) await this.fileFollowUps(task, reviewSummary)
-    await this.openPullRequest(
-      task,
-      cwd,
-      branch,
-      current.sessionId,
-      budget,
-      current.model,
-      current.effort,
-      current.summary,
-      reviewSummary,
-    )
-    this.throwIfCancelled(task.id)
+  }
+
+  private async materializeNodeChanges(
+    taskId: string,
+    branch: string,
+    workspace: NodeTaskWorkspace,
+  ): Promise<{ workspace: LocalTaskWorkspace; exec?: Exec; release?: () => Promise<void> } | null> {
+    const { nodeWorkspace } = this.deps
+    if (nodeWorkspace === undefined) throw new Error('No node workspace is bound to this run')
+    const signal = this.checksAbort.signal
+    const delta = await workspace.exportDelta(MAX_WORKSPACE_DELTA_BYTES, signal)
+    this.assertWorkflowClaim(taskId)
+    if (delta.baseCommit !== nodeWorkspace.baseCommit)
+      throw new Error('Node delta base does not match the pinned commit')
+    if (Buffer.byteLength(delta.patch) > MAX_WORKSPACE_DELTA_BYTES)
+      throw new Error('Node delta exceeds the workspace export limit')
+    if (delta.patch === '') return null
+    const worktree = await nodeWorkspace.materializeForPublish(delta, { taskId, branch, signal })
+    if (worktree.branch !== branch) {
+      await worktree.release?.()
+      throw new Error('Publish worktree has the wrong branch')
+    }
+    return { ...worktree, workspace: this.localWorkspace(worktree.path) }
   }
 
   /**
@@ -2000,7 +2414,7 @@ export class Runner {
    */
   private async implement(
     task: TrackerTask,
-    cwd: string,
+    workspace: TaskWorkspace,
     branch: string,
     promptCtx: PromptContext,
     lease: Lease,
@@ -2024,7 +2438,7 @@ export class Runner {
     if (resume) {
       resumeFrom = this.interruptedImplementSession(task.id)
     } else if (approvedPlan === null) {
-      const verified = await this.verifyViability(task, cwd, branch, budget)
+      const verified = await this.verifyViability(task, workspace, branch, budget)
       if (verified === null) return null
       if (this.deps.harness.replacesSystemPromptOnResume === true) {
         resumeFrom = verified.sessionId
@@ -2034,7 +2448,7 @@ export class Runner {
       task.id,
       resumeFrom,
       {
-        cwd,
+        workspace,
         prompt: resume
           ? reclaimPrompt(promptCtx)
           : resumeFrom !== null
@@ -2064,7 +2478,7 @@ export class Runner {
     const parked = await this.parkAndResume(
       task.id,
       current.sessionId,
-      cwd,
+      workspace,
       lease,
       budget,
       approvedPlan,
@@ -2073,21 +2487,19 @@ export class Runner {
     current = mergeAgentRuns(current, parked)
 
     if (
+      workspace.kind === 'local' &&
       approvedPlan === null &&
       current.summary !== null &&
       parseViabilityDecision(current.summary) !== null
     ) {
-      const status = await execOk(this.exec, ['git', 'status', '--porcelain'], { cwd })
-      const base = await diffBase(this.exec, cwd, config.forge.remote, config.repo.baseBranch)
-      const commits = await execOk(this.exec, ['git', 'rev-list', '--count', `${base}..HEAD`], {
-        cwd,
-      })
-      if (status.trim() === '' && Number(commits.trim()) === 0) {
+      const status = await workspace.status()
+      const commits = await workspace.ahead()
+      if (status.trim() === '' && commits === 0) {
         const retry = await this.runAgentWithRetry(
           task.id,
           null,
           {
-            cwd,
+            workspace,
             prompt: implementPrompt(promptCtx),
             systemPrompt: implementSystemPrompt(promptCtx),
             ...harnessStartOpts(config.harness.implement),
@@ -2104,7 +2516,13 @@ export class Runner {
           effort: retry.effort,
         }
         if (lease.isLost) throw new LeaseLostError(task.id)
-        const resumed = await this.parkAndResume(task.id, current.sessionId, cwd, lease, budget)
+        const resumed = await this.parkAndResume(
+          task.id,
+          current.sessionId,
+          workspace,
+          lease,
+          budget,
+        )
         if (resumed === null) return null
         current = mergeAgentRuns(current, resumed)
       }
@@ -2199,7 +2617,7 @@ export class Runner {
    */
   private async verifyViability(
     task: TrackerTask,
-    cwd: string,
+    workspace: TaskWorkspace,
     branch: string,
     budget: TaskBudget,
   ): Promise<{ sessionId: string | null } | null> {
@@ -2208,13 +2626,13 @@ export class Runner {
       task.id,
       null,
       {
-        cwd,
+        workspace,
         prompt: verifyViabilityPrompt({
           task,
-          worktree: cwd,
+          worktree: workspace.kind === 'local' ? workspace.cwd : 'the current working directory',
           branch,
           askCommand: null,
-          attachments: worktreeAttachments(cwd),
+          attachments: await workspace.attachments(),
         }),
         systemPrompt: verifyViabilitySystemPrompt(),
         ...harnessStartOpts(config.harness.implement),
@@ -2338,6 +2756,7 @@ export class Runner {
   private async openPullRequest(
     task: TrackerTask,
     cwd: string,
+    workspace: TaskWorkspace,
     branch: string,
     sessionId: string | null,
     budget: TaskBudget,
@@ -2345,14 +2764,17 @@ export class Runner {
     effort: string | null,
     fallbackSummary?: string | null,
     reviewSummary?: ReviewPrSummary | null,
+    publishExec = this.exec,
   ): Promise<void> {
     const { store, config } = this.deps
-    const forge = this.deps.forge ?? makePrDriver(config.forge.kind, config.forge.remote, this.exec)
+    const { nodeWorkspace } = this.deps
+    const forge =
+      this.deps.forge ?? makePrDriver(config.forge.kind, config.forge.remote, publishExec)
     const changes = await changesSinceBase(
-      this.exec,
+      publishExec,
       cwd,
       config.forge.remote,
-      config.repo.baseBranch,
+      nodeWorkspace?.baseCommit ?? config.repo.baseBranch,
     )
     if (changes.length === 0) {
       // The worktree was dirty and a commit was made, yet the three-dot diff
@@ -2417,7 +2839,7 @@ export class Runner {
         current,
         changes,
         {
-          harness: this.deps.harness.kind,
+          harness: this.implementHarnessKind(),
           // Fall back to the configured implement model/effort when the run
           // reports none (fix/resume rounds do not carry one), mirroring the
           // comment footer so the PR body always carries the same provenance.
@@ -2440,7 +2862,7 @@ export class Runner {
       if (demo?.summary) opts.body += `\n\n### Demo notes\n\n${demo.summary}`
       const notes = await this.workflowSummary(
         task.id,
-        cwd,
+        workspace,
         [
           `Pull request preparation instructions:\n${workflow.pullRequest}`,
           `Draft for ${opts.title}:\n${opts.body}`,
@@ -2453,7 +2875,7 @@ export class Runner {
       opts.body += `\n\n### Pull request notes\n\n${notes}`
       const customNotes = await this.runCustomWorkflowSteps(
         task.id,
-        cwd,
+        workspace,
         'prPrepared',
         `Draft for ${opts.title}:\n${opts.body}`,
         budget,
@@ -2465,13 +2887,20 @@ export class Runner {
     if (workflow !== undefined) this.assertWorkflowClaim(task.id)
     this.startWorkflowStep(task.id, 'publish')
     try {
-      const pr = await forge.createPr(opts)
+      const pr =
+        nodeWorkspace?.publish === undefined
+          ? await forge.createPr(opts)
+          : await nodeWorkspace.publish(forge, opts, publishExec, () =>
+              this.assertWorkflowClaim(task.id),
+            )
       store.append(task.id, { type: 'pr.created', url: pr.url, number: pr.number })
       this.transition(task.id, 'pr_open')
       this.workflowCompleted = true
       this.finishWorkflowStep(task.id, 'Published', pr.url)
       await this.updateProposalPrLinks(task.id, reviewSummary, pr.url)
     } catch (err) {
+      if (err instanceof NodeExecutionLostError || err instanceof LeaseLostError) throw err
+      this.throwIfCancelled(task.id)
       const message = errMsg(err)
       const hint = isForgeAuthError(err)
         ? ` (forge needs a token: set it in the repository settings, or GH_TOKEN, GITLAB_TOKEN or FORGEJO_TOKEN in the amagi process environment)`
@@ -2493,7 +2922,7 @@ export class Runner {
           task.id,
           sessionId,
           {
-            cwd,
+            workspace,
             prompt: prFailurePrompt(current, branch, `${message}${hint}`),
             systemPrompt: prFailureSystemPrompt(),
             ...harnessStartOpts(config.harness.implement),
@@ -2557,7 +2986,7 @@ export class Runner {
         task.id,
         null,
         {
-          cwd,
+          workspace: this.localWorkspace(cwd),
           prompt:
             instructions === undefined
               ? demoPrompt({ task, outputDir, services })
@@ -2631,6 +3060,8 @@ export class Runner {
    * gets the uploaded videos in its description.
    */
   async recordDemoNow(taskId: string, instructions?: string): Promise<void> {
+    if (this.deps.nodeWorkspace !== undefined)
+      throw new Error('Demo recording requires a local workspace')
     const { store, tracker, config, repoRoot } = this.deps
     const forge = this.deps.forge ?? makePrDriver(config.forge.kind, config.forge.remote, this.exec)
     const stored = store.task(taskId)
@@ -2677,7 +3108,7 @@ export class Runner {
   private async parkAndResume(
     taskId: string,
     sessionId: string | null,
-    cwd: string,
+    workspace: TaskWorkspace,
     lease: Lease,
     budget: TaskBudget,
     approvedPlan: string | null = null,
@@ -2699,6 +3130,7 @@ export class Runner {
     const deadline = Date.now() + config.loop.questionParkTimeoutSec * 1000
     while (Date.now() < deadline) {
       this.throwIfCancelled(taskId)
+      this.deps.nodeWorkspace?.assertLive?.()
       this.throwIfBudgetExhausted(taskId, budget)
       if (lease.isLost) throw new LeaseLostError(taskId)
       if (this.isCancelled(taskId)) return null
@@ -2717,7 +3149,7 @@ export class Runner {
           taskId,
           sessionId,
           {
-            cwd,
+            workspace,
             prompt: this.scopeImplementation(
               answerPrompt(question.question, q.answer),
               approvedPlan,
@@ -2822,10 +3254,12 @@ export class Runner {
     const { store, config, workflow } = this.deps
     const implement = config.harness.implement
     const workflowReadOnly = workflow !== undefined && opts.permissions === 'read-only'
-    const { customStep, ...startOpts } = opts
-    const before = customStep && workflowReadOnly ? await this.snapshotWorktree(opts.cwd) : null
-    const runState = runStateDir(taskId)
-    mkdirSync(runState, { recursive: true })
+    const { workspace, customStep, oneShotSandbox, ...startOpts } = opts
+    const local = workspace.kind === 'local' ? workspace : null
+    const before =
+      local !== null && customStep && workflowReadOnly && !oneShotSandbox
+        ? await local.fingerprint()
+        : null
     const spawn = {
       ...startOpts,
       ...(workflow === undefined ? {} : { model: implement.model, effort: implement.effort }),
@@ -2835,27 +3269,49 @@ export class Runner {
         : role === 'review' || implement.seat === undefined
           ? {}
           : { seat: implement.seat }),
-      env: {
-        AMAGI_TASK_TOKEN:
-          workflowReadOnly || customStep || (workflow !== undefined && phase === 'demo')
-            ? ''
-            : store.token(taskId),
-        // The git shim scopes itself to the task worktree and the main
-        // checkout, and logs rejected calls into the run state dir.
-        AMAGI_WORKTREE: opts.cwd,
-        AMAGI_REPO_ROOT: this.deps.repoRoot,
-        AMAGI_RUN_STATE: runState,
-      },
     }
-    const reflogBefore = await headReflog(opts.cwd, this.exec)
-    if (customStep && reflogBefore === null) {
+    const reflogBefore = oneShotSandbox || local === null ? null : await local.reflog()
+    if (customStep && !oneShotSandbox && reflogBefore === null) {
       throw new Error(`${phase} cannot verify the worktree HEAD before starting`)
     }
     this.throwIfCancelled(taskId)
     if (workflow !== undefined) this.assertWorkflowClaim(taskId)
-    const seqBefore = store.recentEvents(taskId, 1)[0]?.seq ?? 0
-    const proc: AgentProcess =
-      resumeFrom === null ? harness.start(spawn) : harness.resume(resumeFrom, spawn)
+    const seqBefore = local === null ? 0 : (store.recentEvents(taskId, 1)[0]?.seq ?? 0)
+    let proc: RunningAgent
+    let location: Pick<Extract<EventBody, { type: 'agent.started' }>, 'cwd' | 'workspace'>
+    if (workspace.kind === 'local') {
+      const token =
+        workflowReadOnly || customStep || (workflow !== undefined && phase === 'demo')
+          ? ''
+          : store.token(taskId)
+      proc = workspace.startAgent(harness, resumeFrom, spawn, taskId, token)
+      location = { cwd: workspace.cwd }
+    } else {
+      const node = this.deps.nodeWorkspace
+      if (node === undefined) throw new Error('No node workspace is bound to this run')
+      const permissions = spawn.permissions ?? implement.permissions
+      if (permissions === 'bypass')
+        throw new Error('Node execution does not support bypass permissions')
+      const request: WorkspaceAgentRequest = {
+        role,
+        phase,
+        permissions,
+        prompt: spawn.prompt,
+        model: spawn.model,
+        effort: spawn.effort,
+        ...(spawn.systemPrompt === undefined ? {} : { systemPrompt: spawn.systemPrompt }),
+        ...(spawn.outputSchema === undefined ? {} : { outputSchema: spawn.outputSchema }),
+      }
+      const signal = this.checksAbort.signal
+      proc =
+        resumeFrom === null
+          ? await workspace.run(request, signal)
+          : await workspace.resume(resumeFrom, request, signal)
+      location = { workspace: { nodeId: node.nodeId, id: workspace.id } }
+    }
+    const harnessKind = workspace.kind === 'local' ? harness.kind : implement.kind
+    const seat = spawn.seat ?? harnessKind
+    const localPid = () => (local === null ? 0 : (proc.pid ?? 0))
     this.currentProcess = proc
     const step: ActiveWorkflowAgent | null =
       workflow === undefined
@@ -2865,6 +3321,7 @@ export class Runner {
             phase,
             process: proc,
             exited: false,
+            ...(oneShotSandbox && { oneShotSandbox }),
             stop: null,
             pauseRequested: false,
             quiesced: false,
@@ -2878,17 +3335,25 @@ export class Runner {
     }
     void proc.done.then(markExited, markExited)
     let budgetPausedForSeat = false
+    let budgetSpent: string | null = null
 
     // The store is the shared interrupt channel: `amagi stop` or the API parks
     // the task in `cancelled`, and this poll kills the agent process so a hung
     // harness is stopped without reaching into the runner process.
     const cancelWatch = setInterval(() => {
-      if (budgetPausedForSeat && proc.pid > 0) {
+      if (budgetPausedForSeat && localPid() > 0) {
         budget?.resume()
         budgetPausedForSeat = false
       }
       if (store.task(taskId)?.state === 'cancelled') this.cancelled = true
-      if (!this.cancelled && (step === null || this.workflowClaimActive(taskId))) return
+      if (oneShotSandbox || local === null) budgetSpent ??= budget?.spentReason() ?? null
+      if (
+        budgetSpent === null &&
+        !this.cancelled &&
+        (step === null || this.workflowClaimActive(taskId))
+      ) {
+        return
+      }
       clearInterval(cancelWatch)
       void this.stopAgent(proc).catch(() => undefined)
     }, 500)
@@ -2899,9 +3364,9 @@ export class Runner {
     let lastToolError: string | null = null
     let resultSummary: string | null = null
     let errorMessage: string | null = null
-    let budgetSpent: string | null = null
 
     try {
+      if (local === null) this.assertWorkflowClaim(taskId)
       // The resolved model only exists once the harness reports it (claude's
       // init line), so the started event lands on the first stream event.
       const effort = proc.effort ?? (workflow === undefined ? null : (spawn.effort ?? null))
@@ -2910,28 +3375,33 @@ export class Runner {
       let reportedSession: string | null = null
       let contextExceeded = false
       for await (const event of proc.events()) {
-        if (event.kind === 'status' && event.message.startsWith('waiting for seat ')) {
+        if (
+          local !== null &&
+          event.kind === 'status' &&
+          event.message.startsWith('waiting for seat ')
+        ) {
           budget?.pause()
           budgetPausedForSeat = budget !== null
         }
-        if (budgetPausedForSeat && proc.pid > 0) {
+        if (budgetPausedForSeat && localPid() > 0) {
           budget?.resume()
           budgetPausedForSeat = false
         }
         if (!started && event.kind !== 'status') {
           started = true
           model = proc.model ?? spawn.model ?? null
+          const pid = localPid()
           store.append(taskId, {
             type: 'agent.started',
             role,
-            harness: harness.kind,
-            seat: spawn.seat ?? harness.kind,
+            harness: harnessKind,
+            seat,
             model,
             effort,
             ...(this.deps.workerName === undefined ? {} : { worker: this.deps.workerName }),
-            cwd: opts.cwd,
+            ...location,
             resumed: resumeFrom !== null,
-            ...(proc.pid > 0 ? { pid: proc.pid } : {}),
+            ...(pid > 0 ? { pid } : {}),
           })
         }
         const sessionId = started ? (proc.sessionId ?? null) : null
@@ -2958,7 +3428,7 @@ export class Runner {
           store.append(taskId, {
             type: 'agent.stream',
             role,
-            event: event.kind === 'usage' ? { ...event, seat: spawn.seat ?? harness.kind } : event,
+            event: event.kind === 'usage' ? { ...event, seat } : event,
           })
         }
         if (this.observeContext(taskId, event, role)) {
@@ -2994,11 +3464,11 @@ export class Runner {
       })
       await step?.stop
       if (budgetSpent !== null) throw new BudgetExhaustedError(taskId, budgetSpent)
-      if (before !== null && !sameStrings(before, await this.snapshotWorktree(opts.cwd))) {
+      if (local !== null && before !== null && !sameStrings(before, await local.fingerprint())) {
         throw new Error(`${phase} modified the worktree during a read-only step`)
       }
-      if (customStep && reflogBefore !== null) {
-        const reflogAfter = await headReflog(opts.cwd, this.exec)
+      if (local !== null && customStep && reflogBefore !== null) {
+        const reflogAfter = await local.reflog()
         if (reflogAfter === null || !sameStrings(reflogBefore, reflogAfter)) {
           throw new Error(`${phase} changed the worktree HEAD outside the runner's commit path`)
         }
@@ -3038,7 +3508,9 @@ export class Runner {
       if (step !== null) await proc.done.catch(() => undefined)
       if (this.currentProcess === proc) this.currentProcess = null
       clearInterval(cancelWatch)
-      await this.recordGitBypass(taskId, opts.cwd, reflogBefore, seqBefore)
+      if (local !== null && reflogBefore !== null) {
+        await this.recordGitBypass(taskId, local, reflogBefore, seqBefore)
+      }
     }
   }
 
@@ -3049,13 +3521,13 @@ export class Runner {
    */
   private async recordGitBypass(
     taskId: string,
-    cwd: string,
-    before: string[] | null,
+    workspace: LocalTaskWorkspace,
+    before: string[],
     sinceSeq: number,
   ): Promise<void> {
     try {
-      const after = await headReflog(cwd, this.exec)
-      if (before === null || after === null) return
+      const after = await workspace.reflog()
+      if (after === null) return
       const { store } = this.deps
       const sanctioned = new Set(
         store
@@ -3076,8 +3548,8 @@ export class Runner {
    * over the loop defaults, since context windows differ between harnesses.
    */
   private contextLimits(): { warnTokens: number; maxTokens: number } {
-    const { config, harness } = this.deps
-    const overrides = config.loop.contextOverrides[harness.kind] ?? {}
+    const { config } = this.deps
+    const overrides = config.loop.contextOverrides[this.implementHarnessKind()] ?? {}
     return {
       warnTokens: overrides.warnTokens ?? config.loop.contextWarnTokens,
       maxTokens: overrides.maxTokens ?? config.loop.contextMaxTokens,
@@ -3117,7 +3589,7 @@ export class Runner {
    * reads this instead of the dead session's context, so it can pick up the
    * work without redoing it.
    */
-  private async handoffSummary(taskId: string, cwd: string): Promise<string> {
+  private async handoffSummary(taskId: string, workspace: TaskWorkspace): Promise<string> {
     const lines: string[] = []
     const events = this.deps.store.recentEvents(taskId, 200)
     for (const event of events.slice().reverse()) {
@@ -3131,8 +3603,9 @@ export class Runner {
         break
       }
     }
-    const status = await this.exec(['git', 'status', '--porcelain'], { cwd })
-    const dirty = status.stdout.trim()
+    const dirty = (
+      await (workspace.kind === 'local' ? workspace.status(false) : workspace.status())
+    ).trim()
     lines.push(
       dirty === ''
         ? 'No uncommitted changes in the worktree.'
@@ -3151,7 +3624,7 @@ export class Runner {
   private async runAgentWithRetry(
     taskId: string,
     resumeFrom: string | null,
-    opts: Parameters<Harness['start']>[0],
+    opts: RunnerAgentOptions,
     phase: string,
     lease: Lease | null,
     budget: TaskBudget | null,
@@ -3166,8 +3639,9 @@ export class Runner {
     let runOpts = opts
     let retryPrompt = opts.prompt
     const implement = config.harness.implement
+    const harnessKind = opts.workspace.kind === 'local' ? harness.kind : implement.kind
     const holdKey = usageHoldKey(
-      harness.kind,
+      harnessKind,
       opts.model ?? implement.model ?? null,
       opts.seat ?? implement.seat,
     )
@@ -3218,7 +3692,7 @@ export class Runner {
         // session a synthesized handoff of what the killed one did so the
         // work already in the worktree is not redone.
         this.contextRestarts++
-        const handoff = await this.handoffSummary(taskId, runOpts.cwd)
+        const handoff = await this.handoffSummary(taskId, runOpts.workspace)
         store.append(taskId, {
           type: 'run.restarted',
           phase,
@@ -3272,12 +3746,12 @@ export class Runner {
         const expiresAt = usageLimitExpiry(detail)
         const hold = recordUsageHold(
           holdKey,
-          harness.kind,
+          harnessKind,
           opts.model ?? implement.model ?? run.model,
           detail,
           expiresAt,
         )
-        const reason = `${harness.kind}+${hold.model} usage limit hold until ${new Date(expiresAt).toLocaleString()}`
+        const reason = `${harnessKind}+${hold.model} usage limit hold until ${new Date(expiresAt).toLocaleString()}`
         store.append(taskId, {
           type: 'retry.scheduled',
           attempt,
@@ -3310,6 +3784,7 @@ export class Runner {
       const deadline = Date.now() + delayMs
       while (Date.now() < deadline) {
         this.throwIfCancelled(taskId)
+        this.deps.nodeWorkspace?.assertLive?.()
         if (this.retryNowRequested) break
         await Bun.sleep(Math.min(100, deadline - Date.now()))
       }
@@ -3318,28 +3793,23 @@ export class Runner {
     }
   }
 
-  private async worktreeToolingFailures(cwd: string): Promise<CheckResult[]> {
-    try {
-      const { forge, repo } = this.deps.config
-      const base = await diffBase(this.exec, cwd, forge.remote, repo.baseBranch)
-      return await checkWorktreeTooling(this.exec, cwd, base)
-    } catch (error) {
-      return [{ command: 'amagi check-tooling guard', exitCode: 1, output: errMsg(error) }]
-    }
-  }
-
-  private async verifyWorktree(taskId: string, cwd: string, budget: TaskBudget): Promise<boolean> {
+  private async verifyWorktree(
+    taskId: string,
+    workspace: TaskWorkspace,
+    budget: TaskBudget,
+  ): Promise<boolean> {
     this.throwIfCancelled(taskId)
     this.startWorkflowStep(taskId, 'checks')
     this.transition(taskId, 'checks')
-    const results = await this.worktreeToolingFailures(cwd)
+    const results = await workspace.check(this.checksAbort.signal)
     this.throwIfCancelled(taskId)
     this.throwIfBudgetExhausted(taskId, budget)
-    const ok = results.length === 0
+    const failure = results.find(({ exitCode }) => exitCode !== 0)
+    const ok = failure === undefined
     this.deps.store.append(taskId, { type: 'checks.finished', ok, results })
-    this.finishWorkflowStep(taskId, ok ? 'Passed' : 'Failed', results[0]?.output)
+    this.finishWorkflowStep(taskId, ok ? 'Passed' : 'Failed', failure?.output)
     if (ok) return !this.parkOnOutcome(taskId, 'checksPassed', 'Worktree safety passed')
-    const reason = `Worktree safety failed: ${results[0]?.output}`
+    const reason = `Worktree safety failed: ${failure.output}`
     if (!this.parkOnOutcome(taskId, 'checksFailed', reason))
       this.transition(taskId, 'needs_human', reason)
     return false
@@ -3348,28 +3818,32 @@ export class Runner {
   /** Returns false when the agent changed nothing, which is a failure worth surfacing. */
   private async commit(
     task: TrackerTask,
-    cwd: string,
+    workspace: LocalTaskWorkspace,
     base: string,
     run: { summary: string; authored: string | null; model: string | null; effort: string | null },
+    publishExec?: Exec,
   ): Promise<boolean> {
-    rmSync(join(cwd, SCRATCH_DIR), { recursive: true, force: true })
+    const { cwd } = workspace
+    const runGit = publishExec ?? this.exec
+    workspace.removeScratch()
     await stageAndCommit(
-      this.exec,
+      runGit,
       task,
       cwd,
       run.summary,
       this.commitMeta(run.model, run.effort),
       run.authored,
+      publishExec === undefined,
     )
 
     // A clean worktree may still hold the agent's own commit from the session;
     // HEAD ahead of the base is work worth a PR, not the no_changes case.
-    const ref = await diffBase(this.exec, cwd, this.deps.config.forge.remote, base)
-    const ahead = await this.exec(['git', 'rev-list', '--count', `${ref}..HEAD`], { cwd })
+    const ref = await diffBase(runGit, cwd, this.deps.config.forge.remote, base)
+    const ahead = await runGit(['git', 'rev-list', '--count', `${ref}..HEAD`], { cwd })
     if (ahead.exitCode !== 0 || Number(ahead.stdout.trim()) === 0) return false
 
-    const sha = (await this.exec(['git', 'rev-parse', 'HEAD'], { cwd })).stdout.trim()
-    const subject = (await this.exec(['git', 'log', '-1', '--format=%s'], { cwd })).stdout.trim()
+    const sha = (await runGit(['git', 'rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    const subject = (await runGit(['git', 'log', '-1', '--format=%s'], { cwd })).stdout.trim()
     this.deps.store.append(task.id, {
       type: 'commit.created',
       sha,
@@ -3378,11 +3852,16 @@ export class Runner {
     return true
   }
 
+  private implementHarnessKind(): string {
+    const { config, harness, nodeWorkspace } = this.deps
+    return nodeWorkspace === undefined ? harness.kind : config.harness.implement.kind
+  }
+
   /** Commit footer provenance, falling back to the configured implement model like the PR body. */
   private commitMeta(model: string | null, effort: string | null): PrBodyMeta {
     const implement = this.deps.config.harness.implement
     return {
-      harness: this.deps.harness.kind,
+      harness: this.implementHarnessKind(),
       model: model ?? implement.model ?? null,
       effort: effort ?? implement.effort ?? null,
     }

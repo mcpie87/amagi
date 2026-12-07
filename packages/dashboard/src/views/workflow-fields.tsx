@@ -1,8 +1,11 @@
 import {
+  DEFAULT_WORKFLOW_NODE_WIDTH,
   issueWorkflowSteps,
   MAX_WORKFLOW_COORDINATE,
   MAX_WORKFLOW_CUSTOM_STEPS,
+  MAX_WORKFLOW_NODE_WIDTH,
   MAX_WORKFLOW_REVIEW_ROUNDS,
+  MIN_WORKFLOW_NODE_WIDTH,
   supportsCustomSteps,
   TaskWorkflow,
   usesIssueWorkflowFeatures,
@@ -10,27 +13,22 @@ import {
   type WorkflowGraph,
   type WorkflowNode,
   type WorkflowRoute,
+  type WorkflowStepKind,
+  workflowAtom,
+  workflowBlock,
   workflowDemoStep,
+  workflowNodeKinds,
   workflowRouteChoices,
   workflowRouteTarget,
   workflowStepChoices,
 } from '@amagi/core/workflow'
 import { Pencil } from 'lucide-react'
-import { type ReactNode, useId, useRef, useState } from 'react'
+import { type CSSProperties, type ReactNode, useId, useMemo, useRef, useState } from 'react'
 import type { SavedWorkflow } from '../workflows-api.ts'
 import { input, secondary } from './settings-ui.tsx'
 import { copyWorkflowSteps } from './workflow-copy.ts'
+import { atomCatalog, newTaskWorkflow, stepId } from './workflow-templates.ts'
 import { WorkflowViewport } from './workflow-viewport.tsx'
-
-export const newTaskWorkflow = TaskWorkflow.parse({
-  plan: 'Read the task and propose a plan with acceptance checks.',
-  planReview: 'Review the proposed plan against the task and repository.',
-  implement: 'Implement the approved plan. Keep existing behavior outside its scope.',
-  review: 'Check the change against the approved plan and report blocking findings.',
-  maxReviewRounds: 1,
-  demo: 'Demonstrate the change and show how to reproduce it.',
-  pullRequest: 'Describe what changed and how to verify it.',
-})
 
 type PromptKey = Exclude<keyof TaskWorkflow, 'graph' | 'inputs' | 'maxReviewRounds'>
 export type WorkflowDraft = TaskWorkflow & {
@@ -39,13 +37,12 @@ export type WorkflowDraft = TaskWorkflow & {
 type Position = WorkflowGraph['positions'][WorkflowNode]
 const connectionKeys = ['next', 'failed'] as const
 type ConnectionKey = (typeof connectionKeys)[number]
-type Port = { label: string; tone: 'continue' | 'retry' | 'park' } & (
+type Port = { label: string; tone: 'continue' | 'retry' | 'park'; direct?: true } & (
   | { route: WorkflowRoute }
   | { connection: string }
 )
 type Node = {
   title: string
-  kind: 'entry' | EditableStepKind
   prompt?: PromptKey
   description?: string
   next?: WorkflowRoute
@@ -53,22 +50,20 @@ type Node = {
 }
 
 const nodes: Record<WorkflowNode, Node> = {
-  start: { title: 'Start', kind: 'entry', next: 'start' },
-  plan: { title: 'Draft plan', kind: 'agent', prompt: 'plan', next: 'planned' },
-  planReview: { title: 'Review plan', kind: 'agent', prompt: 'planReview', next: 'planReviewed' },
+  start: { title: 'Start', next: 'start' },
+  plan: { title: 'Draft plan', prompt: 'plan', next: 'planned' },
+  planReview: { title: 'Review plan', prompt: 'planReview', next: 'planReviewed' },
   approval: {
     title: 'Approve plan?',
-    kind: 'human',
     description: 'Only the operator can approve the proposed plan.',
     ports: [
       { label: 'Approved', tone: 'continue', route: 'approved' },
       { label: 'Rejected / timed out', tone: 'park', route: 'rejected' },
     ],
   },
-  implement: { title: 'Implement', kind: 'agent', prompt: 'implement', next: 'implemented' },
+  implement: { title: 'Implement', prompt: 'implement', next: 'implemented' },
   checks: {
     title: 'Worktree safety',
-    kind: 'terminal',
     description: 'The runner refuses changes to check tooling. Add Terminal steps to run tests.',
     ports: [
       { label: 'Passed', tone: 'continue', route: 'checksPassed' },
@@ -77,7 +72,6 @@ const nodes: Record<WorkflowNode, Node> = {
   },
   review: {
     title: 'Review code',
-    kind: 'agent',
     prompt: 'review',
     description:
       'The runner determines blockers and applies review limits and any configured final pass before taking an outcome.',
@@ -89,44 +83,59 @@ const nodes: Record<WorkflowNode, Node> = {
   },
   fix: {
     title: 'Fix findings',
-    kind: 'agent',
     prompt: 'implement',
     description: 'The fixer uses the implementation prompt plus the current review findings.',
     next: 'fixed',
   },
   demo: {
     title: 'Record demo',
-    kind: 'agent',
     prompt: 'demo',
     description: 'Runs after the runner commits the reviewed work.',
     next: 'demoDone',
   },
   pullRequest: {
     title: 'Prepare PR',
-    kind: 'agent',
     prompt: 'pullRequest',
     description: 'The agent writes notes. Only the runner opens the pull request.',
     next: 'prPrepared',
   },
-  publish: { title: 'Publish PR', kind: 'terminal' },
-  parkPlan: { title: 'Park plan', kind: 'terminal' },
-  parkChecks: { title: 'Park worktree', kind: 'terminal' },
-  parkReview: { title: 'Park review', kind: 'terminal' },
+  publish: { title: 'Publish PR' },
+  parkPlan: { title: 'Park plan' },
+  parkChecks: { title: 'Park worktree' },
+  parkReview: { title: 'Park review' },
 }
 
 const nodeIds = Object.keys(nodes) as WorkflowNode[]
-const nodeWidth = 144
+const nodeWidth = DEFAULT_WORKFLOW_NODE_WIDTH
+const widthRange = { min: MIN_WORKFLOW_NODE_WIDTH, max: MAX_WORKFLOW_NODE_WIDTH }
 const stepSpacing = nodeWidth + 24
 const portCenter = (index: number) => 51 + 24 * index
 const inputCenter = 31
 const hasPortRows = (ports: readonly Port[]) =>
-  ports.length > 1 || (ports[0] !== undefined && 'connection' in ports[0])
+  ports.length > 1 || (ports[0] !== undefined && 'connection' in ports[0] && !ports[0].direct)
 const outputCenter = (ports: readonly Port[], index: number) =>
   hasPortRows(ports) ? portCenter(index) : inputCenter
 const tone = { continue: 'stroke-sky-ink', retry: 'stroke-violet-ink', park: 'stroke-red-ink' }
 const portColor = { continue: 'bg-sky-ink', retry: 'bg-violet-ink', park: 'bg-red-ink' }
 const portKey = (port: Port) => ('route' in port ? port.route : port.connection)
 const stepPorts = (step: WorkflowCustomStep): readonly Port[] => {
+  if (
+    step.kind === 'agent' &&
+    step.discussion === undefined &&
+    (step.continueOnFailure ||
+      (step.next === undefined &&
+        step.failed === undefined &&
+        Object.keys(step.connectionNames ?? {}).length === 0))
+  ) {
+    return [
+      {
+        connection: 'next',
+        label: 'Continue on success or failure',
+        tone: 'continue',
+        direct: true,
+      },
+    ]
+  }
   const names = { ...step.connectionNames }
   if (step.next !== undefined) names.next ??= step.kind === 'human' ? 'Answered' : 'Completed'
   if (step.failed !== undefined) names.failed ??= step.kind === 'human' ? 'Timed out' : 'Failed'
@@ -163,7 +172,7 @@ function builtInTarget(workflow: WorkflowDraft, route: WorkflowRoute) {
 }
 
 export function workflowCounts(workflow: TaskWorkflow) {
-  const counts = { nodes: 0, terminal: 0, agent: 0, human: 0, maxSteps: 0 }
+  const counts = { nodes: 0, terminal: 0, human: 0, agent: 0, workflow: 0, atom: 0, maxSteps: 0 }
   const outgoing = new Map<string, readonly (string | undefined)[]>()
   const { showBuiltIns } = workflowEditorMode(workflow.graph)
   for (const id of showBuiltIns ? nodeIds : (['start'] as const)) {
@@ -174,15 +183,16 @@ export function workflowCounts(workflow: TaskWorkflow) {
         'route' in port ? builtInTarget(workflow, port.route) : undefined,
       ),
     )
-    if (node.kind !== 'entry') {
+    const kind = workflowNodeKinds[id]
+    if (kind !== 'entry') {
       counts.nodes++
-      counts[node.kind]++
+      counts[kind]++
     }
   }
   for (const { id, kind, next, failed } of workflow.graph.steps ?? []) {
     outgoing.set(id, [next, failed])
     counts.nodes++
-    if (kind === 'terminal' || kind === 'agent' || kind === 'human') counts[kind]++
+    if (isEditableStepKind(kind)) counts[kind]++
   }
 
   const path = new Set<string>()
@@ -204,10 +214,19 @@ const kindLabel = {
   terminal: 'Terminal',
   human: 'Human',
   agent: 'Agent',
+  workflow: 'Workflow',
+  atom: 'Atom',
 } as const
 type EditableStepKind = keyof typeof kindLabel
 const isEditableStepKind = (kind: string): kind is EditableStepKind =>
   Object.hasOwn(kindLabel, kind)
+
+function normalizeDiscussion(step: WorkflowCustomStep, graph: WorkflowGraph) {
+  if (step.kind !== 'agent' || step.discussion === undefined) delete step.discussion
+  else if (step.discussion === 'workspace-write' && !graph.customOnly) step.discussion = 'read-only'
+  return step
+}
+
 const moveKeys: Record<string, Position> = {
   ArrowUp: { x: 0, y: -16 },
   ArrowDown: { x: 0, y: 16 },
@@ -222,9 +241,10 @@ type CanvasNode = {
   builtIn?: WorkflowNode
   custom?: WorkflowCustomStep
   title: string
-  kind: Node['kind'] | WorkflowCustomStep['kind']
+  kind: WorkflowStepKind
   ports: readonly Port[]
   position: Position
+  width: number
 }
 
 const nodeHeight = (ports: readonly Port[]) => (hasPortRows(ports) ? 46 + 24 * ports.length : 62)
@@ -232,20 +252,24 @@ const clampPosition = ({ x, y }: Position): Position => ({
   x: Math.max(-MAX_WORKFLOW_COORDINATE, Math.min(MAX_WORKFLOW_COORDINATE, Math.round(x))),
   y: Math.max(-MAX_WORKFLOW_COORDINATE, Math.min(MAX_WORKFLOW_COORDINATE, Math.round(y))),
 })
+const clampWidth = (width: number) =>
+  Math.max(MIN_WORKFLOW_NODE_WIDTH, Math.min(MAX_WORKFLOW_NODE_WIDTH, Math.round(width)))
 
 function stepPosition(
   origin: Position,
-  items: readonly Pick<CanvasNode, 'position' | 'ports'>[],
-  { height = nodeHeight([]), preferRight = false } = {},
+  items: readonly Pick<CanvasNode, 'position' | 'ports' | 'width'>[],
+  { width = nodeWidth, height = nodeHeight([]), preferRight = false } = {},
 ): Position {
-  const occupied = items.map(({ position, ports }) => ({
+  const occupied = items.map(({ position, ports, width }) => ({
     ...position,
+    width,
     height: nodeHeight(ports),
   }))
   const free = ({ x, y }: Position) =>
     occupied.every(
       (item) =>
-        Math.abs(item.x - x) >= nodeWidth + 8 ||
+        item.x >= x + width + 8 ||
+        x >= item.x + item.width + 8 ||
         item.y >= y + height + 8 ||
         y >= item.y + item.height + 8,
     )
@@ -272,8 +296,8 @@ function stepPosition(
 }
 
 const inlet = (node: Position): Position => ({ x: node.x, y: node.y + inputCenter })
-const outlet = (node: Position, ports: readonly Port[], index: number) => ({
-  x: node.x + nodeWidth,
+const outlet = (node: Position, ports: readonly Port[], index: number, width: number) => ({
+  x: node.x + width,
   y: node.y + outputCenter(ports, index),
 })
 
@@ -282,26 +306,25 @@ function connectionWire(from: Position, to: Position): string {
   return `M ${from.x} ${from.y} C ${from.x + bend} ${from.y} ${to.x - bend} ${to.y} ${to.x} ${to.y}`
 }
 
-function stepId(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
+const inspectorMin = 30
+const inspectorMax = 70
 
 export function WorkflowGraphEditor({
   workflow,
   library,
+  workflowId,
   onChange,
   workspace = false,
+  standaloneLaunch = false,
   taskRunner = false,
   children,
 }: {
   workflow: WorkflowDraft
-  library?: readonly SavedWorkflow[]
+  library?: readonly SavedWorkflow[] | undefined
+  workflowId?: string | undefined
   onChange: (workflow: WorkflowDraft) => void
   workspace?: boolean
+  standaloneLaunch?: boolean
   taskRunner?: boolean
   children?: ReactNode
 }) {
@@ -315,21 +338,67 @@ export function WorkflowGraphEditor({
   const previous = past.at(-1)
   const [insertError, setInsertError] = useState('')
   const editor = useRef<HTMLElement>(null)
+  const [inspectorWidth, setInspectorWidth] = useState(32)
+  const inspectorDrag = useRef<{ x: number; width: number }>(null)
   const marker = useId()
   const titleField = useRef<HTMLInputElement>(null)
-  const automaticStepTitles = useRef(new Set<string>())
+  const automaticStepTitles = useRef(new Map<string, boolean>())
   const connectionFields = useRef<Record<string, HTMLInputElement>>({})
   const [connectionDrafts, setConnectionDrafts] = useState<Record<string, Record<string, string>>>(
     {},
   )
   const { graph } = workflow
-  const { positions, routes, steps = [], titles } = graph
+  const { positions, routes, steps = [], titles, widths } = graph
   const selectedId =
     !showBuiltIns && nodeIds.some((id) => id === selection.id) ? 'start' : selection.id
   const builtIn = nodeIds.find((id) => id === selectedId) ?? 'plan'
   const node = nodes[builtIn]
   const custom = steps.find((step) => step.id === selectedId)
-  const selectedKind = custom?.kind ?? node.kind
+  const canSandbox =
+    custom?.kind === 'terminal' || custom?.block?.steps.every(({ kind }) => kind === 'terminal')
+  const sandboxImages = [
+    ...new Set(steps.flatMap(({ sandboxImage }) => (sandboxImage ? [sandboxImage] : []))),
+  ]
+  const sourceKind =
+    custom?.kind === 'atom' || custom?.kind === 'workflow' ? custom.kind : undefined
+  const sourceLabel = sourceKind === 'atom' ? 'atom' : 'workflow'
+  const { customOnly } = graph
+  const sourceGroups = useMemo(() => {
+    if (sourceKind === undefined) return []
+    const saved =
+      library?.filter(
+        ({ id, workflow }) =>
+          id !== workflowId && workflowAtom(workflow.graph) === (sourceKind === 'atom'),
+      ) ?? []
+    const groups =
+      sourceKind === 'atom'
+        ? atomCatalog(saved).groups
+        : [{ heading: '', entries: saved.map((atom) => ({ atom })) }]
+    return groups.map(({ heading, entries }) => ({
+      heading,
+      options: entries.map(({ atom: { id, name, workflow } }) => {
+        const block =
+          taskRunner && usesIssueWorkflowFeatures(workflow)
+            ? undefined
+            : workflowBlock(name, workflow)
+        return {
+          id,
+          name,
+          inputs: workflow.inputs,
+          block:
+            !customOnly && block?.steps.some(({ discussion }) => discussion === 'workspace-write')
+              ? undefined
+              : block,
+        }
+      }),
+    }))
+  }, [sourceKind, customOnly, library, taskRunner, workflowId])
+  const keepAutomaticTitle = (step: WorkflowCustomStep) => {
+    const automatic = automaticStepTitles.current.get(step.id) ?? step.title === step.block?.name
+    automaticStepTitles.current.set(step.id, automatic)
+    return automatic
+  }
+  const selectedKind = custom?.kind ?? workflowNodeKinds[builtIn]
   const prompt = custom ? undefined : node.prompt
   const titleFor = (id: WorkflowNode) => titles?.[id]?.trim() || nodes[id].title
   const editWorkflow = (next: WorkflowDraft) => {
@@ -349,10 +418,14 @@ export function WorkflowGraphEditor({
     setSelected({ id: item.id })
   }
   const updateStep = (id: string, patch: Partial<WorkflowCustomStep>) =>
-    changeGraph({ steps: steps.map((step) => (step.id === id ? { ...step, ...patch } : step)) })
+    changeGraph({
+      steps: steps.map((step) =>
+        step.id === id ? normalizeDiscussion({ ...step, ...patch }, graph) : step,
+      ),
+    })
   const changeTitle = (title: string) => {
     if (custom) {
-      automaticStepTitles.current.delete(custom.id)
+      automaticStepTitles.current.set(custom.id, false)
       updateStep(custom.id, { title })
       return
     }
@@ -371,7 +444,8 @@ export function WorkflowGraphEditor({
   const addStep = () => {
     if (steps.length >= MAX_WORKFLOW_CUSTOM_STEPS) return
     const anchor = custom?.position ?? positions[builtIn]
-    const origin = clampPosition({ x: anchor.x + stepSpacing, y: anchor.y })
+    const anchorWidth = custom?.width ?? widths?.[builtIn] ?? nodeWidth
+    const origin = clampPosition({ x: anchor.x + anchorWidth + 24, y: anchor.y })
     const step: WorkflowCustomStep = {
       id: stepId(),
       kind: 'agent',
@@ -379,7 +453,7 @@ export function WorkflowGraphEditor({
       title: nextStepTitle('agent'),
       prompt: '',
     }
-    automaticStepTitles.current.add(step.id)
+    automaticStepTitles.current.set(step.id, true)
     changeGraph({ steps: [...steps, step] })
     setSelected({ id: step.id })
     requestAnimationFrame(() => titleField.current?.focus())
@@ -397,6 +471,7 @@ export function WorkflowGraphEditor({
         .map((item) => ({
           ...item,
           next: item.next === step.id ? undefined : item.next,
+          continueOnFailure: item.next === step.id ? undefined : item.continueOnFailure,
           failed: item.failed === step.id ? undefined : item.failed,
         })),
     })
@@ -406,11 +481,12 @@ export function WorkflowGraphEditor({
   }
   const resetLayout = () => {
     const defaults = newTaskWorkflow.graph.positions
-    const occupied: Pick<CanvasNode, 'position' | 'ports'>[] = (
+    const occupied: Pick<CanvasNode, 'position' | 'ports' | 'width'>[] = (
       showBuiltIns ? nodeIds : (['start'] as const)
     ).map((id) => ({
       position: defaults[id],
       ports: portsFor(nodes[id]),
+      width: nodeWidth,
     }))
     const placed: WorkflowCustomStep[] = []
     for (const step of steps) {
@@ -418,10 +494,14 @@ export function WorkflowGraphEditor({
       const position = stepPosition({ x: 24, y: 170 }, occupied, {
         height: nodeHeight(ports),
       })
-      occupied.push({ position, ports })
-      placed.push({ ...step, position })
+      occupied.push({ position, ports, width: nodeWidth })
+      placed.push({ ...step, position, width: undefined })
     }
-    changeGraph(steps.length ? { positions: defaults, steps: placed } : { positions: defaults })
+    changeGraph(
+      steps.length
+        ? { positions: defaults, widths: undefined, steps: placed }
+        : { positions: defaults, widths: undefined },
+    )
   }
 
   const allNodes: CanvasNode[] = [
@@ -429,9 +509,10 @@ export function WorkflowGraphEditor({
       id,
       builtIn: id,
       title: titleFor(id),
-      kind: nodes[id].kind,
+      kind: workflowNodeKinds[id],
       ports: portsFor(nodes[id]),
       position: positions[id],
+      width: widths?.[id] ?? nodeWidth,
     })),
     ...steps.map((step) => ({
       id: step.id,
@@ -440,6 +521,7 @@ export function WorkflowGraphEditor({
       title: step.title.trim() || 'Untitled step',
       ports: stepPorts(step),
       position: step.position,
+      width: step.width ?? nodeWidth,
     })),
   ]
   const display = showBuiltIns
@@ -447,6 +529,7 @@ export function WorkflowGraphEditor({
     : allNodes.filter((item) => item.id === 'start' || item.custom !== undefined)
   const nodeById = new Map(allNodes.map((item) => [item.id, item]))
   const selectedItem = nodeById.get(selectedId)
+  const namedPorts = selectedItem?.ports.filter((port) => !port.direct)
   const selectedTitle = selectedItem?.title ?? node.title
   const selectedPort =
     selection.index === undefined ? undefined : selectedItem?.ports[selection.index]
@@ -476,17 +559,48 @@ export function WorkflowGraphEditor({
     !standaloneAction &&
     (insertOutcome !== undefined || (insertRoute !== undefined && supportsCustomSteps(insertRoute)))
   const blocks =
-    insertPort && (useAsBase || insertDemo || insertSteps)
+    !taskRunner && insertPort && (useAsBase || insertDemo || insertSteps)
       ? library?.filter(
-          ({ workflow: block }) =>
-            (insertDemo && workflowDemoStep(block.graph) !== undefined) ||
-            (block.graph.steps?.every(({ kind }) => isEditableStepKind(kind)) !== false &&
-              (useAsBase ||
-                (insertSteps &&
-                  (issueMode || !usesIssueWorkflowFeatures(block)) &&
-                  issueWorkflowSteps(block.graph) !== undefined))),
+          ({ id, workflow: block }) =>
+            id !== workflowId &&
+            ((insertDemo && workflowDemoStep(block.graph) !== undefined) ||
+              (block.graph.steps?.every(({ kind }) => isEditableStepKind(kind)) !== false &&
+                (useAsBase ||
+                  (insertSteps &&
+                    (issueMode || !usesIssueWorkflowFeatures(block)) &&
+                    issueWorkflowSteps(block.graph) !== undefined)))),
         )
       : undefined
+  const selectSource = (id: string) => {
+    const source = sourceGroups.flatMap(({ options }) => options).find((source) => source.id === id)
+    if (!custom || !source?.block) return
+    const automaticTitle = keepAutomaticTitle(custom)
+    const block = source.block
+    editWorkflow({
+      ...workflow,
+      inputs: [
+        ...new Set([
+          ...(workflow.inputs?.map((name) => name.trim()) ?? []),
+          ...(source.inputs ?? []),
+        ]),
+      ],
+      graph: {
+        ...graph,
+        steps: steps.map((step) =>
+          step.id === custom.id
+            ? {
+                ...step,
+                block,
+                sandboxImage: block.steps.every(({ kind }) => kind === 'terminal')
+                  ? step.sandboxImage
+                  : undefined,
+                title: automaticTitle ? block.name : step.title,
+              }
+            : step,
+        ),
+      },
+    })
+  }
   const insert = (block: TaskWorkflow) => {
     if (useAsBase) {
       editWorkflow(block)
@@ -511,18 +625,23 @@ export function WorkflowGraphEditor({
       return {
         ...step,
         [insertOutcome]: copied.entry,
+        continueOnFailure: insertPort?.direct,
         connectionNames: label?.trim() ? { ...names, [insertOutcome]: label } : names,
       }
     })
-    const occupied: Pick<CanvasNode, 'position' | 'ports'>[] = [...display]
+    const occupied: Pick<CanvasNode, 'position' | 'ports' | 'width'>[] = [...display]
     for (const step of copied.steps) {
       const ports = stepPorts(step)
+      const width = step.width ?? nodeWidth
       const position = stepPosition(
-        clampPosition({ x: selectedItem.position.x + stepSpacing, y: selectedItem.position.y }),
+        clampPosition({
+          x: selectedItem.position.x + selectedItem.width + 24,
+          y: selectedItem.position.y,
+        }),
         occupied,
-        { height: nodeHeight(ports) },
+        { width, height: nodeHeight(ports) },
       )
-      occupied.push({ position, ports })
+      occupied.push({ position, ports, width })
       placed.push({ ...step, position })
     }
     const result = readWorkflow({
@@ -571,10 +690,14 @@ export function WorkflowGraphEditor({
     ) {
       updateStep(selectedItem.id, {
         [selectedPort.connection]: undefined,
-        connectionNames: {
-          ...selectedItem.custom.connectionNames,
-          [selectedPort.connection]: selectedPort.label,
-        },
+        ...(selectedPort.direct
+          ? { continueOnFailure: undefined }
+          : {
+              connectionNames: {
+                ...selectedItem.custom.connectionNames,
+                [selectedPort.connection]: selectedPort.label,
+              },
+            }),
       })
     }
     setSelected({ id: selectedItem.id })
@@ -600,7 +723,7 @@ export function WorkflowGraphEditor({
                 name,
               ]),
             )
-      updateStep(item.id, { [outcome]: target, connectionNames })
+      updateStep(item.id, { [outcome]: target, connectionNames, continueOnFailure: port.direct })
       const drafts = connectionDrafts[item.id]
       if (outcome !== port.connection && drafts) {
         const { [port.connection]: name, ...remaining } = drafts
@@ -612,8 +735,11 @@ export function WorkflowGraphEditor({
     return true
   }
   const addConnection = (step: WorkflowCustomStep) => {
-    const key = stepId()
-    updateStep(step.id, { connectionNames: { ...step.connectionNames, [key]: '' } })
+    const key = step.continueOnFailure ? 'next' : stepId()
+    updateStep(step.id, {
+      continueOnFailure: undefined,
+      connectionNames: { ...step.connectionNames, [key]: '' },
+    })
     setSelected({ id: step.id })
     requestAnimationFrame(() => connectionFields.current[key]?.focus())
   }
@@ -633,11 +759,14 @@ export function WorkflowGraphEditor({
     clearConnectionDraft(step.id, key)
     setSelected({ id: step.id })
   }
+  const sandboxPad = sandboxImages.length ? 12 : 0
   const bounds = {
-    left: Math.min(...display.map(({ position }) => position.x)),
-    top: Math.min(...display.map(({ position }) => position.y)),
-    right: Math.max(...display.map(({ position }) => position.x)) + nodeWidth + 18,
-    bottom: Math.max(...display.map(({ position, ports }) => position.y + nodeHeight(ports))),
+    left: Math.min(...display.map(({ position }) => position.x)) - sandboxPad,
+    top: Math.min(...display.map(({ position }) => position.y)) - 2 * sandboxPad,
+    right: Math.max(...display.map(({ position, width }) => position.x + width)) + 18,
+    bottom:
+      Math.max(...display.map(({ position, ports }) => position.y + nodeHeight(ports))) +
+      sandboxPad,
   }
   const move = (id: string, point: Position) => {
     const item = display.find((item) => item.id === id)
@@ -648,6 +777,31 @@ export function WorkflowGraphEditor({
     if (item.builtIn === undefined) updateStep(id, { position })
     else changeGraph({ positions: { ...positions, [item.builtIn]: position } })
   }
+  const resize = (id: string, width: number, point?: Position) => {
+    const item = display.find((item) => item.id === id)
+    if (!item) return
+    const nextWidth = clampWidth(width)
+    const nextPosition = point ? clampPosition(point) : item.position
+    selectNode(item)
+    if (
+      nextWidth === item.width &&
+      nextPosition.x === item.position.x &&
+      nextPosition.y === item.position.y
+    )
+      return
+    const storedWidth = nextWidth === nodeWidth ? undefined : nextWidth
+    if (item.builtIn === undefined) {
+      updateStep(id, { width: storedWidth, position: nextPosition })
+    } else {
+      const updatedWidths = { ...widths }
+      if (storedWidth === undefined) delete updatedWidths[item.builtIn]
+      else updatedWidths[item.builtIn] = storedWidth
+      changeGraph({
+        positions: { ...positions, [item.builtIn]: nextPosition },
+        widths: Object.keys(updatedWidths).length ? updatedWidths : undefined,
+      })
+    }
+  }
 
   return (
     <section
@@ -656,9 +810,12 @@ export function WorkflowGraphEditor({
       aria-label="Workflow editor"
       className={`grid min-w-0 bg-surface ${
         workspace
-          ? 'min-h-0 flex-1 grid-rows-[minmax(0,1.3fr)_minmax(0,1fr)] @min-[48rem]:grid-cols-[minmax(0,1fr)_minmax(15rem,25%)] @min-[48rem]:grid-rows-1'
+          ? 'min-h-0 flex-1 grid-rows-[minmax(0,1.3fr)_minmax(0,1fr)] @min-[48rem]:grid-cols-[minmax(0,1fr)_0.5rem_var(--inspector-width)] @min-[48rem]:grid-rows-1'
           : 'overflow-hidden rounded-lg border border-line'
       }`}
+      style={
+        workspace ? ({ '--inspector-width': `${inspectorWidth}%` } as CSSProperties) : undefined
+      }
       onKeyDown={(event) => {
         if (
           event.defaultPrevented ||
@@ -692,6 +849,8 @@ export function WorkflowGraphEditor({
           }
         }}
         onMove={move}
+        onResize={resize}
+        widthRange={widthRange}
         workspace={workspace}
         actions={(fit) => (
           <>
@@ -731,7 +890,7 @@ export function WorkflowGraphEditor({
           </>
         )}
       >
-        {(preview, { beginMove, beginConnection, leaveFit }) => {
+        {(preview, { beginMove, beginResize, beginConnection, leaveFit }) => {
           const connection = preview?.kind === 'connect' ? preview : undefined
           const sourceNode = connection && nodeById.get(connection.id)
           const source = connection && sourceNode?.ports[connection.index]
@@ -740,15 +899,73 @@ export function WorkflowGraphEditor({
           const positionById = new Map(
             display.map((item) => [
               item.id,
-              preview?.kind === 'move' && preview.id === item.id
+              (preview?.kind === 'move' || preview?.kind === 'resize') && preview.id === item.id
                 ? clampPosition(preview.position)
                 : item.position,
             ]),
           )
+          const widthById = new Map(
+            display.map((item) => [
+              item.id,
+              preview?.kind === 'resize' && preview.id === item.id
+                ? clampWidth(preview.width)
+                : item.width,
+            ]),
+          )
+          const rectangles = sandboxImages.length
+            ? display.map(({ id, position, ports, custom, width }) => {
+                const { x, y } = positionById.get(id) ?? position
+                return {
+                  id,
+                  image: custom?.sandboxImage,
+                  left: x,
+                  top: y,
+                  right: x + (widthById.get(id) ?? width),
+                  bottom: y + nodeHeight(ports),
+                }
+              })
+            : []
+          const frames = sandboxImages.flatMap((image) => {
+            const members = rectangles.filter((item) => item.image === image)
+            const box = {
+              id: image,
+              image,
+              left: Math.min(...members.map(({ left }) => left)),
+              top: Math.min(...members.map(({ top }) => top)),
+              right: Math.max(...members.map(({ right }) => right)),
+              bottom: Math.max(...members.map(({ bottom }) => bottom)),
+            }
+            return rectangles.some(
+              (item) =>
+                item.image !== image &&
+                item.left < box.right + sandboxPad &&
+                item.top < box.bottom + sandboxPad &&
+                item.right > box.left - sandboxPad &&
+                item.bottom > box.top - 2 * sandboxPad,
+            )
+              ? members
+              : [box]
+          })
           const from = connection && positionById.get(connection.id)
           const to = hovered && positionById.get(hovered)
           return (
             <>
+              {frames.map(({ id, image, left, top, right, bottom }) => (
+                <div
+                  key={id}
+                  className="absolute rounded-lg border border-sky-edge bg-sky-soft"
+                  style={{
+                    left: left - sandboxPad,
+                    top: top - 2 * sandboxPad,
+                    width: right - left + 2 * sandboxPad,
+                    height: bottom - top + 3 * sandboxPad,
+                  }}
+                >
+                  <span className="block truncate px-2 py-0.5 text-xs font-medium text-sky-ink">
+                    Sandbox: {image}
+                  </span>
+                </div>
+              ))}
               <svg width="1" height="1" className="absolute top-0 left-0 overflow-visible">
                 <title>Workflow connections</title>
                 <defs>
@@ -773,7 +990,7 @@ export function WorkflowGraphEditor({
                     const toPosition = positionById.get(targetId)
                     if (!fromPosition || !toPosition) return null
                     const wire = connectionWire(
-                      outlet(fromPosition, ports, index),
+                      outlet(fromPosition, ports, index, widthById.get(id) ?? item.width),
                       inlet(toPosition),
                     )
                     const selected = id === selectedId && selection.index === index
@@ -817,7 +1034,12 @@ export function WorkflowGraphEditor({
                 {connection && sourceNode && source && from && (
                   <path
                     d={connectionWire(
-                      outlet(from, sourceNode.ports, connection.index),
+                      outlet(
+                        from,
+                        sourceNode.ports,
+                        connection.index,
+                        widthById.get(sourceNode.id) ?? sourceNode.width,
+                      ),
                       to ? inlet(to) : connection.point,
                     )}
                     className={tone[source.tone]}
@@ -830,22 +1052,32 @@ export function WorkflowGraphEditor({
               </svg>
               {display.map((item) => {
                 const { id, kind, ports, title } = item
+                const discussion = kind === 'agent' && item.custom?.discussion !== undefined
                 const { x, y } = positionById.get(id) ?? item.position
+                const width = widthById.get(id) ?? item.width
                 const connectable = choices.includes(id)
                 const acceptsDrop = allowed.includes(id)
                 const portRows = hasPortRows(ports)
-                const shape =
-                  kind === 'entry' || (kind === 'terminal' && !portRows)
-                    ? 'rounded-full'
-                    : 'rounded-lg'
+                const showKind =
+                  !portRows ||
+                  kind === 'workflow' ||
+                  kind === 'atom' ||
+                  (kind === 'agent' && item.custom)
+                const pill = kind === 'entry' || (kind === 'terminal' && !portRows)
+                const shape = pill ? 'rounded-full' : 'rounded-lg'
+                const resizeBar = pill ? 'after:inset-y-3' : 'after:inset-y-1'
                 return (
                   <div
                     key={id}
                     style={{
                       left: x,
                       top: y,
-                      width: nodeWidth,
-                      zIndex: preview?.kind === 'move' && preview.id === id ? 1 : 0,
+                      width,
+                      zIndex:
+                        (preview?.kind === 'move' || preview?.kind === 'resize') &&
+                        preview.id === id
+                          ? 1
+                          : 0,
                     }}
                     className={`pointer-events-auto absolute border bg-raised shadow-sm ${shape} ${
                       (connection ? acceptsDrop : connectable)
@@ -857,6 +1089,49 @@ export function WorkflowGraphEditor({
                             : 'border-line-strong'
                     }`}
                   >
+                    <span
+                      aria-hidden="true"
+                      title="Drag to resize step"
+                      className={`absolute inset-y-1 -left-1.5 z-[5] w-3 touch-none cursor-ew-resize after:pointer-events-none after:absolute ${resizeBar} after:left-1/2 after:w-0.5 after:-translate-x-1/2 after:rounded-full after:bg-transparent hover:after:bg-amber-ink`}
+                      onPointerDown={(event) => {
+                        event.stopPropagation()
+                        beginResize(event, id, item.position, item.width, 'left')
+                      }}
+                    />
+                    <hr
+                      tabIndex={0}
+                      aria-label={`Resize ${title}`}
+                      aria-orientation="vertical"
+                      aria-valuemin={MIN_WORKFLOW_NODE_WIDTH}
+                      aria-valuemax={MAX_WORKFLOW_NODE_WIDTH}
+                      aria-valuenow={width}
+                      title="Drag to resize step"
+                      className={`absolute inset-y-1 -right-1.5 z-[5] m-0 h-auto w-3 touch-none cursor-ew-resize border-0 bg-transparent outline-none after:pointer-events-none after:absolute ${resizeBar} after:left-1/2 after:w-0.5 after:-translate-x-1/2 after:rounded-full after:bg-transparent hover:after:bg-amber-ink focus-visible:after:bg-amber-ink`}
+                      onPointerDown={(event) => {
+                        event.stopPropagation()
+                        beginResize(event, id, item.position, item.width, 'right')
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.altKey || event.ctrlKey || event.metaKey) return
+                        let nextWidth: number
+                        switch (event.key) {
+                          case 'ArrowRight':
+                            nextWidth = Math.min(MAX_WORKFLOW_NODE_WIDTH, width + 16)
+                            break
+                          case 'ArrowLeft':
+                            nextWidth = Math.max(MIN_WORKFLOW_NODE_WIDTH, width - 16)
+                            break
+                          case 'Home':
+                            nextWidth = nodeWidth
+                            break
+                          default:
+                            return
+                        }
+                        event.preventDefault()
+                        leaveFit()
+                        resize(id, nextWidth)
+                      }}
+                    />
                     {kind !== 'entry' && (
                       <span
                         aria-hidden="true"
@@ -877,7 +1152,13 @@ export function WorkflowGraphEditor({
                     )}
                     <button
                       type="button"
-                      aria-label={title}
+                      aria-label={
+                        item.custom?.sandboxImage
+                          ? `${title} (Runs in sandbox)`
+                          : discussion
+                            ? `${title} (Discussion)`
+                            : title
+                      }
                       aria-pressed={selectedId === id && selectedPort === undefined}
                       title={connectable ? `Connect ${selectedPort?.label} to ${title}` : title}
                       className={`flex w-full cursor-grab flex-col items-center justify-center ${shape} px-1 text-sm font-medium text-fg-strong hover:bg-raised-strong active:cursor-grabbing ${
@@ -899,9 +1180,14 @@ export function WorkflowGraphEditor({
                       }}
                     >
                       <span className="w-full truncate">{title}</span>
-                      {!portRows && isEditableStepKind(kind) && (
+                      {item.custom?.sandboxImage && (
+                        <span className="font-mono text-[10px] uppercase text-sky-ink">
+                          Sandbox
+                        </span>
+                      )}
+                      {!item.custom?.sandboxImage && showKind && isEditableStepKind(kind) && (
                         <span className="font-mono text-[10px] uppercase text-fg-faint">
-                          {kindLabel[kind]}
+                          {discussion ? 'Discussion' : kindLabel[kind]}
                         </span>
                       )}
                     </button>
@@ -926,7 +1212,7 @@ export function WorkflowGraphEditor({
                             <div
                               key={key}
                               className={
-                                portRows || (!canConnect && kind !== 'entry')
+                                portRows || (!canConnect && kind !== 'entry' && !outcome.direct)
                                   ? `group flex h-5 items-center rounded border bg-sunken font-mono text-[10px] ${
                                       !canConnect
                                         ? 'border-line text-fg-muted'
@@ -957,14 +1243,18 @@ export function WorkflowGraphEditor({
                                   onClick={
                                     canConnect
                                       ? () => setSelected({ id, index })
-                                      : item.custom
+                                      : item.custom && !outcome.direct
                                         ? rename
                                         : undefined
                                   }
-                                  onDoubleClick={canConnect && item.custom ? rename : undefined}
+                                  onDoubleClick={
+                                    canConnect && item.custom && !outcome.direct
+                                      ? rename
+                                      : undefined
+                                  }
                                 >
                                   {portRows && <span className="truncate">{label}</span>}
-                                  {(canConnect || item.builtIn === 'start') && (
+                                  {(canConnect || !portRows) && (
                                     <span
                                       aria-hidden="true"
                                       style={
@@ -987,7 +1277,7 @@ export function WorkflowGraphEditor({
                                   {label}
                                 </span>
                               )}
-                              {item.custom && (
+                              {item.custom && !outcome.direct && (
                                 <button
                                   type="button"
                                   aria-label={`Edit connection name: ${label}`}
@@ -1010,10 +1300,62 @@ export function WorkflowGraphEditor({
           )
         }}
       </WorkflowViewport>
+      {workspace && (
+        <hr
+          tabIndex={0}
+          aria-label="Workflow inspector width"
+          aria-controls={`${marker}-inspector`}
+          aria-orientation="vertical"
+          aria-valuemin={inspectorMin}
+          aria-valuemax={inspectorMax}
+          aria-valuenow={Math.round(inspectorWidth)}
+          title="Drag to resize inspector"
+          className="hidden h-full touch-none cursor-col-resize select-none border-t-0 border-l border-line hover:bg-raised-strong focus-visible:bg-raised-strong @min-[48rem]:block"
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0) return
+            inspectorDrag.current = { x: event.clientX, width: inspectorWidth }
+            event.currentTarget.focus()
+            event.currentTarget.setPointerCapture(event.pointerId)
+          }}
+          onPointerMove={(event) => {
+            const drag = inspectorDrag.current
+            const width = editor.current?.clientWidth
+            if (!drag || !width || !event.currentTarget.hasPointerCapture(event.pointerId)) return
+            const next = drag.width + ((drag.x - event.clientX) / width) * 100
+            setInspectorWidth(Math.max(inspectorMin, Math.min(inspectorMax, next)))
+          }}
+          onLostPointerCapture={() => {
+            inspectorDrag.current = null
+          }}
+          onKeyDown={(event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey) return
+            let width: number
+            switch (event.key) {
+              case 'ArrowLeft':
+                width = Math.min(inspectorMax, inspectorWidth + 2)
+                break
+              case 'ArrowRight':
+                width = Math.max(inspectorMin, inspectorWidth - 2)
+                break
+              case 'Home':
+                width = inspectorMin
+                break
+              case 'End':
+                width = inspectorMax
+                break
+              default:
+                return
+            }
+            event.preventDefault()
+            setInspectorWidth(width)
+          }}
+        />
+      )}
       <section
+        id={`${marker}-inspector`}
         aria-label="Workflow inspector"
         className={`flex min-w-0 flex-col gap-3 break-words border-t border-line px-4 py-3 ${
-          workspace ? 'min-h-0 overflow-auto @min-[48rem]:border-l @min-[48rem]:border-t-0' : ''
+          workspace ? 'min-h-0 overflow-auto @min-[48rem]:border-t-0' : ''
         } ${selectedId === 'start' ? '[&>*:not(:first-child)]:hidden' : ''}`}
       >
         <div>
@@ -1024,13 +1366,30 @@ export function WorkflowGraphEditor({
           {selectedId === 'start' && (
             <p className="text-sm text-fg-muted">Add steps to build your workflow.</p>
           )}
+          {standaloneLaunch && graph.customOnly && selectedId === 'start' && (
+            <label className="mt-2 flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={graph.createWorktree === true}
+                onChange={(event) =>
+                  changeGraph({ createWorktree: event.target.checked ? true : undefined })
+                }
+              />
+              <span>
+                Create a separate worktree
+                <span className="block text-fg-muted">
+                  Applies to runs from Tasks. Otherwise, steps run in the selected checkout.
+                </span>
+              </span>
+            </label>
+          )}
         </div>
         {custom ? (
           <fieldset className="space-y-2">
-            {selectedItem?.ports.length ? (
+            {namedPorts?.length ? (
               <legend className="text-sm font-medium">Connections</legend>
             ) : null}
-            {selectedItem?.ports.map((port) => {
+            {namedPorts?.map((port) => {
               const key = portKey(port)
               const fieldId = `${marker}-${key}`
               const draft = connectionDrafts[custom.id]?.[key] ?? port.label
@@ -1147,11 +1506,13 @@ export function WorkflowGraphEditor({
               onChange={(event) => {
                 const kind = event.target.value
                 if (!isEditableStepKind(kind) || kind === custom.kind) return
+                const automaticTitle = keepAutomaticTitle(custom)
                 updateStep(custom.id, {
                   kind,
-                  title: automaticStepTitles.current.has(custom.id)
-                    ? nextStepTitle(kind)
-                    : custom.title,
+                  block: undefined,
+                  sandboxImage: undefined,
+                  continueOnFailure: undefined,
+                  title: automaticTitle ? nextStepTitle(kind) : custom.title,
                 })
               }}
             >
@@ -1162,6 +1523,82 @@ export function WorkflowGraphEditor({
               ))}
             </select>
           </label>
+        )}
+        {sourceKind && custom && (
+          <div className="text-sm">
+            <label htmlFor={`${marker}-step-source`}>Source {sourceLabel}</label>
+            <select
+              id={`${marker}-step-source`}
+              aria-describedby={`${marker}-step-source-help`}
+              className={input}
+              value={custom.block ? 'snapshot' : ''}
+              onChange={(event) => selectSource(event.target.value)}
+            >
+              {custom.block ? (
+                <option value="snapshot" disabled>
+                  {custom.block.name}
+                </option>
+              ) : (
+                <option value="" disabled>
+                  {sourceKind === 'atom'
+                    ? 'Choose an atom'
+                    : sourceGroups[0]?.options.length
+                      ? 'Choose a saved workflow'
+                      : 'No saved workflows available'}
+                </option>
+              )}
+              {sourceGroups.map(({ heading, options }) => {
+                const items = options.map(({ id, name, block }) => (
+                  <option key={id} value={id} disabled={block === undefined}>
+                    {name}
+                    {block === undefined && ' (unavailable)'}
+                  </option>
+                ))
+                return heading ? (
+                  <optgroup key={heading} label={heading}>
+                    {items}
+                  </optgroup>
+                ) : (
+                  items
+                )
+              })}
+            </select>
+            <p id={`${marker}-step-source-help`} className="text-fg-muted">
+              This step uses a copy of the source as it was when selected.
+            </p>
+          </div>
+        )}
+        {custom?.kind === 'agent' && (
+          <div className="text-sm">
+            <label htmlFor={`${marker}-execution-mode`}>Execution mode</label>
+            <select
+              id={`${marker}-execution-mode`}
+              className={input}
+              aria-describedby={custom.discussion ? `${marker}-execution-mode-help` : undefined}
+              value={custom.discussion ?? 'once'}
+              onChange={(event) => {
+                const mode = event.target.value
+                updateStep(custom.id, {
+                  continueOnFailure: undefined,
+                  discussion:
+                    mode === 'read-only' || (mode === 'workspace-write' && graph.customOnly)
+                      ? mode
+                      : undefined,
+                })
+              }}
+            >
+              <option value="once">One-shot Agent</option>
+              <option value="read-only">Discussion (read-only)</option>
+              {graph.customOnly && (
+                <option value="workspace-write">Discussion (workspace write)</option>
+              )}
+            </select>
+            {custom.discussion && (
+              <p id={`${marker}-execution-mode-help`} className="text-fg-muted">
+                The agent waits for an opening message in the task's Run tab.
+              </p>
+            )}
+          </div>
         )}
         <label className="block text-sm">
           Step title
@@ -1227,6 +1664,29 @@ export function WorkflowGraphEditor({
                 else if (prompt !== undefined) editWorkflow({ ...workflow, [prompt]: value })
               }}
             />
+          </label>
+        )}
+        {canSandbox && custom && (
+          <label className="block text-sm">
+            Sandbox image (optional)
+            <input
+              className={input}
+              list={`${marker}-sandbox-images`}
+              maxLength={255}
+              placeholder="Local Podman image"
+              value={custom.sandboxImage ?? ''}
+              onChange={(event) =>
+                updateStep(custom.id, { sandboxImage: event.target.value || undefined })
+              }
+            />
+            <datalist id={`${marker}-sandbox-images`}>
+              {sandboxImages.map((image) => (
+                <option key={image} value={image} />
+              ))}
+            </datalist>
+            <span className="text-fg-muted">
+              Consecutive steps using the same image share a container. No network or host mounts.
+            </span>
           </label>
         )}
         {custom?.kind === 'terminal' && (
@@ -1309,11 +1769,16 @@ export function readWorkflow(
     inputs: inputs?.length ? inputs : undefined,
     graph: {
       ...graph,
-      steps: graph.steps?.map((step) => ({
-        ...step,
-        command: step.kind === 'terminal' ? step.command : undefined,
-        prompt: step.prompt?.trim() || undefined,
-      })),
+      steps: graph.steps?.map((step) =>
+        normalizeDiscussion(
+          {
+            ...step,
+            command: step.kind === 'terminal' ? step.command : undefined,
+            prompt: step.prompt?.trim() ?? '',
+          },
+          graph,
+        ),
+      ),
     },
   })
   if (result.success) return { workflow: result.data }
@@ -1330,7 +1795,11 @@ export function readWorkflow(
     if (customField === 'title') label = `${title}: Step title`
     if (customField === 'prompt') label = `${title}: Step instructions`
     if (customField === 'command') label = `${title}: Shell command`
-    if (customField === 'next' || customField === 'failed') label = title
+    if (customField === 'sandboxImage') label = `${title}: Sandbox image`
+    if (customField === 'block')
+      label = `${title}: Source ${step?.kind === 'atom' ? 'atom' : 'workflow'}`
+    if (customField === 'next' || customField === 'failed' || customField === 'continueOnFailure')
+      label = title
     if (customField === 'connectionNames') label = `${title}: Connection name`
   }
   return { error: `${label}: ${issue?.message ?? 'Invalid workflow input.'}` }

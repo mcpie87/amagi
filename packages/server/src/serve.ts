@@ -1,12 +1,14 @@
 import { resolve, sep } from 'node:path'
 import type { Notifier, RunServiceApi, WorkerActivity, Workspace, Workspaces } from '@amagi/core'
 import { BeadsTracker, errMsg, InteractionTimings, loadLiveRuns, RequestTimings } from '@amagi/core'
+import type { NodeRegistry } from '@amagi/core/node-registry'
 import { hostAllowed } from './access.ts'
 import { createApp } from './app.ts'
 import { startBeadsGcPoller } from './beads-gc-poller.ts'
 import { type EpicClosePoller, startEpicClosePoller } from './epic-close-poller.ts'
 import { type GatePoller, startGatePoller } from './gate-poller.ts'
 import { type MentionWatcher, startMentionWatcher } from './mention-watcher.ts'
+import { loopbackNodeBindings } from './node-routes.ts'
 import { type OrphanRecovery, recoverOrphanedRuns } from './orphan-recovery.ts'
 import type { Poller } from './poller.ts'
 import {
@@ -47,6 +49,7 @@ export type ServeOptions = {
   runner?: RunServiceApi | undefined
   /** The repo key the runner is bound to; its settings apply live to it. */
   runnerRepo?: string | undefined
+  nodes?: NodeRegistry | undefined
 }
 
 /**
@@ -337,6 +340,7 @@ export function serve({
   runnerRepo,
   runnerFactory,
   workflowTriggers = false,
+  nodes,
 }: ServeOptions) {
   const runners = new Map<string, RunServiceApi>()
   const runnerErrors = new Map<string, string>()
@@ -428,24 +432,49 @@ export function serve({
     queueConflictResolution: repoPollers.queueConflictResolution,
     liveRuns: () => loadLiveRuns(),
     ...(workflowAutomation === undefined ? {} : { workflowAutomation }),
+    nodes,
   })
+  const allowNodeHttp = process.env.AMAGI_NODE_ALLOW_HTTP === '1'
+  const trustNodeProxy = process.env.AMAGI_NODE_TRUST_LOOPBACK_PROXY === '1'
+  const proxyHost = process.env.AMAGI_HTTPS_PROXY_HOST?.toLowerCase()
   const server = Bun.serve({
     hostname: host,
     port,
     // Bun cuts a connection after 10 idle seconds by default, which kills the `amagi ask`
     // long-poll, the SSE streams and a chat turn whose agent is thinking.
     idleTimeout: 0,
-    async fetch(req) {
+    async fetch(req, server) {
+      const url = new URL(req.url)
+      const nodeRequest = nodes !== undefined && url.pathname.startsWith('/api/node/')
+      const bindings =
+        (nodeRequest && allowNodeHttp) ||
+        (trustNodeProxy && req.headers.get('x-forwarded-proto') === 'https')
+          ? loopbackNodeBindings(
+              req,
+              server.hostname,
+              server.requestIP(req)?.address,
+              allowNodeHttp,
+              trustNodeProxy,
+              proxyHost,
+            )
+          : undefined
       // Static assets are refused too: the index page is what a rebinding page would read.
-      if (!hostAllowed(req.headers.get('host') ?? new URL(req.url).host, host)) {
+      if (
+        !hostAllowed(req.headers.get('host') ?? url.host, host) &&
+        bindings?.trustedProxyHost === undefined
+      ) {
         return new Response('host not allowed', { status: 403 })
       }
-      if (staticDir !== undefined && !new URL(req.url).pathname.startsWith('/api')) {
-        return staticAsset(staticDir, new URL(req.url).pathname)
+      if (staticDir !== undefined && !url.pathname.startsWith('/api')) {
+        return staticAsset(staticDir, url.pathname)
       }
-      return app.fetch(req)
+      const nodeSecureTransport =
+        bindings?.nodeSecureTransport === true ||
+        (server.protocol === 'https' && url.protocol === 'https:')
+      return app.fetch(req, { ...bindings, nodeSecureTransport })
     },
   })
+  nodes?.fenceOrphanedLeases()
   const stopWorkflowTriggers = workflowAutomation?.start()
   return {
     hostname: server.hostname,

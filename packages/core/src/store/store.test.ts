@@ -14,6 +14,25 @@ beforeEach(() => {
 })
 
 describe('Store', () => {
+  test('retains the execution node on a remote attempt but clears it on a local claim', () => {
+    const executionNode = {
+      nodeId: 'edge-node',
+      workspaceId: 'attempt-workspace',
+      workerId: 'coding-worker',
+      seat: 'shared-seat',
+    }
+    store.append('bd-1', {
+      type: 'task.claimed',
+      title: 'Run remotely',
+      tracker: 'beads',
+      executionNode,
+    })
+    store.append('bd-1', { type: 'task.state', from: 'claimed', to: 'needs_human' })
+    expect(store.task('bd-1')?.executionNode).toEqual(executionNode)
+    claim()
+    expect(store.task('bd-1')?.executionNode).toBeUndefined()
+  })
+
   test('activeChatAgents reports only chats without an exit event', () => {
     store.append('bd-1', {
       type: 'agent.started',

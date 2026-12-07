@@ -317,6 +317,7 @@ export class CodexTranslator {
 export type CodexHarnessOptions = {
   bin?: string | string[] | undefined
   seat?: string
+  container?: string
 }
 
 type CodexModelCacheEntry = { slug?: string; visibility?: string }
@@ -329,10 +330,12 @@ export class CodexHarness implements Harness {
   readonly replacesSystemPromptOnResume = false
   private readonly bin: string[]
   private readonly seat: string | undefined
+  private readonly container: string | undefined
 
   constructor(opts: CodexHarnessOptions = {}) {
     this.bin = [opts.bin ?? 'codex'].flat()
     this.seat = opts.seat
+    this.container = opts.container
   }
 
   start(opts: AgentStartOptions): AgentProcess {
@@ -361,6 +364,7 @@ export class CodexHarness implements Harness {
   }
 
   resume(sessionId: string, opts: AgentStartOptions): AgentProcess {
+    if (this.container !== undefined) throw new Error('Workflow sandbox Codex is one-shot')
     return this.spawn(this.argv(opts, sessionId), opts)
   }
 
@@ -373,7 +377,7 @@ export class CodexHarness implements Harness {
       // `resume` has no `-C`; it reuses the cwd the thread was started with,
       // which `Bun.spawn`'s own `cwd` option below already pins to the same
       // worktree.
-      argv.push('-C', opts.cwd)
+      argv.push('-C', this.container === undefined ? opts.cwd : '/workspace')
     }
 
     if (opts.model) argv.push('--model', opts.model)
@@ -387,7 +391,17 @@ export class CodexHarness implements Harness {
     // operator's sessions and would inject tracker workflow into every turn.
     argv.push('-c', 'features.hooks=false')
 
-    if (opts.permissions === 'bypass') {
+    if (this.container !== undefined) {
+      // The unprivileged container and read-only workspace replace the nested CLI sandbox.
+      argv.push(
+        '--dangerously-bypass-approvals-and-sandbox',
+        '--skip-git-repo-check',
+        '-c',
+        'cli_auth_credentials_store="file"',
+        '-c',
+        'shell_environment_policy.inherit="none"',
+      )
+    } else if (opts.permissions === 'bypass') {
       argv.push('--dangerously-bypass-approvals-and-sandbox')
     } else if (opts.permissions === 'read-only' && sessionId === null) {
       argv.push('-s', 'read-only')
@@ -407,11 +421,31 @@ export class CodexHarness implements Harness {
   private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
     const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
     opts = { ...opts, seat }
+    const podman = this.container === undefined ? {} : { podman: true as const }
+    if (this.container !== undefined) {
+      argv = [
+        'podman',
+        '--remote=false',
+        'exec',
+        '--interactive',
+        '--workdir=/workspace',
+        '--env=HOME=/tmp/amagi-codex',
+        '--env=CODEX_HOME=/tmp/amagi-codex',
+        '--',
+        this.container,
+        ...argv,
+      ]
+    }
     return spawnAgent(
       argv,
       opts,
-      new CodexTranslator(new CodexRolloutContext(opts.env?.CODEX_HOME ?? codexHome()).read),
+      new CodexTranslator(
+        this.container === undefined
+          ? new CodexRolloutContext(opts.env?.CODEX_HOME ?? codexHome()).read
+          : undefined,
+      ),
       {
+        ...podman,
         seat,
         // codex reports no resolved model over the stream, so the requested one
         // is all the harness knows.

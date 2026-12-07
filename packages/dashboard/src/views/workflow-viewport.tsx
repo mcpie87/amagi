@@ -13,10 +13,16 @@ type Point = { x: number; y: number }
 type View = Point & { scale: number }
 type Move = { id: string; position: Point }
 type Outlet = { id: string; index: number }
-type Drag = ({ kind: 'move' } & Move) | ({ kind: 'connect' } & Outlet)
+type ResizeEdge = 'left' | 'right'
+type Resize = { id: string; position: Point; width: number; edge: ResizeEdge }
+type Drag =
+  | ({ kind: 'move' } & Move)
+  | ({ kind: 'connect' } & Outlet)
+  | ({ kind: 'resize' } & Resize)
 type Preview =
   | ({ kind: 'move' } & Move)
   | ({ kind: 'connect'; point: Point; target: string | undefined } & Outlet)
+  | { kind: 'resize'; id: string; position: Point; width: number }
 type Gesture = {
   pointer: number
   capture: HTMLElement
@@ -32,6 +38,8 @@ export function WorkflowViewport({
   children,
   onConnect,
   onMove,
+  onResize,
+  widthRange,
   workspace,
 }: {
   actions: (fit: () => void) => ReactNode
@@ -40,12 +48,21 @@ export function WorkflowViewport({
     preview: Preview | undefined,
     controls: {
       beginMove: (event: PointerEvent<HTMLButtonElement>, id: string, position: Point) => void
+      beginResize: (
+        event: PointerEvent<HTMLElement>,
+        id: string,
+        position: Point,
+        width: number,
+        edge: ResizeEdge,
+      ) => void
       beginConnection: (event: PointerEvent<HTMLButtonElement>, outlet: Outlet) => void
       leaveFit: () => void
     },
   ) => ReactNode
   onConnect: (outlet: Outlet, target: string) => void
   onMove: (id: string, position: Point) => void
+  onResize: (id: string, width: number, position: Point) => void
+  widthRange: { min: number; max: number }
   workspace: boolean
 }) {
   const canvas = useRef<HTMLElement>(null)
@@ -164,6 +181,16 @@ export function WorkflowViewport({
       }
       if (event.type === 'pointerup') onMove(moved.id, moved.position)
       else setPreview(moved)
+    } else if (drag?.kind === 'resize') {
+      const delta = (drag.edge === 'right' ? dx : -dx) / current.view.scale
+      const width = Math.max(widthRange.min, Math.min(widthRange.max, drag.width + delta))
+      const position =
+        drag.edge === 'left'
+          ? { x: drag.position.x + (drag.width - width), y: drag.position.y }
+          : drag.position
+      const resized = { kind: 'resize' as const, id: drag.id, width, position }
+      if (event.type === 'pointerup') onResize(resized.id, resized.width, resized.position)
+      else setPreview(resized)
     } else {
       setManualView({ ...current.view, x: current.view.x + dx, y: current.view.y + dy })
     }
@@ -200,8 +227,9 @@ export function WorkflowViewport({
           +
         </button>
         <span id={instructions} className="text-xs text-fg-muted">
-          Drag an output to a highlighted input. Select a wire to delete it. Drag the background to
-          pan, scroll to zoom, or use the arrow keys to move a focused step.
+          Drag an output to a highlighted input. Select a wire to delete it. Drag a step edge to
+          resize it. Drag the background to pan, scroll to zoom, or use the arrow keys to move a
+          focused step.
         </span>
       </header>
       <section
@@ -252,6 +280,8 @@ export function WorkflowViewport({
         >
           {children(preview, {
             beginMove: (event, id, position) => begin(event, { kind: 'move', id, position }),
+            beginResize: (event, id, position, width, edge) =>
+              begin(event, { kind: 'resize', id, position, width, edge }),
             beginConnection: (event, outlet) => begin(event, { kind: 'connect', ...outlet }),
             leaveFit: () => setManualView(view),
           })}

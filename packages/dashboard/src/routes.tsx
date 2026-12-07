@@ -60,7 +60,7 @@ export const tasksRoute = createRoute({
     repo?: string
     epic?: string
     tab?: 'new' | 'manual'
-    draft?: string
+    draftRepo?: string
     taskWorkflow?: string
   } => ({
     ...(typeof search.issue === 'string' ? { issue: search.issue } : {}),
@@ -69,7 +69,6 @@ export const tasksRoute = createRoute({
     ...(typeof search.epic === 'string' ? { epic: search.epic } : {}),
     ...(search.tab === 'new' || search.tab === 'manual' ? { tab: search.tab } : {}),
     ...(typeof search.draftRepo === 'string' ? { draftRepo: search.draftRepo } : {}),
-    ...(typeof search.draft === 'string' ? { draft: search.draft } : {}),
     ...(typeof search.taskWorkflow === 'string' ? { taskWorkflow: search.taskWorkflow } : {}),
   }),
   component: TasksView,

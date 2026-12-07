@@ -159,7 +159,7 @@ describe('state machine', () => {
   })
 
   test('skipping stages is rejected', () => {
-    expect(canTransition('claimed', 'implementing')).toBe(false)
+    expect(canTransition('claimed', 'checks')).toBe(false)
     expect(canTransition('implementing', 'pr_open')).toBe(false)
     expect(canTransition('committed', 'checks')).toBe(false)
   })

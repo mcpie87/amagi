@@ -19,8 +19,10 @@ export type BoardSource = {
 
 export type BoardCard = {
   repo: BoardRepo
-  issue: Issue
-  /** amagi's run for the issue; null while it has never been claimed. */
+  id: string
+  title: string
+  priority: number | null
+  /** Null for an issue that has never been run. */
   task: ProjectedTask | null
   stage: Stage
   claimSkip: ReadyTask['claimSkip']
@@ -74,13 +76,30 @@ export function buildBoard(sources: BoardSource[]): { cards: BoardCard[]; epics:
       const parent = issue.parent === null ? null : (byId.get(issue.parent) ?? null)
       cards.push({
         repo: source.repo,
-        issue,
+        id: issue.id,
+        title: issue.title,
+        priority: issue.priority,
         task,
         stage: taskStage({ status: issue.status, ready: ready.has(issue.id) }, task?.state ?? null),
         claimSkip: ready.get(issue.id)?.claimSkip,
         runner: source.runner?.tasks[issue.id],
         epicId: issue.parent,
         epicTitle: issue.parent === null ? null : (parent?.title ?? issue.parent),
+      })
+    }
+    for (const task of source.tasks) {
+      if (task.tracker !== 'amagi') continue
+      cards.push({
+        repo: source.repo,
+        id: task.id,
+        title: task.title,
+        priority: null,
+        task,
+        stage: taskStage({ status: 'open', ready: false }, task.state),
+        claimSkip: undefined,
+        runner: source.runner?.tasks[task.id],
+        epicId: null,
+        epicTitle: null,
       })
     }
   }

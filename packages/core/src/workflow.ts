@@ -6,6 +6,9 @@ export const WORKFLOW_HUMAN_QUESTION_PREFIX = 'workflow-human-'
 
 export const MAX_WORKFLOW_COORDINATE = 4000
 export const MAX_WORKFLOW_CUSTOM_STEPS = 20
+export const DEFAULT_WORKFLOW_NODE_WIDTH = 144
+export const MIN_WORKFLOW_NODE_WIDTH = 112
+export const MAX_WORKFLOW_NODE_WIDTH = 560
 
 const WorkflowNode = z.enum([
   'start',
@@ -25,33 +28,156 @@ const WorkflowNode = z.enum([
 ])
 export type WorkflowNode = z.infer<typeof WorkflowNode>
 
+export const workflowNodeKinds = {
+  start: 'entry',
+  plan: 'agent',
+  planReview: 'agent',
+  approval: 'human',
+  implement: 'agent',
+  checks: 'terminal',
+  review: 'agent',
+  fix: 'agent',
+  demo: 'agent',
+  pullRequest: 'agent',
+  publish: 'terminal',
+  parkPlan: 'terminal',
+  parkChecks: 'terminal',
+  parkReview: 'terminal',
+} as const satisfies Record<WorkflowNode, 'entry' | 'agent' | 'human' | 'terminal'>
+
+const WorkflowCustomStepKind = z.enum([
+  'human',
+  'agent',
+  'terminal',
+  'openMergeRequest',
+  'closeIssue',
+  'recordDemo',
+  'workflow',
+  'atom',
+])
+export const WorkflowStepKind = z.enum(['entry', ...WorkflowCustomStepKind.options])
+export type WorkflowStepKind = z.infer<typeof WorkflowStepKind>
+
 const coordinate = z.number().int().min(-MAX_WORKFLOW_COORDINATE).max(MAX_WORKFLOW_COORDINATE)
+const nodeWidth = z.number().int().min(MIN_WORKFLOW_NODE_WIDTH).max(MAX_WORKFLOW_NODE_WIDTH)
 const WorkflowPosition = z.strictObject({ x: coordinate, y: coordinate })
 const Destination = WorkflowNode.or(z.uuid())
 const Park = z.enum(['parkPlan', 'parkChecks', 'parkReview'])
 const prompt = z.string().trim().min(1)
 const stepPrompt = z.union([z.literal(''), prompt]).default('')
 
-const WorkflowCustomStep = z
+const WorkflowStepFields = z
   .strictObject({
     id: z.uuid(),
-    slot: z.enum(['beforeApproval', 'beforeChecks', 'beforePublish']).optional(),
-    kind: z
-      .enum(['human', 'agent', 'terminal', 'openMergeRequest', 'closeIssue', 'recordDemo'])
-      .default('agent'),
+    kind: WorkflowCustomStepKind.default('agent'),
+    discussion: z.enum(['read-only', 'workspace-write']).optional(),
     title: prompt,
     prompt: stepPrompt,
     command: prompt.refine((value) => !value.includes('\0'), 'Invalid shell command').optional(),
+    sandboxImage: z
+      .string()
+      .trim()
+      .max(255)
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9./_:@-]*$/, 'Enter a local Podman image name')
+      .optional(),
     description: prompt.optional(),
     position: WorkflowPosition,
+    width: nodeWidth.optional(),
     next: Destination.optional(),
     failed: Destination.optional(),
+    continueOnFailure: z.literal(true).optional(),
     connectionNames: z.partialRecord(z.enum(['next', 'failed']).or(z.uuid()), prompt).optional(),
   })
   .refine((step) => step.kind !== 'terminal' || step.command !== undefined, {
     path: ['command'],
     message: 'A terminal step needs a command',
   })
+  .refine((step) => step.discussion === undefined || step.kind === 'agent', {
+    path: ['discussion'],
+    message: 'Only Agent steps can run a discussion',
+  })
+  .refine(
+    (step) =>
+      step.sandboxImage === undefined ||
+      step.kind === 'terminal' ||
+      step.kind === 'workflow' ||
+      step.kind === 'atom',
+    { path: ['sandboxImage'], message: 'Only Terminal steps can run in a sandbox' },
+  )
+  .refine(
+    (step) =>
+      step.continueOnFailure === undefined ||
+      (step.kind === 'agent' &&
+        step.discussion === undefined &&
+        step.next !== undefined &&
+        step.failed === undefined &&
+        Object.keys(step.connectionNames ?? {}).length === 0),
+    {
+      path: ['continueOnFailure'],
+      message: 'A direct continuation requires a one-shot Agent with no named outcomes',
+    },
+  )
+
+const WorkflowBlockStep = WorkflowStepFields.safeExtend({
+  kind: WorkflowCustomStepKind.exclude(['workflow', 'atom', 'recordDemo']).default('agent'),
+})
+const maxBlockSteps = MAX_WORKFLOW_CUSTOM_STEPS ** 2
+const WorkflowBlock = z
+  .strictObject({
+    name: prompt,
+    start: z.uuid(),
+    steps: z.array(WorkflowBlockStep).min(1).max(maxBlockSteps),
+  })
+  .refine(
+    ({ start, steps }) => {
+      const ids = new Set(steps.map(({ id }) => id))
+      return (
+        ids.size === steps.length &&
+        ids.has(start) &&
+        steps.every(
+          ({ next, failed }) =>
+            (next === undefined || ids.has(next)) && (failed === undefined || ids.has(failed)),
+        )
+      )
+    },
+    { path: ['steps'], message: 'Workflow block outcomes must stay inside the block' },
+  )
+
+const WorkflowCustomStep = WorkflowStepFields.safeExtend({
+  slot: z.enum(['beforeApproval', 'beforeChecks', 'beforePublish']).optional(),
+  block: WorkflowBlock.optional(),
+})
+  .refine(
+    (step) => (step.kind === 'workflow' || step.kind === 'atom') === (step.block !== undefined),
+    {
+      path: ['block'],
+      message: 'Select a source for the step',
+    },
+  )
+  .refine(
+    ({ kind, block }) => {
+      if (kind !== 'atom' || block === undefined) return true
+      const step = block.steps[0]
+      return (
+        block.steps.length === 1 &&
+        step?.kind === 'terminal' &&
+        step.next === undefined &&
+        step.failed === undefined
+      )
+    },
+    { path: ['block'], message: 'An Atom must contain one Terminal step without outcomes' },
+  )
+  .refine(
+    (step) =>
+      step.sandboxImage === undefined ||
+      step.block === undefined ||
+      step.block.steps.every(({ kind }) => kind === 'terminal'),
+    {
+      path: ['sandboxImage'],
+      message: 'A sandboxed block must contain only Terminal steps',
+    },
+  )
+export type WorkflowBlock = z.infer<typeof WorkflowBlock>
 export type WorkflowCustomStep = Omit<z.infer<typeof WorkflowCustomStep>, 'slot'>
 const isStartAction = (kind: WorkflowCustomStep['kind']) => kind === 'recordDemo'
 
@@ -113,6 +239,7 @@ export const workflowRouteDefault = (route: WorkflowRoute) => defaultTargets[rou
 const WorkflowGraph = z
   .strictObject({
     customOnly: z.literal(true).optional(),
+    createWorktree: z.literal(true).optional(),
     positions: z.record(WorkflowNode, WorkflowPosition),
     routes: WorkflowRoutes,
     steps: z
@@ -123,6 +250,7 @@ const WorkflowGraph = z
       })
       .optional(),
     titles: z.partialRecord(WorkflowNode, prompt).optional(),
+    widths: z.partialRecord(WorkflowNode, nodeWidth).optional(),
   })
   .transform(({ steps, routes, ...graph }) => {
     const updatedRoutes = { ...routes }
@@ -167,28 +295,96 @@ export function workflowRouteTarget(graph: WorkflowGraph, route: WorkflowRoute):
   return graph.routes[route] ?? defaultTargets[route]
 }
 
-export function issueWorkflowSteps(graph: WorkflowGraph) {
+export function expandWorkflowGraph(graph: WorkflowGraph): WorkflowGraph {
+  if (!graph.steps?.some(({ block }) => block !== undefined)) return graph
+  const used = new Set(graph.steps.map(({ id }) => id))
+  let serial = 0
+  const allocate = () => {
+    let id: string
+    do {
+      id = `00000000-0000-4000-8000-${(++serial).toString(16).padStart(12, '0')}`
+    } while (used.has(id))
+    used.add(id)
+    return id
+  }
+  const steps: WorkflowCustomStep[] = []
+  for (const step of graph.steps) {
+    const { block } = step
+    if (block === undefined) {
+      steps.push(step)
+      continue
+    }
+    const ids = new Map(
+      block.steps.map(({ id }) => [id, id === block.start ? step.id : allocate()]),
+    )
+    for (const child of block.steps) {
+      steps.push({
+        ...child,
+        ...(step.sandboxImage && { sandboxImage: step.sandboxImage }),
+        id: ids.get(child.id) as string,
+        ...(child.id === block.start && { title: step.title, position: step.position }),
+        next: child.next === undefined ? step.next : ids.get(child.next),
+        failed: child.continueOnFailure
+          ? undefined
+          : child.failed === undefined
+            ? step.failed
+            : ids.get(child.failed),
+      })
+    }
+  }
+  return { ...graph, steps }
+}
+
+export function workflowBlock(name: string, workflow: TaskWorkflow): WorkflowBlock | undefined {
+  const graph = expandWorkflowGraph(workflow.graph)
+  const steps = reachableSteps(graph, (step) => step.kind !== 'recordDemo')
+  if (steps === undefined || graph.routes.start === undefined || steps.size > maxBlockSteps)
+    return undefined
+  const result = WorkflowBlock.safeParse({
+    name,
+    start: graph.routes.start,
+    steps: [...steps.values()].map(({ block: _, ...step }) => step),
+  })
+  return result.success ? result.data : undefined
+}
+
+export function workflowAtom(graph: WorkflowGraph): boolean {
+  const step = graph.steps?.[0]
+  return (
+    graph.steps?.length === 1 &&
+    step?.kind === 'terminal' &&
+    graph.routes.start === step.id &&
+    step.next === undefined &&
+    step.failed === undefined
+  )
+}
+
+function reachableSteps(graph: WorkflowGraph, accepts: (step: WorkflowCustomStep) => boolean) {
   const start = graph.routes.start
   if (start === undefined) return undefined
+  const available = new Map(graph.steps?.map((step) => [step.id, step]))
   const steps = new Map<string, WorkflowCustomStep>()
-  const visit = (id: string): boolean => {
-    if (steps.has(id)) return true
-    const step = graph.steps?.find((item) => item.id === id)
-    if (
-      step === undefined ||
-      (step.kind !== 'terminal' &&
-        step.kind !== 'openMergeRequest' &&
-        step.kind !== 'closeIssue') ||
-      (step.kind === 'terminal' && !step.command?.trim())
-    ) {
-      return false
-    }
+  const pending = [start]
+  while (pending.length > 0) {
+    const id = pending.pop()
+    if (id === undefined || steps.has(id)) continue
+    const step = available.get(id)
+    if (step === undefined || !accepts(step)) return undefined
     steps.set(id, step)
-    if (step.next !== undefined && !visit(step.next)) return false
-    if (step.failed !== undefined && !visit(step.failed)) return false
-    return true
+    if (step.failed !== undefined) pending.push(step.failed)
+    if (step.next !== undefined) pending.push(step.next)
   }
-  return visit(start) ? steps : undefined
+  return steps
+}
+
+export function issueWorkflowSteps(graph: WorkflowGraph) {
+  return reachableSteps(
+    expandWorkflowGraph(graph),
+    (step) =>
+      (step.kind === 'terminal' && Boolean(step.command?.trim())) ||
+      step.kind === 'openMergeRequest' ||
+      step.kind === 'closeIssue',
+  )
 }
 
 export function directWorkflowSteps(graph: WorkflowGraph) {
@@ -319,6 +515,17 @@ const workflowFields = z.strictObject({
       checkExit(target)
     }
     graph.steps?.forEach((step, index) => {
+      if (
+        !graph.customOnly &&
+        (step.discussion === 'workspace-write' ||
+          step.block?.steps.some(({ discussion }) => discussion === 'workspace-write'))
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['steps', index, 'discussion'],
+          message: 'Only standalone workflows can use a writable discussion',
+        })
+      }
       for (const key of ['next', 'failed'] as const) {
         const target = step[key]
         if (
@@ -386,7 +593,12 @@ export function usesIssueWorkflowFeatures({
 }) {
   return (
     (inputs?.length ?? 0) > 0 ||
-    graph.steps?.some(({ kind }) => kind === 'openMergeRequest' || kind === 'closeIssue') === true
+    graph.steps?.some(
+      ({ kind, block }) =>
+        kind === 'openMergeRequest' ||
+        kind === 'closeIssue' ||
+        block?.steps.some(({ kind }) => kind === 'openMergeRequest' || kind === 'closeIssue'),
+    ) === true
   )
 }
 
@@ -397,11 +609,18 @@ export const WorkflowIntervention = z.discriminatedUnion('action', [
     stepId: z.uuid(),
     guidance: z.string().trim().min(1).max(8000),
   }),
+  z.strictObject({
+    action: z.enum(['reply', 'finishDiscussion']),
+    stepId: z.uuid(),
+    message: z.string().trim().min(1).max(8000),
+  }),
 ])
 export type WorkflowIntervention = z.infer<typeof WorkflowIntervention>
 
 export type WorkflowAgentStep = {
   id: string
   phase: string
-  state: 'running' | 'pausing' | 'paused'
-}
+} & (
+  | { state: 'running' | 'pausing' | 'paused' }
+  | { state: 'discussing' | 'waitingForOpening' | 'waitingForReply'; stepSeq: number }
+)

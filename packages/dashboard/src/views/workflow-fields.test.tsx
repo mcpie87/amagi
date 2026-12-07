@@ -3,12 +3,8 @@ import { TaskWorkflow } from '@amagi/core/workflow'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { copyWorkflowSteps } from './workflow-copy.ts'
-import {
-  newTaskWorkflow,
-  readWorkflow,
-  WorkflowGraphEditor,
-  workflowCounts,
-} from './workflow-fields.tsx'
+import { readWorkflow, WorkflowGraphEditor, workflowCounts } from './workflow-fields.tsx'
+import { newTaskWorkflow } from './workflow-templates.ts'
 
 test('a saved custom graph shows only Start and authored steps', () => {
   const result = readWorkflow({
@@ -97,11 +93,13 @@ test('counts disconnected nodes but takes max steps only along paths from Start'
     terminal: 1,
     agent: 2,
     human: 1,
+    workflow: 0,
+    atom: 0,
     maxSteps: 3,
   })
   expect(
     workflowCounts({ ...workflow, graph: { ...workflow.graph, routes: {}, steps: [] } }),
-  ).toEqual({ nodes: 0, terminal: 0, agent: 0, human: 0, maxSteps: 0 })
+  ).toEqual({ nodes: 0, terminal: 0, agent: 0, human: 0, workflow: 0, atom: 0, maxSteps: 0 })
 })
 
 test('counts runner nodes and stops a review retry path before revisiting a step', () => {
@@ -110,6 +108,8 @@ test('counts runner nodes and stops a review retry path before revisiting a step
     terminal: 5,
     agent: 7,
     human: 1,
+    workflow: 0,
+    atom: 0,
     maxSteps: 9,
   })
 })
@@ -213,6 +213,64 @@ test('named connections survive saving and appear on the step', () => {
   expect(html).toContain('>Ready for review</span>')
 })
 
+test('a renamed Discussion remains an Agent with a visible mode after reload', () => {
+  const id = '00000000-0000-4000-8000-000000000001'
+  const next = '00000000-0000-4000-8000-000000000002'
+  const step = {
+    id,
+    kind: 'agent',
+    title: 'Review the options',
+    prompt: 'Discuss the design.',
+    discussion: 'workspace-write',
+    next,
+    failed: next,
+    position: { x: 250, y: 0 },
+  } as const
+  const successor = {
+    id: next,
+    kind: 'agent',
+    title: 'Use the summary',
+    prompt: 'Use the agreed decisions.',
+    position: { x: 500, y: 0 },
+  } as const
+  const result = readWorkflow({
+    ...newTaskWorkflow,
+    graph: {
+      ...newTaskWorkflow.graph,
+      customOnly: true,
+      routes: { start: id },
+      steps: [step, successor],
+    },
+  })
+  if (!result.workflow) throw new Error(result.error)
+  const workflow = TaskWorkflow.parse(JSON.parse(JSON.stringify(result.workflow)))
+  expect(workflow.graph.steps?.[0]).toMatchObject({
+    kind: 'agent',
+    discussion: 'workspace-write',
+    next,
+  })
+  const html = renderToStaticMarkup(
+    createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
+  )
+  expect(html).toContain('aria-label="Review the options (Discussion)"')
+  expect(html).toContain('>Discussion</span>')
+  expect(html).toContain('>Agent</span>')
+
+  const incompatible = readWorkflow({
+    ...newTaskWorkflow,
+    graph: {
+      ...newTaskWorkflow.graph,
+      steps: [
+        { ...step, kind: 'human' },
+        { ...successor, discussion: 'workspace-write' },
+      ],
+    },
+  })
+  if (!incompatible.workflow) throw new Error(incompatible.error)
+  expect(incompatible.workflow.graph.steps?.[0]).not.toHaveProperty('discussion')
+  expect(incompatible.workflow.graph.steps?.[1]?.discussion).toBe('read-only')
+})
+
 test('issue workflows keep Start inputs and hide runner-only nodes', () => {
   const id = '00000000-0000-4000-8000-000000000001'
   const result = readWorkflow({
@@ -277,4 +335,42 @@ test('a copied workflow keeps internal branches and resumes the destination on s
   expect(success).toMatchObject({ next: continuation, failed: undefined })
   expect(fallback).toMatchObject({ next: continuation, failed: undefined })
   expect(block.graph.steps?.[0]).toMatchObject({ id: begin, next: pass, failed: recover })
+})
+
+test('resized step and built-in node widths survive saving and shift outgoing wires', () => {
+  const step = '00000000-0000-4000-8000-000000000001'
+  const result = readWorkflow({
+    ...newTaskWorkflow,
+    graph: {
+      ...newTaskWorkflow.graph,
+      customOnly: true,
+      positions: { ...newTaskWorkflow.graph.positions, start: { x: 24, y: 58 } },
+      widths: { start: 200 },
+      routes: { start: step },
+      steps: [
+        {
+          id: step,
+          kind: 'agent',
+          title: 'Start Podman container',
+          prompt: '',
+          position: { x: 300, y: 58 },
+          width: 260,
+        },
+      ],
+    },
+  })
+  expect(result.error).toBeUndefined()
+  if (!result.workflow) throw new Error(result.error)
+  const workflow = TaskWorkflow.parse(JSON.parse(JSON.stringify(result.workflow)))
+  expect(workflow.graph.widths).toEqual({ start: 200 })
+  expect(workflow.graph.steps?.[0]?.width).toBe(260)
+
+  const html = renderToStaticMarkup(
+    createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
+  )
+  expect(html).toContain('width:200px')
+  expect(html).toContain('width:260px')
+  expect(html).toContain('aria-label="Resize Start Podman container"')
+  expect(html).toContain('aria-valuenow="260"')
+  expect(html).toContain('d="M 224 89 C')
 })

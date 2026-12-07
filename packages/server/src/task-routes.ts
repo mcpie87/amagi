@@ -38,6 +38,7 @@ import {
   type Workspace,
   type Workspaces,
 } from '@amagi/core'
+import { NODE_QUESTION_PREFIX } from '@amagi/core/remote-task-workspace'
 import { acquireSeat } from '@amagi/core/seat-lock'
 import {
   issueWorkflowSteps,
@@ -72,11 +73,18 @@ import {
   WatcherHistoryParam,
   WatcherHistoryQuery,
 } from './schemas.ts'
-import { workflowEnvironment } from './workflow-automation.ts'
+import { WorkflowValues, workflowEnvironment } from './workflow-automation.ts'
 import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
 import { runIssueWorkflow } from './workflow-repositories.ts'
 
 const RecordDemoBody = z.strictObject({ workflowId: z.uuid() })
+const CreateTaskBody = z.strictObject({
+  workflowId: z.uuid(),
+  inputs: WorkflowValues.default({}),
+  harness: HarnessKind.optional(),
+  model: z.string().trim().min(1).optional(),
+  effort: z.string().trim().min(1).optional(),
+})
 
 export type TaskRouteDeps = {
   workspaces: Workspaces
@@ -170,6 +178,31 @@ export function createTaskRoutes({
       return c.json({ task: store.task(id) })
     })
 
+    .post(
+      '/api/repos/:repo/tasks',
+      valid('param', RepoParam),
+      valid('json', CreateTaskBody),
+      (c) => {
+        const { repo } = c.req.valid('param')
+        resolveWorkspace(workspaces, repo)
+        const { workflowId, inputs, ...options } = c.req.valid('json')
+        const saved = readWorkflowLibrary(workflowLibraryPath()).find(({ id }) => id === workflowId)
+        if (saved === undefined) return c.json({ error: 'Saved workflow not found' }, 404)
+        if (saved.category !== 'task') return c.json({ error: 'Select a Task workflow' }, 409)
+        if (saved.workflow.inputs?.includes('TOPIC')) inputs.TOPIC ??= ''
+        const env = workflowEnvironment(saved.workflow, inputs)
+        if (typeof env === 'string') return c.json({ error: env }, 409)
+        const extra = Object.keys(inputs).find((name) => !Object.hasOwn(env, name))
+        if (extra !== undefined) return c.json({ error: `Unknown workflow input ${extra}` }, 409)
+        const runner = runnerFor(repo)
+        if (runner?.startWorkflow === undefined)
+          return c.json({ error: 'runner service is unavailable' }, 501)
+        const result = runner.startWorkflow(saved.name, saved.workflow, env, options)
+        if (!result.ok) return c.json({ error: result.error }, result.status)
+        return c.json({ id: result.taskId }, 201)
+      },
+    )
+
     .get(
       '/api/repos/:repo/tasks',
       valid('param', RepoParam),
@@ -208,6 +241,8 @@ export function createTaskRoutes({
       await stopIssueRun(repo, id)
       const task = ws.store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+      if (task.tracker === 'amagi')
+        return c.json({ error: 'Task has no tracker issue to reclaim' }, 409)
       // A completed or abandoned run cannot come back: the tracker issue is
       // closed and the runner will never claim it again. Everything else is
       // restartable: the runner resumes the recorded worktree when present
@@ -243,6 +278,8 @@ export function createTaskRoutes({
       const ws = resolveWorkspace(workspaces, repo)
       const task = ws.store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+      if (task.tracker === 'amagi')
+        return c.json({ error: 'Start a new task to run this workflow again' }, 409)
       if (!canReset(task.state, task.worktree !== null)) {
         return c.json({ error: `task ${id} cannot be reset from state ${task.state}` }, 409)
       }
@@ -546,6 +583,8 @@ export function createTaskRoutes({
         const ws = resolveWorkspace(workspaces, repo)
         const task = ws.store.task(id)
         if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+        if (task.tracker === 'amagi')
+          return c.json({ error: 'Task has no tracker issue to link to an error issue' }, 409)
         // The error-task retry path applies to a task parked for attention with
         // an error to carry; a bare park (e.g. no_pr) has nothing to rerun from.
         if (task.state !== 'needs_human') {
@@ -753,12 +792,14 @@ export function createTaskRoutes({
 
     .get('/api/repos/:repo/runner/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
-      resolveWorkspace(workspaces, repo)
+      const ws = resolveWorkspace(workspaces, repo)
+      const { kind: harness, model, effort } = ws.config.harness.implement
       return c.json({
         harnesses: HarnessKind.options.map((kind) => ({ name: kind, kind })),
         models: HARDCODED_MODELS,
         efforts: HARDCODED_EFFORTS,
         default: null,
+        workflowDefault: { harness, model, effort },
       })
     })
 
@@ -777,6 +818,22 @@ export function createTaskRoutes({
           { error: 'Saved workflow no longer exists. Reload and select another workflow.' },
           409,
         )
+      }
+      if ('assignment' in body) {
+        if (!('category' in selection) || selection.category !== 'task') {
+          return c.json({ error: 'Select a saved Task workflow for node execution' }, 409)
+        }
+        const service = runnerFor(repo)
+        if (service?.startOnNode === undefined) {
+          return c.json({ error: 'Node execution is unavailable for this repository' }, 409)
+        }
+        const result = await service.startOnNode(taskId, {
+          workflow: selection.workflow,
+          workflowName: selection.name,
+          assignment: body.assignment,
+        })
+        if (!result.ok) return c.json({ error: result.error }, result.status)
+        return c.json({ taskId: result.taskId }, 201)
       }
       if (workflowDemoStep(selection.workflow.graph)) {
         return c.json({ error: 'Demo recordings must start from a task with a worktree' }, 409)
@@ -909,7 +966,8 @@ export function createTaskRoutes({
         }
         if (
           (questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX) ||
-            questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX)) &&
+            questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX) ||
+            questionId.startsWith(NODE_QUESTION_PREFIX)) &&
           !operatorAuthorized(c)
         ) {
           return c.json({ error: 'operator session required' }, 401)
@@ -967,8 +1025,15 @@ export function createTaskRoutes({
         }
         const workflowPlan = questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)
         const workflowHuman = questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX)
-        if (workflowHuman && !operatorAuthorized(c)) {
+        const nodeQuestion = questionId.startsWith(NODE_QUESTION_PREFIX)
+        if ((workflowHuman || nodeQuestion) && !operatorAuthorized(c)) {
           return c.json({ error: 'operator session required' }, 401)
+        }
+        if (nodeQuestion && (question.resolvedAt !== null || task.state !== 'awaiting_answer')) {
+          return c.json({ error: `Node question ${questionId} is no longer pending` }, 409)
+        }
+        if (nodeQuestion && (answer.trim() === '' || answer.length > 8192)) {
+          return c.json({ error: 'Node answers must contain 1 to 8192 characters' }, 400)
         }
         if (workflowPlan) {
           if (!operatorAuthorized(c)) return c.json({ error: 'operator session required' }, 401)

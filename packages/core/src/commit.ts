@@ -16,6 +16,7 @@ export async function stageAndCommit(
   summary: string,
   meta: PrBodyMeta,
   authored: string | null = null,
+  stage = true,
 ): Promise<{ committed: false } | { committed: true; sha: string }> {
   const status = await execOk(run, ['git', 'status', '--porcelain'], { cwd })
   if (status.trim() === '') return { committed: false }
@@ -26,7 +27,7 @@ export async function stageAndCommit(
       : commitMessage(task, summary, meta)
   const lint = lintCommitMessage(message)
   if (lint.length > 0) throw new Error(`malformed commit message: ${lint.join('; ')}`)
-  await execOk(run, ['git', 'add', '-A'], { cwd })
+  if (stage) await execOk(run, ['git', 'add', '-A'], { cwd })
   const commit = await run(['git', 'commit', '-q', '-F', '-'], { cwd, stdin: message })
   if (commit.exitCode !== 0) {
     throw new Error(`git commit failed: ${(commit.stderr || commit.stdout).trim()}`)

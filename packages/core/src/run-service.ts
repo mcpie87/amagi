@@ -1,22 +1,31 @@
+import { createHash, randomUUID } from 'node:crypto'
 import * as z from 'zod'
 import {
   type Config,
   expandWorkers,
   HarnessKind,
   resolveHarnessKind,
+  resolveWorkerHarness,
   type WorkerConfig,
   workerSeat,
 } from './config.ts'
 import type { Diagnostic } from './diagnose.ts'
 import type { PrDriver } from './drivers/pr.ts'
 import type { Harness, Tracker, TrackerTask } from './drivers/types.ts'
-import type { Exec } from './exec.ts'
+import { errMsg } from './errors.ts'
+import { exec as defaultExec, type Exec } from './exec.ts'
 import { makeHarness } from './factory.ts'
+import { materializeNodeDelta, publishNodePullRequest } from './node-publish.ts'
+import { type NodeLease, NodeProtocolError, type NodeRegistry } from './node-registry.ts'
 import { processTreeStats } from './process.ts'
-import { Runner, type RunOnceResult } from './runner.ts'
+import { createRemoteTaskWorkspace, NodeExecutionLostError } from './remote-task-workspace.ts'
+import { Runner, type RunnerDeps, type RunOnceResult, type WorkflowTask } from './runner.ts'
+import { acquireSeat, SeatWaitTimeoutError } from './seat-lock.ts'
 import type { Store } from './store/store.ts'
+import { nodeWorkflowRejection } from './task-workspace.ts'
 import { readUsageHold, usageHoldKey } from './usage-hold.ts'
 import {
+  expandWorkflowGraph,
   TaskWorkflow,
   usesIssueWorkflowFeatures,
   type WorkflowAgentStep,
@@ -34,6 +43,7 @@ export type RunnerResource = {
 /** A running task's identity, so the dashboard can show it from the polled
  *  channel like rss/cpu instead of relying on the SSE projection. */
 export type RunnerTask = {
+  nodeId?: string
   title: string
   workerId?: string | null
   workerName?: string | null
@@ -148,11 +158,36 @@ const RunSelection = z.object({
 })
 
 export type RunOptions = z.input<typeof RunSelection>
+export type WorkflowLaunchOptions = {
+  harness?: RunOptions['harness'] | undefined
+  model?: string | undefined
+  effort?: string | undefined
+}
+
+export type NodeAssignment = { nodeId: string; workerId: string }
+type NodeLaunchOptions = {
+  workflow: TaskWorkflow
+  workflowName?: string
+  assignment: NodeAssignment
+}
+type LiveNodeRun = {
+  workspace: NonNullable<RunnerDeps['nodeWorkspace']>
+  worker: WorkerConfig
+  release(): Promise<void>
+}
 
 /** The slice of RunService the HTTP layer depends on, so tests can stub it. */
 export interface RunServiceApi {
   status(): Promise<RunnerStatus>
   start(taskId: string, opts: RunOptions, canStart?: () => boolean): Promise<StartResult>
+  startOnNode?(taskId: string, opts: NodeLaunchOptions): Promise<StartResult>
+  nodeRejection?(assignment: NodeAssignment, workflow: TaskWorkflow): Promise<string | null>
+  startWorkflow?(
+    name: string,
+    workflow: TaskWorkflow,
+    inputs: Record<string, string>,
+    opts?: WorkflowLaunchOptions,
+  ): StartResult
   stop(taskId: string): Promise<StopResult>
   intervene?(taskId: string, request: WorkflowIntervention): InterventionResult
   /**
@@ -172,6 +207,8 @@ export type RunServiceOptions = {
   config: Config
   repoRoot: string
   repoName: string
+  repoKey?: string
+  nodes?: NodeRegistry
   exec?: Exec | undefined
   forge?: PrDriver | undefined
   /** Defaults to makeHarness; tests stub it to capture the resolved config. */
@@ -181,11 +218,10 @@ export type RunServiceOptions = {
   /** Called after each runner finishes, with its final projected task. */
   onTaskFinished?: (result: NonNullable<RunOnceResult>) => void | Promise<void>
   /**
-   * Seat occupancy shared by every repo's RunService in one server, so seats
-   * cap concurrency across repositories rather than per repo.
-   * Maps seat to the `repo/task` holding it.
+   * Seat occupancy shared across repositories and execution nodes.
+   * Maps seats to their current holders.
    */
-  seats?: Map<string, string>
+  seats?: Pick<Map<string, string>, 'get' | 'has' | 'set' | 'delete'>
 }
 
 /** Long-lived runner behind `amagi serve`. Only explicit starts can claim tasks. */
@@ -197,11 +233,13 @@ export class RunService implements RunServiceApi {
       startedAt: number
       done: Promise<RunOnceResult>
       implement: Config['harness']['implement'] & { seat: string }
+      node?: LiveNodeRun
     }
   >()
   /** Serializes launches so two concurrent requests cannot claim the same task. */
   private launchQueue: Promise<void> = Promise.resolve()
-  private readonly seats: Map<string, string>
+  private readonly seats: NonNullable<RunServiceOptions['seats']>
+  private disposing = false
 
   constructor(private readonly opts: RunServiceOptions) {
     this.seats = opts.seats ?? new Map()
@@ -254,9 +292,10 @@ export class RunService implements RunServiceApi {
         const activeStep = entry.runner.currentWorkflowStep()
         tasks[id] = {
           title: task?.title ?? id,
-          workerId: null,
-          workerName: null,
-          adHoc: true,
+          workerId: entry.node?.worker.id ?? null,
+          workerName: entry.node?.worker.name ?? null,
+          adHoc: entry.node === undefined,
+          ...(entry.node === undefined ? {} : { nodeId: entry.node.workspace.nodeId }),
           seat: entry.implement.seat,
           waitingOnSeat,
           ...(waitingSeatEvent === undefined ? {} : { waitingSince: waitingSeatEvent.ts }),
@@ -290,7 +329,7 @@ export class RunService implements RunServiceApi {
         displaySlot: worker.displaySlot,
         enabled: worker.enabled,
         busy: this.seats.has(workerSeat(worker)),
-        taskId: null,
+        taskId: running.find((id) => tasks[id]?.workerId === worker.id) ?? null,
       })),
     }
   }
@@ -336,6 +375,247 @@ export class RunService implements RunServiceApi {
     return result
   }
 
+  startOnNode(taskId: string, opts: NodeLaunchOptions): Promise<StartResult> {
+    const result = this.launchQueue.then(() => this.tryStartOnNode(taskId, opts))
+    this.launchQueue = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
+
+  async nodeRejection(assignment: NodeAssignment, workflow: TaskWorkflow): Promise<string | null> {
+    const selection = await this.nodeSelection(assignment, workflow)
+    return typeof selection === 'string' ? selection : null
+  }
+
+  private async nodeSelection({ nodeId, workerId }: NodeAssignment, workflow: TaskWorkflow) {
+    const { nodes, repoKey, repoRoot, config } = this.opts
+    if (!nodes || !repoKey || this.disposing) return 'Node execution is unavailable'
+    if (config.forge.kind !== 'gitlab') return 'Node publication requires a GitLab repository'
+    if (usesIssueWorkflowFeatures(workflow))
+      return 'Node execution requires a tracker-backed coding workflow'
+    const worker = expandWorkers(config.worker, config.seats).find(({ id }) => id === workerId)
+    if (!worker?.enabled || !worker.roles.includes('implement')) {
+      return 'Select an enabled implementation Worker'
+    }
+    const harness = resolveWorkerHarness(config, worker)
+    const rejected = nodeWorkflowRejection(workflow, harness)
+    if (rejected) return rejected
+    const kind = harness.kind
+    if (kind !== 'codex' && kind !== 'claude') return 'Unsupported native Worker on this node'
+    const node = nodes.readCapabilities(nodeId)
+    if (!node || node.revoked) return 'Execution node is not enrolled or has been revoked'
+    if (!node.allowedRepos.includes(repoKey) || !node.allowedWorkers.includes(workerId)) {
+      return 'Execution node is not allowed to use this repository and Worker'
+    }
+    if (!node.online) return 'Execution node is offline'
+    if (node.draining) return 'Execution node is draining'
+    if (!node.repos.includes(repoKey)) return 'The node has no usable mirror for this repository'
+    const capability = node.workers.find(({ id }) => id === workerId)
+    if (!capability?.ready)
+      return capability?.reason ?? 'The node has not advertised a ready profile for this Worker'
+    if (capability.kind !== kind) return 'The node profile does not match the Worker harness'
+    if (nodes.listAssignments().filter((entry) => entry.nodeId === nodeId).length >= node.slots) {
+      return 'All execution node slots are busy'
+    }
+    const seat = workerSeat(worker)
+    if (this.seats.has(seat) || nodes.seats.has(seat)) return `Seat ${seat} is busy`
+    if (harness.model && readUsageHold(usageHoldKey(kind, harness.model, seat))) {
+      return `Seat ${seat} is on a usage limit hold`
+    }
+    const setup = config.repo.setupCmd ?? null
+    const setupDigest = setup === null ? null : createHash('sha256').update(setup).digest('hex')
+    if (node.repoSetup?.[repoKey] !== setupDigest)
+      return 'The node setup command does not match the repository configuration'
+    const run = this.opts.exec ?? defaultExec
+    const baseBranch = config.repo.baseBranch
+    let ref = await run(
+      [
+        'git',
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `refs/remotes/${config.forge.remote}/${baseBranch}^{commit}`,
+      ],
+      { cwd: repoRoot },
+    )
+    if (ref.exitCode !== 0) {
+      ref = await run(
+        ['git', 'rev-parse', '--verify', '--quiet', `refs/heads/${baseBranch}^{commit}`],
+        { cwd: repoRoot },
+      )
+    }
+    const base = ref.stdout.trim()
+    if (ref.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) {
+      return 'The controller cannot resolve the repository base commit'
+    }
+    if (!node.repoBases?.[repoKey]?.includes(base))
+      return 'The node mirror does not advertise the pinned base commit'
+    return { nodes, repoKey, base, setupDigest, worker, implement: { ...harness, kind, seat } }
+  }
+
+  private async tryStartOnNode(taskId: string, opts: NodeLaunchOptions): Promise<StartResult> {
+    const reject = (error: string) => ({ ok: false, status: 409, error }) as const
+    const { config, exec, repoRoot, store, tracker } = this.opts
+    if (this.runs.has(taskId)) return reject(`Task ${taskId} is already running`)
+    const previous = store.task(taskId)
+    if (previous?.prNumber != null) return reject(`Task ${taskId} already has a pull request`)
+    if (previous?.worktree != null)
+      return reject('Reset the existing local attempt before selecting a node')
+    const selected = await this.nodeSelection(opts.assignment, opts.workflow)
+    if (typeof selected === 'string') return reject(selected)
+    const { nodes, repoKey, base, setupDigest, worker, implement } = selected
+    const ready = await tracker.ready(0)
+    if (!ready.some(({ id }) => id === taskId)) return reject(`Task ${taskId} is not ready to run`)
+    const seat = await acquireSeat(implement.seat, { maxWaitMs: 200 }).catch((error: unknown) => {
+      if (error instanceof SeatWaitTimeoutError) return null
+      throw error
+    })
+    if (seat === null) return reject(`Seat ${implement.seat} is busy`)
+    let pin: NodeLease | undefined
+    let claimed: TrackerTask | null = null
+    let started = false
+    try {
+      if (this.disposing) return reject('Node execution is unavailable')
+      const { nodeId, workerId } = opts.assignment
+      const workspaceId = randomUUID()
+      const binding = nodes.queue({
+        nodeId,
+        repo: repoKey,
+        taskId,
+        attempt: previous?.attempt ?? 1,
+        workerId,
+        workerKind: implement.kind,
+        setupDigest,
+        seat: implement.seat,
+        base,
+        workspaceId,
+      })
+      pin = binding
+      const remote = createRemoteTaskWorkspace(nodes, binding, {
+        store,
+        tracker,
+        questionTimeoutMs: config.loop.questionTimeoutSec * 1000,
+      })
+      remote.assertLive()
+      claimed = await tracker.claim(taskId)
+      if (claimed === null) return reject('No ready task to claim')
+      if (this.disposing) return reject('Node execution is unavailable')
+      remote.assertLive()
+      this.launch(
+        claimed,
+        makeHarness(implement),
+        implement,
+        opts.workflow,
+        '',
+        opts.workflowName,
+        {
+          worker,
+          workspace: {
+            nodeId,
+            repoKey,
+            baseCommit: base,
+            executionNode: { nodeId, workspaceId, workerId, seat: binding.seatKey },
+            backend: remote.backend,
+            assertLive: remote.assertLive,
+            materializeForPublish: (delta, input) =>
+              materializeNodeDelta({
+                ...input,
+                repoRoot,
+                config,
+                exec,
+                pin: binding,
+                delta,
+                assertLive: remote.assertLive,
+              }),
+            publish: (forge, opts, exec, assertLive) =>
+              publishNodePullRequest({ forge, opts, exec, assertLive }),
+          },
+          async release() {
+            try {
+              await remote.close()
+            } finally {
+              seat.release()
+            }
+          },
+        },
+      )
+      started = true
+      return { ok: true, taskId: claimed.id }
+    } catch (error) {
+      if (error instanceof NodeProtocolError || error instanceof NodeExecutionLostError)
+        return reject(errMsg(error))
+      throw error
+    } finally {
+      if (!started) {
+        if (pin) nodes.cancel(pin.leaseId)
+        seat.release()
+        if (claimed) await tracker.release(claimed.id)
+      }
+    }
+  }
+
+  startWorkflow(
+    name: string,
+    workflow: TaskWorkflow,
+    inputs: Record<string, string>,
+    opts: WorkflowLaunchOptions = {},
+  ): StartResult {
+    const graph = expandWorkflowGraph(workflow.graph)
+    const start = graph.routes.start
+    if (!graph.customOnly || start === undefined) {
+      return { ok: false, status: 409, error: 'Connect Start to a standalone workflow step' }
+    }
+    const steps = new Map<string, WorkflowTask['steps'][number]>()
+    const visit = (id: string): string | undefined => {
+      if (steps.has(id)) return
+      const step = graph.steps?.find((item) => item.id === id)
+      if (step === undefined) return `Unknown workflow step ${id}`
+      if (step.kind !== 'agent' && step.kind !== 'human' && step.kind !== 'terminal') {
+        return `${step.title} needs an existing task or tracker issue`
+      }
+      steps.set(id, { id, title: step.title, kind: step.kind })
+      return (
+        (step.next === undefined ? undefined : visit(step.next)) ??
+        (step.failed === undefined ? undefined : visit(step.failed))
+      )
+    }
+    const error = visit(start)
+    if (error !== undefined) return { ok: false, status: 409, error }
+
+    const implement = resolveHarnessKind(
+      this.opts.config,
+      opts.harness ?? this.opts.config.harness.implement.kind,
+    )
+    const baseSeat = implement.seat ?? implement.kind
+    const seat = this.seatSlots(baseSeat).find((candidate) => !this.seats.has(candidate))
+    if (seat === undefined) return { ok: false, status: 409, error: `seat ${baseSeat} is busy` }
+    const selected = {
+      ...implement,
+      model: opts.model ?? implement.model,
+      effort: opts.effort ?? implement.effort,
+      seat,
+    }
+    const harness = (this.opts.makeHarness ?? makeHarness)(selected)
+    const id = `task-${crypto.randomUUID()}`
+    const title =
+      inputs.TOPIC === undefined
+        ? name
+        : inputs.TOPIC.trim() || inputs.DESCRIPTION?.trim().split(/\s+/, 6).join(' ') || name
+    const holder = `${this.opts.repoName}/${id}`
+    this.seats.set(seat, holder)
+    this.launch(
+      { id, title, inputs, steps: [...steps.values()] },
+      harness,
+      selected,
+      graph === workflow.graph ? workflow : { ...workflow, graph },
+      holder,
+      name,
+    )
+    return { ok: true, taskId: id }
+  }
+
   private seatSlots(seat: string): string[] {
     const count = this.opts.config.seats.find(({ name }) => name === seat)?.count ?? 1
     return count === 1
@@ -348,6 +628,14 @@ export class RunService implements RunServiceApi {
     opts: z.output<typeof RunSelection>,
     canStart?: () => boolean,
   ): Promise<StartResult> {
+    if (this.disposing) return { ok: false, status: 409, error: 'Runner service is stopping' }
+    if (
+      this.opts.nodes
+        ?.listAssignments()
+        .some((entry) => entry.repo === this.opts.repoKey && entry.taskId === taskId)
+    ) {
+      return { ok: false, status: 409, error: 'The execution node has not released this task' }
+    }
     const base = resolveHarnessKind(this.opts.config, opts.harness)
     const implement = { ...base, model: opts.model, effort: opts.effort ?? base.effort }
     const failed = ((await this.opts.readiness?.(implement)) ?? []).filter(
@@ -416,6 +704,14 @@ export class RunService implements RunServiceApi {
     return { ok: true, taskId }
   }
 
+  async dispose(): Promise<void> {
+    this.disposing = true
+    await this.launchQueue
+    const runs = [...this.runs.values()]
+    for (const { runner } of runs) runner.cancel()
+    await Promise.all(runs.map(({ done }) => done))
+  }
+
   intervene(taskId: string, request: WorkflowIntervention): InterventionResult {
     const entry = this.runs.get(taskId)
     if (entry === undefined) {
@@ -441,12 +737,13 @@ export class RunService implements RunServiceApi {
   }
 
   private launch(
-    task: TrackerTask,
+    task: TrackerTask | WorkflowTask,
     harness: Harness,
     implement: Config['harness']['implement'] & { seat: string },
     workflow: TaskWorkflow,
     holder: string,
     workflowName: string | undefined,
+    node?: LiveNodeRun,
   ): void {
     const { store, tracker, config, repoRoot, repoName, exec, forge } = this.opts
     const runner = new Runner({
@@ -462,13 +759,25 @@ export class RunService implements RunServiceApi {
       workflowName,
       repoRoot,
       repoName,
+      ...(node === undefined
+        ? {}
+        : { nodeWorkspace: node.workspace, workerName: node.worker.name }),
       // A server-side run has the ask and git-request channels to POST to.
-      channel: true,
+      channel: node === undefined,
+      holdDiscussionSeat: (held) => {
+        const owner = this.seats.get(implement.seat)
+        if (!held) {
+          if (owner === holder) this.seats.delete(implement.seat)
+        } else {
+          if (owner !== undefined && owner !== holder) return false
+          this.seats.set(implement.seat, holder)
+        }
+        return true
+      },
       exec,
       forge,
     })
-    const done = runner
-      .runClaimed(task)
+    const done = ('inputs' in task ? runner.runWorkflowTask(task) : runner.runClaimed(task))
       .then(async (result) => {
         try {
           if (result !== null) await this.opts.onTaskFinished?.(result)
@@ -482,10 +791,27 @@ export class RunService implements RunServiceApi {
         console.error(`run for ${task.id} failed: ${String(err)}`)
         return null
       })
-      .finally(() => {
-        this.runs.delete(task.id)
-        if (this.seats.get(implement.seat) === holder) this.seats.delete(implement.seat)
+      .finally(async () => {
+        try {
+          await node?.release()
+        } catch (error) {
+          store.append(task.id, {
+            type: 'error',
+            fatal: false,
+            message: `Node cleanup: ${errMsg(error)}`,
+          })
+        } finally {
+          this.runs.delete(task.id)
+          if (node === undefined && this.seats.get(implement.seat) === holder)
+            this.seats.delete(implement.seat)
+        }
       })
-    this.runs.set(task.id, { runner, startedAt: Date.now(), done, implement })
+    this.runs.set(task.id, {
+      runner,
+      startedAt: Date.now(),
+      done,
+      implement,
+      ...(node === undefined ? {} : { node }),
+    })
   }
 }

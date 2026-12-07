@@ -476,7 +476,6 @@ const NAV_ITEMS: {
   to:
     | '/'
     | '/chat'
-    | '/board'
     | '/issues'
     | '/workflows'
     | '/inbox'
@@ -492,7 +491,6 @@ const NAV_ITEMS: {
 }[] = [
   { to: '/', label: 'Overview', icon: 'overview' },
   { to: '/chat', label: 'Chat', icon: 'chat' },
-  { to: '/board', label: 'Board', icon: 'board' },
   { to: '/issues', label: 'Tasks', icon: 'tasks' },
   { to: '/workflows', label: 'Workflows', icon: 'branch' },
   { to: '/inbox', label: 'Inbox', icon: 'inbox' },
@@ -701,6 +699,7 @@ export function RootLayout() {
   const warningRepos = repos?.filter((repo) => !warningScope || repo.key === warningScope) ?? []
   const workflowEditor = pathname === '/workflows'
   const fullBleed = pathname === '/chat'
+  const wide = fullBleed || pathname === '/tasks' || pathname.startsWith('/tasks/')
   const allowsNoRepos = pathname === '/settings' || workflowEditor
   const [idleNotice, setIdleNotice] = useState<{ title: string; body: string } | null>(null)
   const [desktopFailure, setDesktopFailure] = useState<{ title: string; body: string } | null>(null)
@@ -791,7 +790,7 @@ export function RootLayout() {
             className={
               workflowEditor
                 ? 'flex min-h-0 min-w-0 flex-1 flex-col'
-                : `mx-auto w-full flex-1 px-4 py-6 sm:px-6${fullBleed ? '' : ' pt-16 md:pt-6'}${fullBleed || pathname === '/tasks' ? '' : ' max-w-6xl'}`
+                : `mx-auto w-full flex-1 px-4 py-6 sm:px-6${fullBleed ? '' : ' pt-16 md:pt-6'}${wide ? '' : ' max-w-6xl'}`
             }
           >
             {repos === null ? (

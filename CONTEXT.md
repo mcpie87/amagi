@@ -1,17 +1,17 @@
 # Amagi
 
-Amagi runs operator-defined workflows on tracker issues. Operators start a named task or enable a workflow for ready Beads issues. Coding workflows run agents in isolated worktrees and open pull requests after plan approval and review.
+Amagi runs operator-defined workflows. Operators start tasks directly in Amagi or run workflows on existing tracker issues. Beads issues can also trigger a workflow. Tracker-backed coding workflows run agents in isolated worktrees and open pull requests after plan approval and review.
 
 ## Language
 
 ### Work
 
 **Task**:
-A tracker issue together with everything Amagi has done to it, including runs, review rounds and its pull request.
+A workflow execution in Amagi, including its steps, outputs and outcomes. A task may run on a tracker issue, but does not require one.
 _Avoid_: job, ticket, bead
 
 **Issue**:
-The tracker-side record of a task: title, description, priority, dependencies and tracker status. Owned by the tracker; amagi reads and edits it but never treats it as the whole task.
+A record owned by an external tracker, with its own title, description, priority, dependencies and status. An issue may be used to start a task.
 _Avoid_: task (when only the tracker record is meant)
 
 **Stage**:
@@ -43,7 +43,7 @@ A named combination of harness, model and reasoning effort, shortened to profile
 _Avoid_: worker, seat, harness definition
 
 **Worker**:
-A named fleet definition carrying one harness, model, effort and seat. Manual workflows do not select a worker.
+A named fleet definition carrying one harness, model, effort and seat. A local manual launch does not select a Worker. A node assignment names one explicitly.
 _Avoid_: slot, runner, thread
 
 **Runner**:
@@ -55,11 +55,11 @@ A long-lived poller that sweeps forge state on a fixed tick and dispatches work 
 _Avoid_: worker, daemon, dedicated worker
 
 **Seat**:
-The credential an agent authenticates as, such as a single Claude subscription. Agent processes using a seat take turns. Chat replies ignore seats but wait on the host-wide harness process cap.
+The credential an agent authenticates as, such as a single Claude subscription. Agent processes using a seat take turns. A node assignment reserves the seat for the attempt, including operator waits. Chat replies ignore seats but wait on the host-wide harness process cap.
 _Avoid_: account, subscription, credential, lane
 
 **Fleet**:
-Every worker and watcher defined on one machine. Global rather than per repository, because a seat belongs to a person while one server hosts many repositories.
+The Workers and Watchers managed by a controller across repositories, and the enrolled execution nodes that can run assigned work.
 _Avoid_: pool, roster, worker list
 
 **Agent**:
@@ -72,6 +72,21 @@ _Avoid_: git command, agent commit
 
 **Orchestrator**:
 Amagi's own process, as distinct from the agents it spawns. Sole holder of forge credentials and sole author of every forge write.
+
+**Controller**:
+The Amagi server that owns tracker claims, workflow state, operator questions and forge credentials. For a node run, only the controller can import a patch and publish it to GitLab.
+
+**Execution node**:
+An enrolled Linux host that polls the controller and runs an assigned workspace and native subscription agents. Repository commands and provider credentials live in separate containers. The node holds no controller forge credentials.
+
+**Node assignment**:
+An explicit choice of execution node and Worker for a ready tracker issue and a compatible saved coding Task workflow. It is not a trigger or a fallback to local execution.
+
+**Node lease**:
+An expiring authorization for one pinned task attempt, workspace, base commit, Worker and seat on an execution node. An active lease that loses authorization enters quarantine and keeps its seat reserved until the node acknowledges cleanup.
+
+**Node question**:
+A blocking implementation question sent through the node's private tool bridge. The controller records it and returns the operator's answer or timeout to the matching agent in the live lease.
 
 **Review round**:
 A reviewer pass, followed by a fix pass only when blocking findings remain and work is allowed to continue. A round can also end with blocking findings unresolved when work stops before a fix pass.

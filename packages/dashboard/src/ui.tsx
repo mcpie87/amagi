@@ -23,7 +23,6 @@ const paths = {
   agent: 'M5 7h14v13H5z M12 3v4 M9 12h.01 M15 12h.01 M9 16h6 M2 11v5 M22 11v5',
   external: 'M14 3h7v7 M21 3 10 14 M10 3H3v18h18v-7',
   close: 'm6 6 12 12 M6 18 18 6',
-  board: 'M3 4h5v16H3z M10 4h5v11h-5z M17 4h5v14h-5z',
   refresh: 'M20 7v5h-5 M4 17v-5h5 M6 6a8 8 0 0 1 14 6 M18 18a8 8 0 0 1-14-6',
   menu: 'M3 6h18 M3 12h18 M3 18h18',
   book: 'M4 4h6a2 2 0 0 1 2 2v14a2 2 0 0 0-2-2H4z M20 4h-6a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h6z',

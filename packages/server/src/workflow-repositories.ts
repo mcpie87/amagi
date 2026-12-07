@@ -111,6 +111,7 @@ export async function runIssueWorkflow(
     runSeq,
     nodeId: 'start',
     title: workflow.graph.titles?.start ?? 'Start',
+    kind: 'entry',
   }).seq
   store.append(id, { type: 'workflow.step.finished', stepSeq, outcome: 'Ready' })
   stepSeq = undefined
@@ -144,6 +145,7 @@ export async function runIssueWorkflow(
             runSeq,
             nodeId: step.id,
             title: step.title,
+            kind: step.kind,
           }).seq
         },
         output(text) {

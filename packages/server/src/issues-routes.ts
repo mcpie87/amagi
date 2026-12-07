@@ -26,6 +26,9 @@ export function createIssueRoutes(
     .get('/api/repos/:repo/issues/:id', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
+      if (ws.store.task(id)?.tracker === 'amagi') {
+        return c.json({ error: `unknown issue ${id}` }, 404)
+      }
       const beads = ws.beads
       if (beads === null) {
         return c.json({ error: `issue detail is unavailable for ${repo}` }, 501)

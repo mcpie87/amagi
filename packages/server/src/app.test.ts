@@ -2877,7 +2877,11 @@ describe('runner endpoints', () => {
       const startSeq = history.find((event) => event.type === 'workflow.started')?.seq
       if (startSeq === undefined) throw new Error('missing workflow start')
       const visits = history.filter((event) => event.type === 'workflow.step.started')
-      expect(visits.map(({ nodeId }) => nodeId)).toEqual(['start', command, close])
+      expect(visits.map(({ nodeId, kind }) => [nodeId, kind])).toEqual([
+        ['start', 'entry'],
+        [command, 'terminal'],
+        [close, 'closeIssue'],
+      ])
       expect(visits.map(({ runSeq }) => runSeq)).toEqual([startSeq, startSeq, startSeq])
       const output = history.find(
         (event) =>
@@ -2897,7 +2901,14 @@ describe('runner endpoints', () => {
     }
   })
 
-  test('GET /api/runner/options lists harnesses without a worker or runner default', async () => {
+  test('GET /api/runner/options exposes the repository profile for standalone workflows', async () => {
+    const workspace = ws.workspaces.get('repo1')
+    if (workspace === null) throw new Error('repo1 workspace missing')
+    Object.assign(workspace.config.harness.implement, {
+      kind: 'codex',
+      model: 'discussion-model',
+      effort: 'low',
+    })
     const res = await app.request('/api/repos/repo1/runner/options')
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({
@@ -2905,6 +2916,7 @@ describe('runner endpoints', () => {
       models: HARDCODED_MODELS,
       efforts: HARDCODED_EFFORTS,
       default: null,
+      workflowDefault: { harness: 'codex', model: 'discussion-model', effort: 'low' },
     })
   })
 

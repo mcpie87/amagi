@@ -62,6 +62,9 @@ export type CreatePrOptions = {
   labels: readonly string[]
   /** Publish a prepared branch without rewriting remote history. */
   fastForwardOnly?: boolean | undefined
+  /** Node publication fences each write and uses its hookless Git executor. */
+  beforeWrite?: () => void
+  gitExec?: Exec
 }
 
 export type PrDriver = {
@@ -72,6 +75,12 @@ export type PrDriver = {
   getPrLabels(cwd: string, number: number): Promise<string[]>
   /** Every open PR in the repo the `cwd` belongs to. */
   listOpenPrs(cwd: string): Promise<PrInfo[]>
+  findPublishedPr?(
+    cwd: string,
+    branch: string,
+    base: string,
+    head: string,
+  ): Promise<PullRequest | null>
   /** Whether an open PR can merge, normalized to mergeable/conflicted/unknown. */
   getMergeStatus(cwd: string, number: number): Promise<MergeStatus>
   /** The PR's full diff text, for explain responses. */
@@ -109,7 +118,7 @@ export type PrDriver = {
  */
 async function pushTaskBranch(
   exec: Exec,
-  opts: Pick<CreatePrOptions, 'cwd' | 'remote' | 'branch' | 'fastForwardOnly'>,
+  opts: Pick<CreatePrOptions, 'cwd' | 'remote' | 'branch' | 'fastForwardOnly' | 'beforeWrite'>,
   kind: Config['forge']['kind'],
   openPrOn: (branch: string) => Promise<{ number: number; url: string } | null>,
 ): Promise<void> {
@@ -134,6 +143,7 @@ async function pushTaskBranch(
     }
   }
   await assertSafePushDestination(exec, cwd, remote, branch, auth)
+  opts.beforeWrite?.()
   if (opts.fastForwardOnly) {
     await execOk(exec, ['git', 'push', remote, `${ref}:${ref}`], { cwd, env: auth })
     return
@@ -747,20 +757,43 @@ function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
   }
 
   return {
-    async createPr({ cwd, branch, base, remote, title, body, labels, fastForwardOnly }) {
+    async createPr({
+      cwd,
+      branch,
+      base,
+      remote,
+      title,
+      body,
+      labels,
+      fastForwardOnly,
+      beforeWrite,
+      gitExec,
+    }) {
       await pushTaskBranch(
-        exec,
-        { cwd, remote, branch, fastForwardOnly },
+        gitExec ?? exec,
+        {
+          cwd,
+          remote,
+          branch,
+          fastForwardOnly,
+          ...(beforeWrite === undefined ? {} : { beforeWrite }),
+        },
         'gitlab',
         async (head) => (await openMrs(cwd, head))[0] ?? null,
       )
+      const endpoint = await forge(cwd)
+      const project = `projects/${encodeURIComponent(endpoint.ownerRepo)}`
+      beforeWrite?.()
       // best effort: an existing label answers 409, and a token without label rights is not fatal
-      await api(cwd, 'POST', await projectPath(cwd, 'labels'), {
-        name: REWORK_LABEL,
-        color: '#A0A0A0',
-      }).catch(() => {})
+      await endpoint
+        .json('POST', `${project}/labels`, {
+          name: REWORK_LABEL,
+          color: '#A0A0A0',
+        })
+        .catch(() => {})
       // GitLab attaches the labels on create; the answer carries the new MR's iid and web_url.
-      const created = (await api(cwd, 'POST', await projectPath(cwd, 'merge_requests'), {
+      beforeWrite?.()
+      const created = (await endpoint.json('POST', `${project}/merge_requests`, {
         source_branch: branch,
         target_branch: base,
         title,
@@ -780,6 +813,27 @@ function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
       return Array.isArray(labels) ? labels.map(text) : []
     },
     listOpenPrs: (cwd) => openMrs(cwd),
+    async findPublishedPr(cwd, branch, base, head) {
+      const filters = new URLSearchParams({
+        scope: 'all',
+        source_branch: branch,
+        target_branch: base,
+      })
+      const matches = await pages(cwd, await projectPath(cwd, `merge_requests?${filters}`))
+      const exact = matches.find(
+        (item) =>
+          typeof item.source_project_id === 'number' &&
+          item.source_project_id === item.target_project_id &&
+          item.source_branch === branch &&
+          item.target_branch === base &&
+          item.sha === head &&
+          Array.isArray(item.labels) &&
+          item.labels.includes(AMAGI_LABEL),
+      )
+      if (exact === undefined) return null
+      const { number, url } = toPrInfo(exact)
+      return number > 0 && url !== '' ? { number, url } : null
+    },
     async getMergeStatus(cwd, number) {
       const { mergeable } = mergeFields(await mr(cwd, number))
       if (mergeable === 'CONFLICTING') return 'conflicted'

@@ -878,6 +878,63 @@ export function StopButton({
   )
 }
 
+async function postWorkflowIntervention(
+  repo: string,
+  taskId: string,
+  request: WorkflowIntervention,
+) {
+  const repoUrl = `${apiBase}/api/repos/${encodeURIComponent(repo)}`
+  try {
+    const response = await fetch(`${repoUrl}/runs/${encodeURIComponent(taskId)}/intervention`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    })
+    if (response.ok) return null
+    const body = (await response.json().catch(() => null)) as { error?: string } | null
+    return { error: body?.error ?? `HTTP ${response.status}`, status: response.status }
+  } catch {
+    return { error: 'Could not reach the Amagi server.', status: 0 }
+  } finally {
+    refreshPoll(`${repoUrl}/runner`)
+  }
+}
+
+type DiscussionRequest = Extract<WorkflowIntervention, { message: string }>
+type DiscussionSubmission = {
+  stepId: string
+  action: DiscussionRequest['action']
+  locked: boolean
+  error: string | null
+}
+
+export type DiscussionIntervention = {
+  submitted: DiscussionSubmission | undefined
+  submit: (request: DiscussionRequest) => Promise<void>
+}
+
+export function useDiscussionIntervention(repo: string, taskId: string): DiscussionIntervention {
+  const [submitted, setSubmitted] = useState<DiscussionSubmission>()
+  const submit = async ({ stepId, action, message }: DiscussionRequest) => {
+    if (submitted?.stepId === stepId && submitted.locked) return
+    setSubmitted({ stepId, action, locked: true, error: null })
+    const result = await postWorkflowIntervention(repo, taskId, { stepId, action, message })
+    if (result !== null) {
+      setSubmitted((current) =>
+        current?.stepId === stepId
+          ? {
+              stepId,
+              action,
+              locked: result.status === 404 || result.status === 409,
+              error: result.error,
+            }
+          : current,
+      )
+    }
+  }
+  return { submitted, submit }
+}
+
 export function WorkflowStepControls({
   repo,
   taskId,
@@ -885,38 +942,23 @@ export function WorkflowStepControls({
 }: {
   repo: string
   taskId: string
-  step: WorkflowAgentStep | undefined
+  step: Exclude<WorkflowAgentStep, { stepSeq: number }> | undefined
 }) {
   const [guidance, setGuidance] = useState('')
   const [busy, setBusy] = useState(false)
   const [requested, setRequested] = useState<Pick<WorkflowIntervention, 'action' | 'stepId'>>()
   const [error, setError] = useState<string | null>(null)
-  const runnerUrl = `${apiBase}/api/repos/${encodeURIComponent(repo)}/runner`
-  const intervene = async (request: WorkflowIntervention) => {
+  const intervene = async (request: Exclude<WorkflowIntervention, DiscussionRequest>) => {
     setBusy(true)
     setError(null)
-    try {
-      const response = await fetch(
-        `${apiBase}/api/repos/${encodeURIComponent(repo)}/runs/${encodeURIComponent(taskId)}/intervention`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(request),
-        },
-      )
-      if (response.ok) {
-        setRequested({ action: request.action, stepId: request.stepId })
-        if (request.action === 'resume') setGuidance('')
-      } else {
-        const body = (await response.json().catch(() => null)) as { error?: string } | null
-        setError(body?.error ?? `HTTP ${response.status}`)
-      }
-    } catch {
-      setError('Could not reach the Amagi server.')
-    } finally {
-      setBusy(false)
-      refreshPoll(runnerUrl)
+    const result = await postWorkflowIntervention(repo, taskId, request)
+    if (result === null) {
+      setRequested({ action: request.action, stepId: request.stepId })
+      if (request.action === 'resume') setGuidance('')
+    } else {
+      setError(result.error)
     }
+    setBusy(false)
   }
 
   if (step === undefined && error === null) return null

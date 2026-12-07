@@ -30,6 +30,7 @@ type RawTask = {
   branch: string | null
   worktree: string | null
   session_id: string | null
+  execution_node: string | null
   pr_url: string | null
   pr_number: number | null
   pr_merge_status: string | null
@@ -73,6 +74,11 @@ const toTask = (r: RawTask): ProjectedTask => ({
   branch: r.branch,
   worktree: r.worktree,
   sessionId: r.session_id,
+  ...(r.execution_node === null
+    ? {}
+    : {
+        executionNode: JSON.parse(r.execution_node) as NonNullable<ProjectedTask['executionNode']>,
+      }),
   prUrl: r.pr_url,
   prNumber: r.pr_number,
   prMergeStatus: r.pr_merge_status as MergeStatus | null,
@@ -123,6 +129,7 @@ const taskRow = (t: ProjectedTask): Row => ({
   branch: t.branch,
   worktree: t.worktree,
   session_id: t.sessionId,
+  execution_node: t.executionNode === undefined ? null : JSON.stringify(t.executionNode),
   pr_url: t.prUrl,
   pr_number: t.prNumber,
   pr_merge_status: t.prMergeStatus,

@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -36,8 +37,15 @@ import { Runner } from './runner.ts'
 import { acquireSeat } from './seat-lock.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
+import type { NodeTaskWorkspace, WorkspaceAgentRequest } from './task-workspace.ts'
 import { readUsageHold, usageHoldKey } from './usage-hold.ts'
 import { TaskWorkflow, WORKFLOW_PLAN_QUESTION_PREFIX, type WorkflowCustomStep } from './workflow.ts'
+import {
+  prepareWorktreeCommand,
+  removeWorktreeCommand,
+  startNetworkSandboxCommand,
+  stopSandboxCommand,
+} from './workflow-sandbox-atoms.ts'
 import { WorktreePool } from './worktree-pool.ts'
 
 const TASK: TrackerTask = {
@@ -809,6 +817,488 @@ describe('Runner.runOnce', () => {
       via: 'web',
     })
   }
+
+  test.each([false, true])(
+    'runs a tracker-backed node workspace without a local cwd (changes: %s)',
+    async (changed) => {
+      const task = { ...TASK, description: 'Greet users in README.md', attachments: ['README.md'] }
+      const tracker = new FakeTracker([task])
+      const harness = new FakeHarness([], 'viable', 'codex')
+      const forge = new FakePr()
+      const publishPath = join(wtRoot, 'controller-import')
+      const baseCommit = (await execOk(exec, ['git', 'rev-parse', 'HEAD'], { cwd: repo })).trim()
+      const baseHeading = '# demo'
+      const implementedHeading = '# draft'
+      const fixedHeading = '# hello'
+      const plan = `Replace the README heading with "${fixedHeading}".`
+      const reply = { id: finding.id, outcome: 'fixed', reason: 'Corrected greeting' }
+      let heading = baseHeading
+      let replyContents = ''
+      const patchFrom = (previous: string) => {
+        if (heading === previous) return ''
+        return [
+          'diff --git a/README.md b/README.md',
+          '--- a/README.md',
+          '+++ b/README.md',
+          '@@ -1 +1 @@',
+          `-${previous}`,
+          `+${heading}`,
+          '',
+        ].join('\n')
+      }
+      const phases: string[] = []
+      const checkedHeadings: string[] = []
+      let releases = 0
+      let imports = 0
+      let localCommands = 0
+      let replyRemoved = false
+      let exports = 0
+      const run = async (request: WorkspaceAgentRequest, sessionId: string | null) => {
+        phases.push(request.phase)
+        expect(request).not.toHaveProperty('cwd')
+        expect(request).not.toHaveProperty('env')
+        let summary = `Summary for ${request.phase}`
+        if (request.phase === 'plan') {
+          summary = plan
+        } else if (request.phase === 'implement') {
+          expect(request.prompt).toContain(
+            `The operator approved this scope:\nProposed plan:\n${plan}`,
+          )
+          expect(request.systemPrompt).not.toContain('amagi git-request commit')
+          if (changed) heading = implementedHeading
+        } else if (request.phase === 'review') {
+          expect(request.outputSchema).toBeDefined()
+          expect(request.prompt).not.toContain('The previous output was invalid')
+          expect(sessionId).toBe(heading === fixedHeading ? 'review-session' : null)
+          if (heading === fixedHeading) expect(request.prompt).toContain(reply.reason)
+          summary = JSON.stringify({
+            findings:
+              heading === implementedHeading
+                ? [{ ...finding, covers: null, suggestedPriority: null }]
+                : [],
+          })
+        } else if (request.phase === 'fix review') {
+          expect(sessionId).toBe('implement-session')
+          expect(request.prompt).toContain(finding.title)
+          expect(request.prompt).toContain('.amagi-tmp/replies.json')
+          heading = fixedHeading
+          replyContents = JSON.stringify([reply])
+        }
+        const readOnly = request.phase !== 'implement' && request.phase !== 'fix review'
+        expect(request.permissions).toBe(readOnly ? 'read-only' : 'workspace-write')
+        const queue = new AsyncQueue<AgentEvent>()
+        queue.push({ kind: 'text', text: summary })
+        queue.close()
+        return {
+          events: () => queue,
+          done: Promise.resolve({
+            exitCode: 0,
+            ok: true,
+            sessionId: sessionId ?? `${request.phase}-session`,
+            summary,
+            usage: null,
+            stderr: '',
+          }),
+          kill: async () => {},
+          model: null,
+          effort: null,
+        }
+      }
+      const executor: NodeTaskWorkspace = {
+        kind: 'node',
+        id: 'opaque-workspace-1',
+        async attach(entries) {
+          const files = []
+          for await (const entry of entries) {
+            expect(entry.path).toBe('README.md')
+            files.push(new TextDecoder().decode(entry.content ?? undefined))
+          }
+          expect(files).toEqual(['# demo\n'])
+        },
+        attachments: () => ['.amagi-attachments/README.md'],
+        run: (request) => run(request, null),
+        resume: (sessionId, request) => run(request, sessionId),
+        status: async () => '',
+        async check() {
+          checkedHeadings.push(heading)
+          return []
+        },
+        snapshot: async () => 'review-snapshot',
+        async reviewChanges(previousSnapshot) {
+          if (previousSnapshot !== undefined) expect(previousSnapshot).toBe('review-snapshot')
+          const diff = patchFrom(previousSnapshot === undefined ? baseHeading : implementedHeading)
+          return { diff, changedFiles: diff === '' ? [] : ['README.md'] }
+        },
+        async reviewReplies() {
+          return {
+            agentPath: '.amagi-tmp/replies.json',
+            read: async () => replyContents,
+            remove: async () => {
+              replyContents = ''
+              replyRemoved = true
+            },
+          }
+        },
+        async exportDelta(maxBytes) {
+          const patch = patchFrom(baseHeading)
+          expect(maxBytes).toBeGreaterThan(patch.length)
+          exports++
+          return { baseCommit, patch }
+        },
+        async release() {
+          releases++
+        },
+      }
+      const runner = new Runner({
+        store,
+        tracker,
+        harness,
+        forge,
+        config: reviewConfig(),
+        repoRoot: repo,
+        repoName: 'demo',
+        workflow: { ...workflow, graph: { ...workflow.graph, routes: { clean: 'pullRequest' } } },
+        channel: true,
+        exec: (command, options) => {
+          expect(options?.cwd).toBe(publishPath)
+          localCommands++
+          return exec(command, options)
+        },
+        nodeWorkspace: {
+          nodeId: 'test-node',
+          baseCommit,
+          backend: {
+            async prepare(input) {
+              expect(input.baseCommit).toBe(baseCommit)
+              expect(input.taskId).toBe(task.id)
+              expect(input).not.toHaveProperty('repoRoot')
+              return executor
+            },
+          },
+          async materializeForPublish(delta, { branch }) {
+            imports++
+            await execOk(exec, ['git', 'worktree', 'add', '-b', branch, publishPath, baseCommit], {
+              cwd: repo,
+            })
+            await execOk(exec, ['git', 'apply', '--binary', '-'], {
+              cwd: publishPath,
+              stdin: delta.patch,
+            })
+            return { path: publishPath, branch }
+          },
+        },
+      })
+      const result = runner.runOnce()
+      await waitFor(() => store.task(task.id)?.state === 'awaiting_answer')
+      expect(phases).toEqual(['plan', 'plan review'])
+      expect(store.unansweredQuestions(task.id)[0]?.question).toContain(plan)
+      await approveWorkflow()
+      expect((await result)?.state).toBe(changed ? 'pr_open' : 'no_pr')
+      expect(store.task(task.id)?.worktree).toBeNull()
+      expect(harness.calls).toHaveLength(0)
+      expect(harness.verifyCalls).toHaveLength(0)
+      expect(checkedHeadings).toEqual(changed ? [implementedHeading, fixedHeading] : [baseHeading])
+      expect(exports).toBe(1)
+      expect(releases).toBe(1)
+      expect(imports).toBe(changed ? 1 : 0)
+      expect(forge.calls.map(({ cwd }) => cwd)).toEqual(changed ? [publishPath] : [])
+      if (changed) {
+        expect(await execOk(exec, ['git', 'show', 'HEAD:README.md'], { cwd: publishPath })).toBe(
+          `${fixedHeading}\n`,
+        )
+      }
+      expect(localCommands > 0).toBe(changed)
+      expect(replyRemoved).toBe(changed)
+      expect(phases).toEqual(
+        changed
+          ? [
+              'plan',
+              'plan review',
+              'implement',
+              'review',
+              'fix review',
+              'review',
+              'pull request preparation',
+            ]
+          : ['plan', 'plan review', 'implement', 'review'],
+      )
+      const events = store.events({ taskId: task.id, limit: 999 })
+      expect(events.filter((event) => event.type === 'review.finished')).toMatchObject(
+        changed
+          ? [
+              { round: 1, findings: [finding], blockingIds: [finding.id] },
+              { round: 2, findings: [], blockingIds: [] },
+            ]
+          : [{ round: 1, findings: [], blockingIds: [] }],
+      )
+      expect(events.filter((event) => event.type === 'review.fixed')).toMatchObject(
+        changed ? [{ round: 1, replies: [reply] }] : [],
+      )
+      const starts = events.filter((event) => event.type === 'agent.started')
+      expect(starts).toHaveLength(phases.length)
+      for (const event of starts) {
+        expect(event.workspace).toEqual({ nodeId: 'test-node', id: executor.id })
+        expect(event.cwd).toBeUndefined()
+        expect(event.pid).toBeUndefined()
+      }
+    },
+  )
+
+  test('rejects a node workflow with demo before claiming the tracker task', async () => {
+    const tracker = new FakeTracker([TASK])
+    const runner = new Runner({
+      store,
+      tracker,
+      harness: new FakeHarness([]),
+      config: reviewConfig(),
+      repoRoot: repo,
+      repoName: 'demo',
+      workflow,
+      nodeWorkspace: {
+        nodeId: 'test-node',
+        baseCommit: 'a'.repeat(40),
+        backend: {
+          prepare: async () => {
+            throw new Error('unexpected prepare')
+          },
+        },
+        materializeForPublish: async () => {
+          throw new Error('unexpected publication')
+        },
+      },
+    })
+    await expect(runner.runOnce()).rejects.toThrow('Demo recording is not supported on nodes')
+    expect(tracker.queue).toEqual([TASK])
+    expect(store.task(TASK.id)).toBeNull()
+  })
+
+  test.each([true, false])('takes a direct Agent wire when the agent succeeds: %s', async (ok) => {
+    const next = customStep('Next Agent')
+    const first = { ...customStep('Hello Agent', next.id), continueOnFailure: true }
+    const selected = TaskWorkflow.parse({
+      ...workflow,
+      graph: {
+        ...workflow.graph,
+        customOnly: true,
+        routes: { start: first.id },
+        steps: [first, next],
+      },
+    })
+    const harness = new FakeHarness(
+      ok ? [{}] : [{ outcome: { ok: false, exitCode: 1, stderr: 'agent could not finish' } }],
+    )
+    const result = await makeWorkflowRunner(harness, new FakePr(), selected).runWorkflowTask({
+      id: TASK.id,
+      title: TASK.title,
+      inputs: {},
+      steps: [first, next],
+    })
+
+    expect(result?.state).toBe('done')
+    const events = store.events({ taskId: TASK.id })
+    const visits = events.filter((event) => event.type === 'workflow.step.started')
+    expect(visits.map(({ nodeId }) => nodeId)).toEqual(['start', first.id, next.id])
+    const finished = events.find(
+      (event) => event.type === 'workflow.step.finished' && event.stepSeq === visits[1]?.seq,
+    )
+    expect(finished).toMatchObject(
+      ok
+        ? { outcome: 'Completed' }
+        : { outcome: 'Failed', message: expect.stringContaining('agent could not finish') },
+    )
+  })
+
+  test.each([true, false])('runs the Podman Codex workflow (agent ok: %s)', async (ok) => {
+    const position = { x: 25, y: 25 }
+    const atom = (title: string, command: string, next?: string): WorkflowCustomStep => {
+      const start = crypto.randomUUID()
+      return {
+        id: crypto.randomUUID(),
+        kind: 'atom',
+        title,
+        prompt: '',
+        position,
+        next,
+        block: {
+          name: title,
+          start,
+          steps: [{ id: start, kind: 'terminal', title, prompt: '', command, position }],
+        },
+      }
+    }
+    const prompt = 'Run ls / and return its exact stdout'
+    const stdout = 'codex-container-bin\ncodex-container-workspace\n'
+    const remove = atom('Remove worktree', removeWorktreeCommand)
+    const stop = atom('Stop Podman container', stopSandboxCommand, remove.id)
+    const agent = {
+      ...customStep('Codex Agent', stop.id),
+      prompt,
+      failed: stop.id,
+    }
+    const start = atom(
+      'Start network-enabled Podman container',
+      startNetworkSandboxCommand,
+      agent.id,
+    )
+    const prepare = atom('Prepare worktree', prepareWorktreeCommand, start.id)
+    const steps = [prepare, start, agent, stop, remove]
+    const selected = TaskWorkflow.parse({
+      ...workflow,
+      inputs: ['REPO_PATH', 'WORKTREE_PATH', 'WORKTREE_REF', 'SANDBOX_NAME', 'SANDBOX_IMAGE'],
+      graph: {
+        ...workflow.graph,
+        customOnly: true,
+        routes: { start: prepare.id },
+        steps,
+      },
+    })
+
+    const container = 'c'.repeat(64)
+    const worktree = join(realpathSync(wtRoot), 'cli-smoke')
+    const argvFile = join(stateRoot, 'podman-argv')
+    const promptFile = join(stateRoot, 'codex-stdin')
+    const calls: string[] = []
+    const runExec: Exec = (args, opts) => {
+      if (args[0] === 'podman') {
+        expect(args[1]).toBe('--remote=false')
+        switch (args.find((arg) => arg === 'info' || arg === 'run' || arg === 'rm')) {
+          case 'info':
+            return Promise.resolve({ exitCode: 0, stdout: 'true\n', stderr: '' })
+          case 'run': {
+            expect(readFileSync(join(worktree, 'README.md'), 'utf8')).toBe('# demo\n')
+            expect(args).toContain('--default-mounts-file=/dev/null')
+            expect(args).toContain('--network=private')
+            expect(args).toContain('--pull=never')
+            expect(args).toContain('--env-host=false')
+            expect(args).toContain(`${worktree}:/workspace:ro`)
+            expect(args).toContain('localhost/codex-smoke')
+            const lease = args.find((arg) => arg.startsWith('io.amagi.workflow.lease='))
+            expect(lease).toBeDefined()
+            expect(args[args.indexOf('--name') + 1]).toBe(
+              `amagi-atom-codex-smoke-${lease?.split('=')[1]}`,
+            )
+            calls.push('podman run')
+            return Promise.resolve({ exitCode: 0, stdout: `${container}\n`, stderr: '' })
+          }
+          case 'rm':
+            expect(args.at(-1)).toBe(container)
+            expect(existsSync(argvFile)).toBe(true)
+            expect(existsSync(worktree)).toBe(true)
+            calls.push('podman rm')
+            return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
+          default:
+            throw new Error(`Unexpected Podman lifecycle command ${args[2]}`)
+        }
+      }
+      if (args.includes('worktree') && (args.includes('add') || args.includes('remove'))) {
+        calls.push(args.includes('add') ? 'worktree add' : 'worktree remove')
+      }
+      return exec(args, opts)
+    }
+    const lines = [
+      { type: 'thread.started', thread_id: 'codex-session' },
+      {
+        type: 'item.completed',
+        item: { type: 'command_execution', status: 'completed', aggregated_output: stdout },
+      },
+      { type: 'item.completed', item: { type: 'agent_message', text: stdout } },
+      ok ? { type: 'turn.completed' } : { type: 'turn.failed', error: { message: 'Codex failed' } },
+    ]
+    writeFileSync(
+      join(stateRoot, 'podman'),
+      `#!/bin/sh
+set -eu
+test "$1" = --remote=false
+test "$2" = exec
+printf '%s\\n' "$@" > '${argvFile}'
+cat > '${promptFile}'
+cat <<'CODEX_EVENTS'
+${lines.map((line) => JSON.stringify(line)).join('\n')}
+CODEX_EVENTS
+exit ${ok ? 0 : 1}
+`,
+      { mode: 0o700 },
+    )
+    const harness = new FakeHarness([], 'viable', 'codex')
+    const runner = new Runner({
+      store,
+      tracker: new FakeTracker(),
+      harness,
+      config: config({ harness: { implement: { kind: 'codex', model: 'gpt-6-luna' } } }),
+      repoRoot: repo,
+      repoName: 'demo',
+      workflow: selected,
+      exec: runExec,
+    })
+    const path = process.env.PATH
+    process.env.PATH = `${stateRoot}:${path ?? ''}`
+    try {
+      const result = await runner.runWorkflowTask({
+        id: TASK.id,
+        title: TASK.title,
+        inputs: {
+          REPO_PATH: repo,
+          WORKTREE_PATH: worktree,
+          WORKTREE_REF: 'main',
+          SANDBOX_NAME: 'codex-smoke',
+          SANDBOX_IMAGE: 'localhost/codex-smoke',
+        },
+        steps,
+      })
+      expect(result?.state).toBe(ok ? 'done' : 'needs_human')
+      expect(result?.task.worktree).toBeNull()
+    } finally {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+    }
+
+    const argv = readFileSync(argvFile, 'utf8').trimEnd().split('\n')
+    expect(argv.slice(argv.indexOf('--'), argv.indexOf('--') + 5)).toEqual([
+      '--',
+      container,
+      'codex',
+      'exec',
+      '--json',
+    ])
+    expect(argv[argv.indexOf('--model') + 1]).toBe('gpt-6-luna')
+    expect(argv).toContain('--workdir=/workspace')
+    expect(readFileSync(promptFile, 'utf8')).toBe(prompt)
+    expect(harness.calls).toEqual([])
+    expect(calls).toEqual(['worktree add', 'podman run', 'podman rm', 'worktree remove'])
+    expect(existsSync(worktree)).toBe(false)
+    const events = store.events({ taskId: TASK.id })
+    const visits = events.filter((event) => event.type === 'workflow.step.started')
+    expect(visits.map(({ nodeId }) => nodeId)).toEqual(['start', ...steps.map(({ id }) => id)])
+    const finished = events.filter((event) => event.type === 'workflow.step.finished')
+    expect(finished.map(({ outcome }) => outcome)).toEqual([
+      'Started',
+      'Completed',
+      'Completed',
+      ok ? 'Completed' : 'Failed',
+      'Completed',
+      'Completed',
+    ])
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'agent.started',
+        harness: 'codex',
+        model: 'gpt-6-luna',
+        cwd: worktree,
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'agent.stream',
+        event: { kind: 'text', text: stdout },
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'workflow.finished',
+        status: ok ? 'completed' : 'failed',
+      }),
+    )
+  })
 
   test('waits for approval before running the selected workflow through PR creation', async () => {
     const verify = {

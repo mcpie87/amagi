@@ -6,6 +6,7 @@ import {
   TaskState,
   WorkerRole,
 } from '@amagi/core'
+import { nodeAssignment } from '@amagi/core/node-protocol'
 import { TaskWorkflow } from '@amagi/core/workflow'
 import * as z from 'zod'
 import { TriggerSelection, WorkflowValues } from './workflow-automation.ts'
@@ -160,6 +161,14 @@ const RunFields = z.strictObject({
 export const RunBody = z.union([
   RunFields.extend({ workflow: TaskWorkflow }),
   RunFields.extend({ workflowId: z.uuid() }),
+  z.strictObject({
+    taskId: RunFields.shape.taskId,
+    workflowId: z.uuid(),
+    assignment: z.strictObject({
+      nodeId: nodeAssignment.shape.nodeId,
+      workerId: nodeAssignment.shape.workerId,
+    }),
+  }),
   z.strictObject({
     taskId: RunFields.shape.taskId,
     workflowId: z.uuid(),

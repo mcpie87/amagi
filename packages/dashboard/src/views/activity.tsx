@@ -65,7 +65,7 @@ function activityItems(state: DashboardState): ActivityItem[] {
           key: `w${event.seq}`,
           ts: event.ts,
           taskId: event.taskId,
-          text: `worktree created (${event.branch})`,
+          text: `worktree created (${event.branch ?? 'detached'})`,
           icon: 'branch',
           tone: 'normal',
         })

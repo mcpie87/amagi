@@ -12,6 +12,7 @@ import { continueCommand } from './commands/continue.ts'
 import { gitRequestCommand } from './commands/git-request.ts'
 import { mergeablePrsCommand } from './commands/mergeable-prs.ts'
 import { newCommand } from './commands/new.ts'
+import { nodeCommand } from './commands/node.ts'
 import { removeCommand } from './commands/remove.ts'
 import { reposCommand } from './commands/repos.ts'
 import { respondToMentionsCommand } from './commands/respond-to-mentions.ts'
@@ -46,6 +47,7 @@ const main = defineCommand({
     repos: reposCommand,
     add: addCommand,
     remove: removeCommand,
+    node: nodeCommand,
     review: reviewCommand,
     'check-prs': checkPrsCommand,
     'mergeable-prs': mergeablePrsCommand,

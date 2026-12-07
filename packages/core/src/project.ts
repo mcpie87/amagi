@@ -1,6 +1,7 @@
 import {
   type CheckResult,
   canTransition,
+  type ExecutionNode,
   type Finding,
   type MergeStatus,
   type ReviewStopReason,
@@ -33,6 +34,8 @@ export type ProjectedTask = {
   branch: string | null
   worktree: string | null
   sessionId: string | null
+  /** Set while the attempt runs on an enrolled execution node; cleared by reset, reclaim or a local claim. */
+  executionNode?: ExecutionNode | undefined
   prUrl: string | null
   prNumber: number | null
   /** Merge status of the task's open PR, set by the pr poller while the PR is open. */
@@ -264,13 +267,18 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
   const current = tasks[event.taskId]
 
   switch (event.type) {
-    case 'task.claimed':
+    case 'task.created':
+    case 'task.claimed': {
+      const tracker = event.type === 'task.created' ? 'amagi' : event.tracker
+      // A local claim carries no node, which clears one a previous attempt left behind.
+      const executionNode = event.type === 'task.claimed' ? event.executionNode : undefined
       writeTasks()[event.taskId] = current
         ? {
             ...current,
             title: event.title,
-            tracker: event.tracker,
+            tracker,
             state: 'claimed',
+            executionNode,
             retryCount: 0,
             statusReason: null,
             updatedAt: event.ts,
@@ -278,8 +286,9 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
         : {
             id: event.taskId,
             title: event.title,
-            tracker: event.tracker,
+            tracker,
             state: 'claimed',
+            ...(executionNode === undefined ? {} : { executionNode }),
             branch: null,
             worktree: null,
             sessionId: null,
@@ -304,6 +313,7 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
             updatedAt: event.ts,
           }
       break
+    }
 
     case 'task.reset':
       if (current) {
@@ -313,6 +323,7 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
           branch: null,
           worktree: null,
           sessionId: null,
+          executionNode: undefined,
           prUrl: null,
           prNumber: null,
           prMergeStatus: null,
@@ -363,6 +374,7 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
         writeTasks()[event.taskId] = {
           ...current,
           state: 'queued',
+          executionNode: undefined,
           statusReason: event.reason ?? null,
           updatedAt: event.ts,
         }

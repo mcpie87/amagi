@@ -19,7 +19,7 @@ import {
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import * as z from 'zod'
-import { capabilityError, resolveWorkspace, valid } from './route-utils.ts'
+import { resolveWorkspace, valid } from './route-utils.ts'
 import {
   ChatConversationBody,
   ChatPageBody,
@@ -28,12 +28,10 @@ import {
   RepoHarnessParam,
   RepoParam,
 } from './schemas.ts'
-import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
 
 const SYSTEM_PROMPT =
   'You are a helpful assistant chatting about the selected repository. You may inspect its files, but do not modify files or run commands that change repository state. Answer directly and use Markdown when it helps.'
 
-const TaskDraftBody = z.strictObject({ workflowId: z.uuid() })
 const IssueDraft = IssueCreateBody.pick({ title: true }).extend({
   description: z.string().trim().min(1),
 })
@@ -59,7 +57,6 @@ export type ChatRouteDeps = {
   workspaces: Workspaces
   harnessFor?: (ws: Workspace, config: ChatHarnessConfig) => Harness
   busy?: Set<string>
-  workflowPath?: string
   /** Kill switches for chat agents running in a task worktree, keyed by taskChatKey. */
   liveTaskChats: Map<string, () => Promise<void>>
 }
@@ -97,36 +94,8 @@ export function createChatRoutes({
   harnessFor,
   busy = new Set<string>(),
   liveTaskChats,
-  workflowPath = workflowLibraryPath(),
 }: ChatRouteDeps) {
   return new Hono()
-    .post(
-      '/api/repos/:repo/chat/plan',
-      valid('param', RepoParam),
-      valid('json', TaskDraftBody),
-      (c) => {
-        const ws = resolveWorkspace(workspaces, c.req.valid('param').repo)
-        const { workflowId } = c.req.valid('json')
-        const saved = readWorkflowLibrary(workflowPath).find(({ id }) => id === workflowId)
-        if (saved === undefined) return c.json({ error: 'Saved workflow not found' }, 404)
-        if (saved.category !== 'task') {
-          return c.json({ error: 'Only Task workflows can start drafts' }, 409)
-        }
-        const capability = capabilityError(ws.tracker, 'create')
-        if (capability !== null) return c.json({ error: capability }, 501)
-        const { kind, model, effort } = ws.config.harness.implement
-        const conversation = ws.store.createChatConversation({
-          id: crypto.randomUUID(),
-          title: saved.name,
-          harness: kind,
-          model: model ?? '',
-          effort: effort ?? '',
-          messages: [],
-          plan: { prompt: '', tracker: ws.tracker.kind, draft: null },
-        })
-        return c.json({ id: conversation.id }, 201)
-      },
-    )
     .get('/api/repos/:repo/chat/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)

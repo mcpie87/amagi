@@ -65,6 +65,12 @@ export function createWorkflowRoutes(
       const { workflow } = saved
       const steps = directWorkflowSteps(workflow.graph)
       if (steps === undefined) return c.json({ error: 'This workflow needs an issue' }, 409)
+      if (
+        [...steps.values()].some(({ sandboxImage }) => sandboxImage !== undefined) &&
+        automation?.state().lab
+      ) {
+        return c.json({ error: 'Podman sandboxes cannot run in the workflow lab' }, 409)
+      }
       const values =
         workflow.inputs && workflow.inputs.length > 0
           ? ManualInputs.safeParse(await c.req.json().catch(() => undefined))

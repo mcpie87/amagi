@@ -27,7 +27,7 @@ import { Runner, type RunOnceResult } from './runner.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
 import { recordUsageHold, usageHoldKey } from './usage-hold.ts'
-import { TaskWorkflow, workflowDemoStep } from './workflow.ts'
+import { TaskWorkflow, workflowBlock, workflowDemoStep } from './workflow.ts'
 
 const TASK: TrackerTask = {
   id: 'bd-a1b2',
@@ -669,6 +669,264 @@ describe('RunService', () => {
     expect(harness.starts.every((start) => start.effort === OPTIONS.effort)).toBe(true)
     expect(finished?.state).toBe('pr_open')
     expect(finished?.task.prUrl).toContain('https://example.com/pull/')
+  })
+
+  test.each([
+    {
+      topic: '  My launch title  ',
+      description: 'Ignored for the title',
+      title: 'My launch title',
+    },
+    { topic: 'x'.repeat(300), description: '', title: 'x'.repeat(300) },
+    {
+      topic: '  ',
+      description: 'Review the task form\nbefore closing the issue',
+      title: 'Review the task form before closing',
+    },
+    { topic: '', description: '', title: 'Hello Agent!' },
+  ])('runs connected Agent steps with task title $title', async ({ topic, description, title }) => {
+    const tracker = new FakeTracker()
+    const ready = spyOn(tracker, 'ready')
+    const file = spyOn(tracker, 'createTask')
+    const harness = new FakeHarness()
+    const service = makeService(tracker, harness)
+    const first = crypto.randomUUID()
+    const second = crypto.randomUUID()
+    const disconnected = crypto.randomUUID()
+    const workflow = TaskWorkflow.parse({
+      ...OPTIONS.workflow,
+      inputs: ['TOPIC', 'DESCRIPTION'],
+      graph: {
+        ...TaskWorkflow.parse(OPTIONS.workflow).graph,
+        customOnly: true,
+        routes: { start: first },
+        steps: [
+          {
+            id: first,
+            title: 'Hello',
+            prompt: 'Respond with "Grzegorz"',
+            next: second,
+            position: { x: 0, y: 0 },
+          },
+          {
+            id: second,
+            title: 'Continue',
+            prompt: 'Use the previous reply',
+            position: { x: 1, y: 1 },
+          },
+          {
+            id: disconnected,
+            title: 'Disconnected',
+            prompt: 'Do not run',
+            position: { x: 2, y: 2 },
+          },
+        ],
+      },
+    })
+    const result = service.startWorkflow('Hello Agent!', workflow, {
+      TOPIC: topic,
+      DESCRIPTION: description,
+    })
+    if (!result.ok) throw new Error(result.error)
+    await waitFor(async () => !(await service.status()).running.includes(result.taskId))
+    expect(store.task(result.taskId)).toMatchObject({ title, state: 'done' })
+    const context = `Workflow inputs:\n${JSON.stringify({ TOPIC: topic, DESCRIPTION: description }, null, 2)}`
+    expect(harness.starts.map(({ prompt }) => prompt)).toEqual([
+      `Respond with "Grzegorz"\n\n${context}`,
+      `Use the previous reply\n\n${context}\n\n### Hello\n\ndone`,
+    ])
+    const events = store.events({ taskId: result.taskId })
+    expect(events.find(({ type }) => type === 'workflow.started')).toMatchObject({
+      name: 'Hello Agent!',
+      steps: [
+        { id: first, title: 'Hello', kind: 'agent' },
+        { id: second, title: 'Continue', kind: 'agent' },
+      ],
+    })
+    const steps = events.filter((event) => event.type === 'workflow.step.started')
+    expect(steps.map(({ nodeId, kind }) => [nodeId, kind])).toEqual([
+      ['start', 'entry'],
+      [first, 'agent'],
+      [second, 'agent'],
+    ])
+    expect(events.find(({ type }) => type === 'agent.stream')).toMatchObject({
+      event: { kind: 'text', text: 'done' },
+    })
+    expect(events.at(-1)).toMatchObject({ type: 'workflow.finished', status: 'completed' })
+    expect(ready).not.toHaveBeenCalled()
+    expect(file).not.toHaveBeenCalled()
+    expect(tracker.claims).toEqual([])
+    expect(tracker.released).toEqual([])
+  })
+
+  test('runs a saved Agent block and passes its output to the parent workflow', async () => {
+    const harness = new FakeHarness()
+    const service = makeService(new FakeTracker(), harness)
+    const base = TaskWorkflow.parse(OPTIONS.workflow)
+    const graph = { ...base.graph, customOnly: true as const }
+    const first = {
+      id: crypto.randomUUID(),
+      kind: 'agent' as const,
+      title: 'Findings',
+      prompt: 'Collect findings',
+      position: { x: 0, y: 0 },
+    }
+    const block = workflowBlock('Shared review', {
+      ...base,
+      graph: { ...graph, routes: { start: first.id }, steps: [first] },
+    })
+    const next = { ...first, id: crypto.randomUUID(), title: 'Summary', prompt: 'Summarize' }
+    const workflow = TaskWorkflow.parse({
+      ...base,
+      graph: {
+        ...graph,
+        routes: { start: first.id },
+        steps: [{ ...first, kind: 'workflow', block, next: next.id }, next],
+      },
+    })
+    const result = service.startWorkflow('Review', workflow, {})
+    if (!result.ok) throw new Error(result.error)
+    await waitFor(async () => !(await service.status()).running.includes(result.taskId))
+    expect(store.task(result.taskId)?.state).toBe('done')
+    expect(harness.starts.map(({ prompt }) => prompt)).toEqual([
+      'Collect findings',
+      'Summarize\n\n### Findings\n\ndone',
+    ])
+  })
+
+  test.each([false, true])('operator starts Discussion (worktree: %s)', async (createWorktree) => {
+    const harness = new FakeHarness(({ cwd, prompt }) => {
+      if (prompt === 'Document the local option.') {
+        writeFileSync(join(cwd, 'DECISION.md'), 'Use the local option.')
+      }
+    })
+    const resume = spyOn(harness, 'resume')
+    const makeHarness = spyOn(
+      { makeHarness: (_config: Config['harness']['implement']) => harness },
+      'makeHarness',
+    )
+    const service = makeService(new FakeTracker(), harness, config(), { makeHarness })
+    const profile = { harness: 'codex', model: 'discussion-model', effort: 'low' } as const
+    const discussion = crypto.randomUUID()
+    const next = crypto.randomUUID()
+    const graph = {
+      ...TaskWorkflow.parse(OPTIONS.workflow).graph,
+      customOnly: true,
+      ...(createWorktree ? { createWorktree: true } : {}),
+      routes: { start: discussion },
+      steps: [
+        {
+          id: discussion,
+          kind: 'agent',
+          discussion: 'workspace-write',
+          title: 'Choose an option',
+          prompt: 'Ask about the options.',
+          next,
+          position: { x: 0, y: 0 },
+        },
+        {
+          id: next,
+          title: 'Continue',
+          prompt: 'Use the approved decision.',
+          position: { x: 1, y: 0 },
+        },
+      ],
+    } as const
+    const workflow = TaskWorkflow.parse({ ...OPTIONS.workflow, graph })
+    const result = service.startWorkflow('Discussion', workflow, {}, profile)
+    if (!result.ok) throw new Error(result.error)
+    const { taskId } = result
+    const waiting = async (state: 'waitingForOpening' | 'waitingForReply', after?: string) => {
+      let stepId = ''
+      await waitFor(async () => {
+        const status = await service.status()
+        const step = status.tasks[taskId]?.activeStep
+        if (step?.state !== state || step.id === after) return false
+        expect(status.busySeats).toBe(0)
+        expect(store.task(taskId)?.state).toBe('awaiting_answer')
+        stepId = step.id
+        return true
+      }, 5000)
+      return stepId
+    }
+
+    try {
+      const openingId = await waiting('waitingForOpening')
+      expect(harness.starts).toHaveLength(0)
+      const worktree = store.task(taskId)?.worktree
+      if (createWorktree) expect(worktree).toStartWith(wtRoot)
+      else expect(worktree).toBeNull()
+      const opening = 'Which option should we document?'
+      expect(
+        service.intervene(taskId, {
+          action: 'finishDiscussion',
+          stepId: openingId,
+          message: 'Skip the discussion.',
+        }).ok,
+      ).toBe(false)
+      expect(
+        service.intervene(taskId, { action: 'reply', stepId: openingId, message: opening }).ok,
+      ).toBe(true)
+      const stepId = await waiting('waitingForReply', openingId)
+      expect(harness.starts).toHaveLength(1)
+      expect(makeHarness.mock.calls).toEqual([
+        [expect.objectContaining({ kind: profile.harness, seat: profile.harness })],
+      ])
+      expect(harness.starts[0]).toMatchObject({ model: profile.model, effort: profile.effort })
+      expect(harness.starts[0]?.prompt).toBe(
+        `Ask about the options.\n\nOperator opening message:\n${opening}`,
+      )
+      expect(service.intervene(taskId, { action: 'pause', stepId }).ok).toBe(false)
+      const message = 'Document the local option.'
+      expect(service.intervene(taskId, { action: 'reply', stepId, message }).ok).toBe(true)
+      const nextId = await waiting('waitingForReply', stepId)
+      const summary = 'Use the local option; defer the remote option.'
+      expect(resume).toHaveBeenCalledWith(
+        'sess-1',
+        expect.objectContaining({
+          cwd: harness.starts[0]?.cwd,
+          prompt: message,
+          model: profile.model,
+          effort: profile.effort,
+        }),
+      )
+      expect(harness.starts).toHaveLength(2)
+      expect(
+        service.intervene(taskId, { action: 'finishDiscussion', stepId, message: summary }).ok,
+      ).toBe(false)
+      expect(
+        service.intervene(taskId, {
+          action: 'finishDiscussion',
+          stepId: nextId,
+          message: summary,
+        }).ok,
+      ).toBe(true)
+      await waitFor(async () => !(await service.status()).running.includes(taskId))
+      const cwd = harness.starts[0]?.cwd
+      if (!cwd) throw new Error('Missing agent checkout')
+      if (createWorktree) expect(worktree).toBe(cwd)
+      else expect(cwd).toBe(repo)
+      expect(await Bun.file(join(cwd, 'DECISION.md')).text()).toBe('Use the local option.')
+      expect(harness.starts.at(-1)?.prompt).toBe(
+        `Use the approved decision.\n\n### Choose an option\n\n${summary}`,
+      )
+      expect(
+        store
+          .events({ taskId })
+          .flatMap((event) =>
+            event.type === 'workflow.discussion.message' ? [[event.author, event.text]] : [],
+          ),
+      ).toEqual([
+        ['operator', opening],
+        ['agent', 'done'],
+        ['operator', message],
+        ['agent', 'done'],
+        ['summary', summary],
+      ])
+      expect(store.task(taskId)?.state).toBe('done')
+    } finally {
+      await service.stop(taskId)
+    }
   })
 
   test('builds the selected harness with the configured bin and explicit model and effort', async () => {

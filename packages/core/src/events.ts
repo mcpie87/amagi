@@ -1,4 +1,5 @@
 import * as z from 'zod'
+import { WorkflowStepKind } from './workflow.ts'
 
 /** Whether an open PR can merge, normalized across forges (GitHub and Forgejo report different vocabularies). */
 export const MERGE_STATUSES = ['mergeable', 'conflicted', 'unknown'] as const
@@ -97,7 +98,7 @@ export function canChatTask(state: TaskState | null): boolean {
  */
 const FORWARD: Partial<Record<TaskState, readonly TaskState[]>> = {
   queued: ['worktree_ready'],
-  claimed: ['worktree_ready', 'chatting'],
+  claimed: ['worktree_ready', 'implementing', 'chatting'],
   // A reclaimed worktree whose work already passed checks skips implement.
   worktree_ready: ['implementing', 'checks'],
   implementing: ['awaiting_answer', 'checks', 'retrying'],
@@ -225,7 +226,21 @@ export const CheckResult = z.object({
 })
 export type CheckResult = z.infer<typeof CheckResult>
 
+/** Where a claimed task executes when it runs on an enrolled node instead of this host. */
+export const ExecutionNode = z.object({
+  nodeId: z.string().min(1),
+  workerId: z.string().min(1),
+  /** The attempt-scoped workspace handle on the node. */
+  workspaceId: z.string().min(1),
+  seat: z.string().min(1),
+})
+export type ExecutionNode = z.infer<typeof ExecutionNode>
+
+export const NodeGitVerb = z.enum(['merge-base', 'commit'])
+export type NodeGitVerb = z.infer<typeof NodeGitVerb>
+
 export const EventBody = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('task.created'), title: z.string() }),
   z.object({
     type: z.literal('task.claimed'),
     title: z.string(),
@@ -235,6 +250,8 @@ export const EventBody = z.discriminatedUnion('type', [
     taskType: z.string().nullable().optional(),
     url: z.string().nullable().optional(),
     difficulty: z.string().nullable().optional(),
+    /** The task runs on an enrolled execution node instead of this host. */
+    executionNode: ExecutionNode.optional(),
   }),
   z.object({
     type: z.literal('claim.rejected'),
@@ -257,7 +274,11 @@ export const EventBody = z.discriminatedUnion('type', [
     kind: z.enum(['tool_repeat', 'check_repeat', 'diff_static']),
     detail: z.string(),
   }),
-  z.object({ type: z.literal('worktree.created'), path: z.string(), branch: z.string() }),
+  z.object({
+    type: z.literal('worktree.created'),
+    path: z.string(),
+    branch: z.string().nullable(),
+  }),
   z.object({ type: z.literal('worktree.removed'), path: z.string() }),
   /** The repo's setupCmd began in a fresh worktree; the task stays claimed until it ends. */
   z.object({ type: z.literal('setup.started'), command: z.string() }),
@@ -274,26 +295,31 @@ export const EventBody = z.discriminatedUnion('type', [
     /** The operator's message to the worker; a chat run's answer streams as agent.stream. */
     text: z.string(),
   }),
-  z.object({
-    type: z.literal('agent.started'),
-    role: AgentRole,
-    harness: z.string(),
-    seat: z.string().optional(),
-    /** The model the harness resolved at spawn, if it reports one. */
-    model: z.string().nullable(),
-    /** The reasoning effort the harness resolved at spawn, if known. */
-    effort: z.string().nullable(),
-    /** Name of the fleet worker whose runner spawned the agent; unset for ad-hoc runs. */
-    worker: z.string().optional(),
-    cwd: z.string(),
-    resumed: z.boolean(),
-    /** The harness process a task runner spawned, so a restarted server can tell its agent still runs. */
-    pid: z.number().int().optional(),
-    /** Unique watcher invocation key; task runs leave this unset. */
-    watcherRunId: z.string().optional(),
-    /** Human-readable origin for a watcher session. */
-    watcherSource: z.string().optional(),
-  }),
+  z
+    .object({
+      type: z.literal('agent.started'),
+      role: AgentRole,
+      harness: z.string(),
+      seat: z.string().optional(),
+      /** The model the harness resolved at spawn, if it reports one. */
+      model: z.string().nullable(),
+      /** The reasoning effort the harness resolved at spawn, if known. */
+      effort: z.string().nullable(),
+      /** Name of the fleet worker whose runner spawned the agent; unset for ad-hoc runs. */
+      worker: z.string().optional(),
+      cwd: z.string().optional(),
+      workspace: z.object({ nodeId: z.string(), id: z.string() }).optional(),
+      resumed: z.boolean(),
+      /** The harness process a task runner spawned, so a restarted server can tell its agent still runs. */
+      pid: z.number().int().optional(),
+      /** Unique watcher invocation key; task runs leave this unset. */
+      watcherRunId: z.string().optional(),
+      /** Human-readable origin for a watcher session. */
+      watcherSource: z.string().optional(),
+    })
+    .refine(({ cwd, workspace, pid }) =>
+      workspace === undefined ? cwd !== undefined : cwd === undefined && pid === undefined,
+    ),
   z.object({
     type: z.literal('agent.stream'),
     role: AgentRole,
@@ -309,12 +335,19 @@ export const EventBody = z.discriminatedUnion('type', [
     watcherRunId: z.string().optional(),
     watcherSource: z.string().optional(),
   }),
-  z.object({ type: z.literal('workflow.started'), name: z.string().nullable() }),
+  z.object({
+    type: z.literal('workflow.started'),
+    name: z.string().nullable(),
+    steps: z
+      .array(z.object({ id: z.string(), title: z.string(), kind: WorkflowStepKind.optional() }))
+      .optional(),
+  }),
   z.object({
     type: z.literal('workflow.step.started'),
     runSeq: z.number().int(),
     nodeId: z.string(),
     title: z.string(),
+    kind: WorkflowStepKind.optional(),
   }),
   z.object({
     type: z.literal('workflow.step.finished'),
@@ -331,6 +364,12 @@ export const EventBody = z.discriminatedUnion('type', [
     type: z.literal('workflow.intervention'),
     phase: z.string(),
     action: z.enum(['paused', 'resumed']),
+  }),
+  z.object({
+    type: z.literal('workflow.discussion.message'),
+    stepSeq: z.number().int(),
+    author: z.enum(['agent', 'operator', 'summary']),
+    text: z.string(),
   }),
   /**
    * The harness reported the run's session id. Appended as soon as it is known,
@@ -466,6 +505,24 @@ export const EventBody = z.discriminatedUnion('type', [
     requestId: z.string(),
     approved: z.boolean(),
     /** What the orchestrator did, or why it failed, as told back to the agent. */
+    result: z.string(),
+  }),
+  /**
+   * A node agent's typed Git request. The agent stays read-only to Git: only these
+   * verbs exist and the controller performs the workspace-local effect. Distinct
+   * from the outward `git.request` verbs (push/pr/comment/close), which a node never holds.
+   */
+  z.object({
+    type: z.literal('node.git.request'),
+    requestId: z.string(),
+    verb: NodeGitVerb,
+    message: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('node.git.finished'),
+    requestId: z.string(),
+    ok: z.boolean(),
+    /** What the executor did, or why it could not, as told back to the agent. */
     result: z.string(),
   }),
   z.object({

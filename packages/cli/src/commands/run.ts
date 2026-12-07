@@ -17,6 +17,7 @@ import {
   updateLiveRun,
 } from '@amagi/core'
 import {
+  expandWorkflowGraph,
   TaskWorkflow,
   usesIssueWorkflowFeatures,
   WORKFLOW_PLAN_QUESTION_PREFIX,
@@ -61,6 +62,11 @@ export async function workOneTask(flags: {
   }
   if (workflowDemoStep(workflow.graph)) {
     throw new Error('Start demo workflows from Workflows')
+  }
+  if (
+    expandWorkflowGraph(workflow.graph).steps?.some(({ discussion }) => discussion !== undefined)
+  ) {
+    throw new Error('Start workflows with Discussion steps from the dashboard')
   }
   if (workflow.graph.customOnly) {
     throw new Error('Choose a workflow with a task runner pipeline')
@@ -141,7 +147,7 @@ export async function workOneTask(flags: {
         console.log(dim(`  -> ${event.to}${event.reason ? `: ${event.reason}` : ''}`))
         break
       case 'worktree.created':
-        console.log(dim(`  worktree: ${event.path} (${event.branch})`))
+        console.log(dim(`  worktree: ${event.path} (${event.branch ?? 'detached'})`))
         break
       case 'setup.started':
         console.log(dim(`  setup: ${event.command}`))

@@ -2,11 +2,10 @@ import { errMsg } from '@amagi/core/errors'
 import { Link, useLocation, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
-import { refreshPoll } from '../hub-client.ts'
+import { pollOk, refreshPoll, usePoll } from '../hub-client.ts'
 import { tasksRoute } from '../routes.tsx'
-import { type RepoInfo, useDashboard } from '../store.tsx'
-import { getWorkflows, type SavedWorkflow, startTaskDraft } from '../workflows-api.ts'
-import { ChatWorkspace } from './chat.tsx'
+import { type RepoInfo, type RunOptionsInfo, useDashboard } from '../store.tsx'
+import { getWorkflows, type SavedWorkflow, startWorkflowTask } from '../workflows-api.ts'
 import { IssueForm } from './issue-form.tsx'
 import { input, secondary } from './settings-ui.tsx'
 
@@ -14,20 +13,19 @@ const panel = 'rounded-lg border border-line bg-surface p-4 sm:p-6'
 
 export function NewTaskView() {
   const { repos, selected, selectRepo } = useDashboard()
-  const { tab, draftRepo, draft, taskWorkflow, ...listSearch } = useSearch({ from: tasksRoute.id })
+  const { tab, draftRepo, taskWorkflow, ...listSearch } = useSearch({ from: tasksRoute.id })
   const navigate = useNavigate()
   const router = useRouter()
   const href = useLocation({ select: (location) => location.href })
   const titleRef = useRef<HTMLHeadingElement>(null)
   const manual = tab === 'manual'
-  const planning = !manual && draft !== undefined
   const destination = repos?.find(({ key }) => key === draftRepo)
   const preferred = listSearch.repo || selected || (repos?.length === 1 ? repos[0]?.key : '') || ''
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Move focus when the page step changes.
   useEffect(() => {
     titleRef.current?.focus()
-  }, [tab, draft])
+  }, [tab])
 
   const fileDone = (repo: string, id: string) => {
     refreshPoll(`${apiBase}/api/repos/${repo}/ready-queue`)
@@ -53,21 +51,21 @@ export function NewTaskView() {
       </Link>
       <header className="my-4">
         <h1 ref={titleRef} tabIndex={-1} className="text-xl font-semibold">
-          {planning ? 'Draft a task' : 'New task'}
+          {manual ? 'New issue' : 'New task'}
         </h1>
-        {destination !== undefined && (manual || planning) && (
+        {destination !== undefined && manual && (
           <p className="mt-1 text-sm text-fg-muted">Repository: {destination.name}</p>
         )}
       </header>
-      {manual || planning ? (
+      {manual ? (
         destination === undefined ? (
           <p role="alert" className="text-sm text-red-ink">
-            The repository for this draft is unavailable.{' '}
+            The destination repository is unavailable.{' '}
             <Link to="/tasks" search={pickWorkflow} className="text-sky-ink hover:underline">
-              Start a new draft
+              Choose a repository
             </Link>
           </p>
-        ) : manual ? (
+        ) : (
           <div className={`max-w-2xl ${panel}`}>
             <IssueForm
               key={destination.key}
@@ -79,13 +77,6 @@ export function NewTaskView() {
               onSaved={(id) => fileDone(destination.key, id)}
             />
           </div>
-        ) : (
-          <ChatWorkspace
-            key={`${destination.key}/${draft}`}
-            repo={destination.key}
-            threadTarget={draft}
-            onIssueFiled={(id) => fileDone(destination.key, id)}
-          />
         )
       ) : (
         <WorkflowPicker
@@ -94,8 +85,10 @@ export function NewTaskView() {
           preferred={preferred}
           onStarted={(repo, id) =>
             navigate({
-              to: '/tasks',
-              search: { ...pickWorkflow, draftRepo: repo, draft: id },
+              to: '/tasks/$id',
+              params: { id },
+              search: { repo },
+              replace: true,
             })
           }
           onManual={(repo, workflowId) =>
@@ -128,15 +121,25 @@ function WorkflowPicker({
 }) {
   const [repo, setRepo] = useState(preferred)
   const [workflowId, setWorkflowId] = useState('')
+  const [values, setValues] = useState<Record<string, string>>({})
   const [workflows, setWorkflows] = useState<SavedWorkflow[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+  const [harness, setHarness] = useState<RunOptionsInfo['workflowDefault']['harness']>()
   const launch = useRef<AbortController | null>(null)
   const canFile = repos.some(({ key }) => key === repo)
   const selectedWorkflow = workflows?.find(({ id }) => id === workflowId)
   const canDraft = selectedWorkflow !== undefined
+  const optionsPoll = usePoll(
+    canFile ? `${apiBase}/api/repos/${encodeURIComponent(repo)}/runner/options` : null,
+    60_000,
+  )
+  const options = pollOk(optionsPoll) ? (optionsPoll.body as RunOptionsInfo) : null
+  const repoDefault = options?.workflowDefault
+  const selectedHarness = harness ?? repoDefault?.harness
+  const defaultProfile = selectedHarness === repoDefault?.harness ? repoDefault : undefined
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry reloads the workflow library.
   useEffect(() => {
     const controller = new AbortController()
@@ -160,12 +163,25 @@ function WorkflowPicker({
   const start = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (launch.current !== null || !canFile || !canDraft || !workflowId) return
+    const form = new FormData(event.currentTarget)
+    const model = String(form.get('model') ?? '').trim()
+    const effort = String(form.get('effort') ?? '').trim()
     const controller = new AbortController()
     launch.current = controller
     setError(null)
     setStarting(true)
     try {
-      const { id } = await startTaskDraft(repo, workflowId, controller.signal)
+      const { id } = await startWorkflowTask(
+        repo,
+        workflowId,
+        values,
+        {
+          ...(harness === undefined ? {} : { harness }),
+          ...(model === '' ? {} : { model }),
+          ...(effort === '' ? {} : { effort }),
+        },
+        controller.signal,
+      )
       if (!controller.signal.aborted) await onStarted(repo, id)
     } catch (cause) {
       if (!controller.signal.aborted) setError(errMsg(cause))
@@ -187,7 +203,10 @@ function WorkflowPicker({
           value={canFile ? repo : ''}
           disabled={starting}
           required
-          onChange={(event) => setRepo(event.target.value)}
+          onChange={(event) => {
+            setRepo(event.target.value)
+            setHarness(undefined)
+          }}
         >
           <option value="" disabled>
             Choose a repository
@@ -202,8 +221,7 @@ function WorkflowPicker({
       <fieldset disabled={starting} aria-describedby="new-task-workflow-help" className="space-y-2">
         <legend className="text-sm font-medium">Task workflow</legend>
         <p id="new-task-workflow-help" className="text-sm text-fg-muted">
-          Select a Task workflow to start drafting an issue. Drafting does not depend on workflow
-          steps.
+          Start the selected workflow as a task. This does not file an issue.
         </p>
         {loadError !== null ? (
           <div className="space-y-2">
@@ -244,7 +262,11 @@ function WorkflowPicker({
                 name="task-workflow"
                 value={id}
                 checked={workflowId === id}
-                onChange={() => setWorkflowId(id)}
+                onChange={() => {
+                  setWorkflowId(id)
+                  setValues({})
+                  setError(null)
+                }}
                 className="accent-accent"
               />
               <span className="wrap-anywhere">{name}</span>
@@ -252,9 +274,95 @@ function WorkflowPicker({
           ))
         )}
       </fieldset>
+      {selectedWorkflow !== undefined && (
+        <p className="text-sm text-fg-muted">
+          {selectedWorkflow.workflow.graph.createWorktree
+            ? 'This workflow creates a separate worktree.'
+            : 'This workflow uses the selected checkout. Writable steps can change files there.'}
+        </p>
+      )}
+      {selectedWorkflow?.workflow.inputs?.map((name) => (
+        <label key={name} className="block text-sm font-medium">
+          {name === 'TOPIC' ? 'Title' : name}
+          <input
+            className={input}
+            placeholder={name === 'TOPIC' ? 'Generated if left blank' : undefined}
+            value={values[name] ?? ''}
+            disabled={starting}
+            maxLength={8192}
+            onChange={(event) => {
+              const value = event.currentTarget.value
+              setValues((current) => ({ ...current, [name]: value }))
+            }}
+          />
+        </label>
+      ))}
+      {canDraft && canFile && (
+        <fieldset disabled={starting} className="space-y-2">
+          <legend className="text-sm font-medium">Execution profile</legend>
+          {options === null && (
+            <p role="status" className="text-sm text-fg-muted">
+              {optionsPoll === undefined
+                ? 'Loading the repository execution profile…'
+                : 'Could not load execution options. Starting uses the repository profile.'}
+            </p>
+          )}
+          {options !== null && (
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="block text-sm">
+                Harness
+                <select
+                  className={input}
+                  value={harness ?? ''}
+                  onChange={(event) =>
+                    setHarness(
+                      options.harnesses.find(({ kind }) => kind === event.target.value)?.kind,
+                    )
+                  }
+                >
+                  <option value="">Repository default ({repoDefault?.harness})</option>
+                  {options.harnesses.map(({ name, kind }) => (
+                    <option key={kind} value={kind}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label key={`model/${repo}/${selectedHarness}`} className="block text-sm">
+                Model
+                <input
+                  name="model"
+                  className={input}
+                  placeholder={defaultProfile?.model || 'Harness default'}
+                  list="workflow-launch-models"
+                />
+                <datalist id="workflow-launch-models">
+                  {(options.models[selectedHarness ?? ''] ?? []).map((model) => (
+                    <option key={model} value={model} />
+                  ))}
+                </datalist>
+              </label>
+              <label key={`effort/${repo}/${selectedHarness}`} className="block text-sm">
+                Effort
+                <input
+                  name="effort"
+                  className={input}
+                  placeholder={defaultProfile?.effort || 'Harness default'}
+                  list="workflow-launch-efforts"
+                />
+                <datalist id="workflow-launch-efforts">
+                  {(options.efforts[selectedHarness ?? ''] ?? []).map((effort) => (
+                    <option key={effort} value={effort} />
+                  ))}
+                </datalist>
+              </label>
+            </div>
+          )}
+        </fieldset>
+      )}
       {error !== null && (
         <p role="alert" className="text-sm text-red-ink">
-          Could not start draft: {error}
+          Could not start task: {error}
         </p>
       )}
       <div className="flex flex-wrap gap-2">
@@ -263,7 +371,7 @@ function WorkflowPicker({
           disabled={starting || !canFile || !canDraft}
           className="rounded bg-accent px-3 py-1 text-sm font-medium text-on-solid hover:bg-accent/90 disabled:opacity-50"
         >
-          {starting ? 'Starting draft…' : 'Start draft'}
+          {starting ? 'Starting task…' : 'Start task'}
         </button>
         <button
           type="button"
@@ -271,7 +379,7 @@ function WorkflowPicker({
           disabled={starting || !canFile}
           onClick={() => onManual(repo, workflowId || undefined)}
         >
-          Write manually
+          File an issue instead
         </button>
       </div>
     </form>

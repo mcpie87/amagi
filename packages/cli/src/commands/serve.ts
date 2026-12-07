@@ -14,6 +14,7 @@ import {
   requestTimingsPath,
   Workspaces,
 } from '@amagi/core'
+import { NodeRegistry } from '@amagi/core/node-registry'
 import { portInUse, serve } from '@amagi/server'
 import { defineCommand } from 'citty'
 import { bold, dim } from '../format.ts'
@@ -71,13 +72,14 @@ export const serveCommand = defineCommand({
     const dashboardDir = join(import.meta.dir, '..', '..', '..', 'dashboard')
     await buildDashboard(dashboardDir)
     const workspaces = new Workspaces()
-    const seats = new Map<string, string>()
+    const nodes = new NodeRegistry()
     const secret = randomBytes(32).toString('hex')
     const loginToken = randomBytes(32).toString('hex')
     const server = serve({
       secret,
       loginToken,
       workspaces,
+      nodes,
       host: config.server.host,
       port: config.server.port,
       staticDir: join(dashboardDir, 'dist'),
@@ -98,6 +100,8 @@ export const serveCommand = defineCommand({
           config: ws.config,
           repoRoot: ws.root,
           repoName: ws.name,
+          repoKey: ws.key,
+          nodes,
           readiness: async (implement) => {
             const checks = await workspaces.readiness(ws.key)
             const bin = [implement.bin ?? implement.kind].flat()[0] ?? implement.kind
@@ -111,7 +115,7 @@ export const serveCommand = defineCommand({
               },
             ]
           },
-          seats,
+          seats: nodes.seats,
           onTaskFinished: async ({ task }) => {
             if (task.state !== 'pr_open' || task.prUrl === null) return
             const title = `${task.id} PR opened`
@@ -154,7 +158,13 @@ export const serveCommand = defineCommand({
       if (stopping) return
       stopping = true
       killDescendantsSync(process.pid)
-      void server.stop(true).finally(() => process.exit(0))
+      void server.stop(true).finally(() => {
+        try {
+          nodes.close()
+        } finally {
+          process.exit(0)
+        }
+      })
     }
     process.on('SIGINT', stop)
     process.on('SIGTERM', stop)

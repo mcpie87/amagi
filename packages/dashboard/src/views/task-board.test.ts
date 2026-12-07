@@ -81,7 +81,7 @@ test('places issues by stage and keeps proposals and epics off the board', () =>
       tasks: [task({ id: 'am-3', state: 'implementing' })],
     }),
   ])
-  expect(cards.map((card) => [card.issue.id, card.stage])).toEqual([
+  expect(cards.map((card) => [card.id, card.stage])).toEqual([
     ['am-1', 'Done'],
     ['am-2', 'Ready'],
     ['am-3', 'Running'],
@@ -100,7 +100,7 @@ test('epic chips carry eligibility, and cards carry their epic title', () => {
     }),
   ])
   expect(epics).toEqual([{ repo, id: 'am-e', title: 'am-e', closed: 1, total: 1, eligible: true }])
-  expect(cards.map((card) => [card.issue.id, card.epicId, card.epicTitle])).toEqual([
+  expect(cards.map((card) => [card.id, card.epicId, card.epicTitle])).toEqual([
     ['am-1', 'am-e', 'am-e'],
   ])
 })

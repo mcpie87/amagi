@@ -6,6 +6,7 @@ import {
   MAX_WORKFLOW_COORDINATE,
   MAX_WORKFLOW_CUSTOM_STEPS,
   TaskWorkflow,
+  workflowBlock,
 } from '@amagi/core/workflow'
 import type { Hono } from 'hono'
 import {
@@ -273,6 +274,81 @@ test('runs the saved Terminal graph in wire order and ignores the request body',
   expect((await reopened.request(url, json('PUT', hello))).status).toBe(200)
   const failed = await reopened.request(`${url}/run`, { method: 'POST' })
   expect(await failed.json()).toEqual({ exitCode: 7, stdout: '', stderr: 'failed\n' })
+})
+
+test.each(['workflow', 'atom'] as const)('saved %s follows parent outcomes', async (kind) => {
+  const app = createWorkflowRoutes(path)
+  const base = TaskWorkflow.parse(workflow)
+  const command = {
+    id: crypto.randomUUID(),
+    kind: 'terminal' as const,
+    title: 'Print start',
+    prompt: '',
+    command: "printf 'inside\\n'",
+    position: { x: 0, y: 0 },
+  }
+  const next = { ...command, id: crypto.randomUUID(), command: 'test "$PASS" = yes' }
+  const graph = { ...base.graph, customOnly: true as const }
+  const block = workflowBlock('Checks', {
+    ...base,
+    inputs: ['PASS'],
+    graph: {
+      ...graph,
+      routes: { start: command.id },
+      steps:
+        kind === 'atom'
+          ? [{ ...command, command: `${command.command}; ${next.command}` }]
+          : [{ ...command, next: next.id }, next],
+    },
+  })
+  const wrapper = {
+    ...step,
+    kind,
+    block,
+    next: next.id,
+    failed: command.id,
+  }
+  const created = await app.request(
+    endpoint,
+    json('POST', {
+      name: 'Wrapped checks',
+      workflow: {
+        ...base,
+        inputs: ['PASS'],
+        graph: {
+          ...graph,
+          routes: { start: wrapper.id },
+          steps: [
+            wrapper,
+            { ...next, command: "printf 'completed\\n'" },
+            { ...command, command: "printf 'recovered\\n'" },
+          ],
+        },
+      },
+    }),
+  )
+  expect(created.status).toBe(201)
+  const reopened = createWorkflowRoutes(path)
+  const [saved] = await list(reopened)
+  expect(saved?.workflow.graph.steps?.map(({ kind }) => kind)).toEqual([
+    kind,
+    'terminal',
+    'terminal',
+  ])
+  for (const [PASS, result] of [
+    ['yes', 'completed'],
+    ['no', 'recovered'],
+  ]) {
+    const response = await reopened.request(
+      `${endpoint}/${saved?.id}/run`,
+      json('POST', { inputs: { PASS } }),
+    )
+    expect(await response.json()).toEqual({
+      exitCode: 0,
+      stdout: `inside\n${result}\n`,
+      stderr: '',
+    })
+  }
 })
 
 test('rejects direct runs that need the task runner and caps direct run output', async () => {

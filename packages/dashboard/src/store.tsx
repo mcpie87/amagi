@@ -1,7 +1,7 @@
 import type { Diagnostic } from '@amagi/core'
 import { agentLogKey, agentLogStore } from '@amagi/core/agent-log'
 import type { StoredEvent } from '@amagi/core/events'
-import type { ReadyTask, RunnerStatus, RunOptions } from '@amagi/core/run-service'
+import type { NodeAssignment, ReadyTask, RunnerStatus, RunOptions } from '@amagi/core/run-service'
 import {
   compactReplayEvent,
   type DashboardState,
@@ -566,6 +566,7 @@ type RunLaunch =
   | (Pick<RunOptions, 'harness' | 'model' | 'effort'> &
       ({ workflow: RunOptions['workflow'] } | { workflowId: string }))
   | { workflowId: string; inputs: Record<string, string> }
+  | { workflowId: string; assignment: NodeAssignment }
 
 export type RunnerApi = {
   status: RunnerStatus | null
@@ -583,6 +584,7 @@ export type RunOptionsInfo = {
   models: Record<string, string[]>
   efforts: Record<string, string[]>
   default: null
+  workflowDefault: { harness: RunOptions['harness']; model?: string; effort?: string }
 }
 
 const RunnerContext = createContext<RunnerApi>({

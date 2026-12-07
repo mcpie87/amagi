@@ -8,7 +8,16 @@ import * as z from 'zod'
 export const WorkflowCategory = z.enum(['task', 'chore'])
 export const WorkflowInput = z.strictObject({
   name: z.string().trim().min(1).max(100),
+  description: z.string().trim().max(500).optional(),
   category: WorkflowCategory.default('task'),
+  atomCategory: z
+    .string()
+    .trim()
+    .max(40)
+    .transform((value) =>
+      value.toLowerCase() === 'uncategorized' ? undefined : value || undefined,
+    )
+    .optional(),
   workflow: TaskWorkflow,
 })
 const StoredWorkflow = WorkflowInput.extend({ id: z.uuid() })

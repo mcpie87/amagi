@@ -2,6 +2,7 @@ import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from
 import { apiBase } from '../api.ts'
 import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { useRunner } from '../store.tsx'
+import { ExecutionNodesSettings } from './node-fleet.tsx'
 import { ProcessCapSettings, SeatsSettings } from './seats-settings.tsx'
 import { card, secondary, send, Toggle } from './settings-ui.tsx'
 
@@ -733,6 +734,8 @@ export function FleetWorkersSettings() {
       <SeatsSettings onSaved={refreshSeats} />
 
       <ProcessCapSettings />
+
+      <ExecutionNodesSettings />
 
       {watchers !== null && (
         <div className="mt-6">

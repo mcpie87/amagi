@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { nodeHoldsSeat } from './node-seat-lock.ts'
 import { hostStateHome } from './paths.ts'
 import { pidAlive } from './process.ts'
 
@@ -251,11 +252,15 @@ export async function acquireSeat(seat: string, options: SeatLockOptions = {}): 
       const ticket = waiting[position]
       const slot = freeSlots[position]
       if (ticket === undefined || slot === undefined) return undefined
+      if (options.directory === undefined && nodeHoldsSeat(seat)) return undefined
       const nextHolder: SeatHolder = { ...ticket, startedAt: Date.now() }
       writeAtomic(holderPath(dir, slot), nextHolder)
       return { slot, holder: nextHolder }
     }).catch((err: unknown) => {
-      if (Date.now() < deadline) throw err
+      if (Date.now() < deadline) {
+        rmSync(ticketPath(dir, id), { force: true })
+        throw err
+      }
       return undefined
     })
     if (elected) return lease(seat, dir, elected.slot, elected.holder)

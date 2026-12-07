@@ -50,3 +50,36 @@ test('follows a new workflow run and keeps older runs in the selector', () => {
   expect(markup).toContain('>interrupted</span>')
   expect(markup).not.toContain('2. Checks</span>')
 })
+
+test('shows step types for completed and unvisited steps without guessing older types', () => {
+  const markup = render([
+    event(1, {
+      type: 'workflow.started',
+      name: 'Release',
+      steps: [
+        { id: 'terminal', title: 'Run checks', kind: 'terminal' },
+        { id: 'old', title: 'Old branch' },
+      ],
+    }),
+    event(2, { ...loop, nodeId: 'start', title: 'Begin' }),
+    event(3, { ...loop, nodeId: 'human', title: 'Approve', kind: 'human' }),
+    event(4, { ...loop, nodeId: 'legacy-agent', title: 'Inspect' }),
+    event(5, {
+      type: 'agent.started',
+      role: 'verify',
+      harness: 'codex',
+      model: null,
+      effort: null,
+      cwd: '/tmp',
+      resumed: false,
+    }),
+  ])
+  const rows = markup.match(/<li(?:\s[^>]*)?>.*?<\/li>/g)
+  expect(rows?.map((row) => row.match(/>([^<>]+)<\/span>(?:<\/button>)?<\/li>$/)?.[1])).toEqual([
+    'Start',
+    'Human',
+    'Agent',
+    'Terminal',
+    'Unknown',
+  ])
+})

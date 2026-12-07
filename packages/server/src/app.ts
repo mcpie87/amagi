@@ -50,6 +50,7 @@ import {
 } from '@amagi/core'
 import { isMissingBeadsDatabase } from '@amagi/core/drivers/tracker/beads'
 import type { Harness } from '@amagi/core/drivers/types'
+import type { NodeRegistry } from '@amagi/core/node-registry'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
@@ -68,6 +69,8 @@ import { createChatRoutes } from './chat-routes.ts'
 import { createConfigRoutes } from './config-routes.ts'
 import { createFleetRoutes } from './fleet-routes.ts'
 import { createIssueRoutes } from './issues-routes.ts'
+import { createNodeOperatorRoutes } from './node-operator-routes.ts'
+import { createNodeRoutes, type NodeRouteEnv } from './node-routes.ts'
 import type { ConflictQueueResult } from './pr-conflict-watcher.ts'
 import { RepoError, resolveWorkspace, valid } from './route-utils.ts'
 import {
@@ -123,6 +126,7 @@ export type ServerDeps = {
   /** Dashboard interaction timings; serve shares the diagnostics file with `timings`. */
   interactions?: InteractionTimings
   workflowAutomation?: WorkflowAutomation
+  nodes?: NodeRegistry | undefined
 }
 
 const SLOW_REQUEST_MS = 1000
@@ -259,6 +263,7 @@ export function createApp({
   loginExpiresAt = Date.now() + 10 * 60_000,
   interactions = new InteractionTimings(),
   workflowAutomation,
+  nodes,
 }: ServerDeps) {
   const authorized = (c: Context, store: Store, id: string): boolean =>
     operatorSession(c, secret) || c.req.header('X-Amagi-Token') === store.token(id)
@@ -330,14 +335,19 @@ export function createApp({
     }
     return { global, seats }
   }
-  return new Hono()
+  return new Hono<NodeRouteEnv>()
     .use('*', async (c, next) => {
+      const requestHost = c.req.header('host')
       // A DNS-rebinding page arrives under its own hostname; refuse it before anything runs.
-      if (!hostAllowed(c.req.header('host') ?? new URL(c.req.url).host, host)) {
+      if (
+        !hostAllowed(requestHost ?? new URL(c.req.url).host, host) &&
+        (requestHost === undefined || requestHost.toLowerCase() !== c.env?.trustedProxyHost)
+      ) {
         return c.json({ error: 'host not allowed' }, 403)
       }
       await next()
     })
+    .route('/api/node', createNodeRoutes(nodes))
     .use('/api/*', async (c, next) => {
       const start = performance.now()
       await next()
@@ -379,7 +389,12 @@ export function createApp({
         return c.text('Login link invalid or expired. Restart amagi serve for a new link.', 401)
       }
       loginToken = undefined
-      setCookie(c, SESSION_COOKIE, secret, { httpOnly: true, sameSite: 'Strict', path: '/' })
+      setCookie(c, SESSION_COOKIE, secret, {
+        httpOnly: true,
+        sameSite: 'Strict',
+        path: '/',
+        secure: c.env?.trustedProxyHttps === true,
+      })
       return c.redirect('/')
     })
 
@@ -390,10 +405,13 @@ export function createApp({
     })
 
     .use('/api/*', async (c, next) => {
-      if (SAFE_METHODS.has(c.req.method) && !c.req.path.startsWith('/api/workflows')) return next()
+      const safe = SAFE_METHODS.has(c.req.method)
+      if (safe && c.env?.trustedProxyHttps !== true && !c.req.path.startsWith('/api/workflows')) {
+        return next()
+      }
       if (operatorSession(c, secret)) return next()
       // An agent's per-task token is checked by the handler itself, so it only gets through here.
-      if (AGENT_ROUTE.test(c.req.path) && c.req.header('X-Amagi-Token') !== undefined) {
+      if (!safe && AGENT_ROUTE.test(c.req.path) && c.req.header('X-Amagi-Token') !== undefined) {
         return next()
       }
       return c.json({ error: 'operator session required' }, 401)
@@ -402,6 +420,15 @@ export function createApp({
     .route('/', createIssueRoutes(workspaces, workflowAutomation, busyChats))
     .route('/', createAttachmentRoutes(workspaces))
     .route('/', createWorkflowRoutes(undefined, workflowAutomation))
+    .route(
+      '/',
+      createNodeOperatorRoutes({
+        nodes,
+        workspaces,
+        runnerFor,
+        operatorAuthorized: (c) => operatorSession(c, secret),
+      }),
+    )
 
     .route(
       '/',

@@ -3,21 +3,12 @@ import type { ChatConversation } from '@amagi/core/store/store'
 import { taskEvents } from '@amagi/core/view'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { SquarePen } from 'lucide-react'
-import {
-  type FormEvent,
-  type KeyboardEvent,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
 import claudeHarnessIcon from '../assets/harness-icons/claude.svg'
 import codexHarnessIcon from '../assets/harness-icons/codex.svg'
 import ompHarnessIcon from '../assets/harness-icons/omp.svg'
 import opencodeHarnessIcon from '../assets/harness-icons/opencode.svg'
-import logoGlyph from '../assets/logo-glyph.png'
 import {
   Sidebar,
   SidebarContent,
@@ -37,7 +28,8 @@ import { Markdown } from '../markdown.tsx'
 import { chatRoute } from '../routes.tsx'
 import { useDashboard, useRepoState } from '../store.tsx'
 import { Icon } from '../ui.tsx'
-import { IssueForm, IssueFormModal } from './issue-form.tsx'
+import { ChatComposer, ChatEmpty, ChatTranscript } from './chat-window.tsx'
+import { IssueFormModal } from './issue-form.tsx'
 import { secondary } from './settings-ui.tsx'
 
 type ChatMessage = { id: string; role: 'user' | 'assistant'; content: string }
@@ -536,57 +528,6 @@ function ChatOptionsBar({
   )
 }
 
-function ThinkingIndicator({ label }: { label: string }) {
-  return (
-    <div role="status" className="flex items-center gap-2.5 text-sm text-fg-faint">
-      <span className="flex gap-1" aria-hidden="true">
-        {[0, 150, 300].map((delay) => (
-          <span
-            key={delay}
-            className="h-1.5 w-1.5 animate-bounce rounded-full bg-fg-faint"
-            style={{ animationDelay: `${delay}ms` }}
-          />
-        ))}
-      </span>
-      {label}
-    </div>
-  )
-}
-
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(() => {
-    return () => {
-      if (timer.current !== null) clearTimeout(timer.current)
-    }
-  }, [])
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(true)
-      if (timer.current !== null) clearTimeout(timer.current)
-      timer.current = setTimeout(() => setCopied(false), 2000)
-    } catch {
-      // clipboard unavailable (non-secure context); leave the button quiet
-    }
-  }
-
-  return (
-    <button
-      type="button"
-      onClick={() => void copy()}
-      aria-label="Copy reply"
-      title="Copy"
-      className="flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-fg-faint hover:bg-raised hover:text-fg"
-    >
-      <Icon name={copied ? 'check' : 'copy'} size={14} />
-      {copied && 'Copied'}
-    </button>
-  )
-}
-
 type GitRequest = Extract<StoredEvent, { type: 'git.request' }>
 
 const GIT_REQUEST_LABELS: Record<GitRequest['verb'], string> = {
@@ -687,25 +628,22 @@ export function ChatView() {
 }
 
 // Keyed by repo: threads load from that repo's storage on mount, so a stale write can't cross repos.
-export function ChatWorkspace({
+function ChatWorkspace({
   repo,
   threadTarget,
   triageTarget,
-  onIssueFiled,
 }: {
   repo: string | null
   threadTarget: string | undefined
   triageTarget?: string | undefined
-  onIssueFiled?: (id: string) => void
 }) {
-  const embedded = onIssueFiled !== undefined
   const { resyncStream } = useDashboard()
   const state = useRepoState(repo)
   const navigate = useNavigate()
   // StrictMode replays effects; one click must open exactly one triage thread.
   const startedTriage = useRef<string | null>(null)
   const [threads, setThreads] = useState<ChatThread[]>(() =>
-    embedded || repo === null ? [] : readThreads(repo),
+    repo === null ? [] : readThreads(repo),
   )
   const [activeId, setActiveId] = useState<string | null>(null)
   const activeIdRef = useRef<string | null>(null)
@@ -721,32 +659,25 @@ export function ChatWorkspace({
   const [activity, setActivity] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reviewing, setReviewing] = useState(false)
-  const [showJump, setShowJump] = useState(false)
   const [sharedLoaded, setSharedLoaded] = useState<string | null>(null)
   const sharedSnapshots = useRef(new Map<string, ChatThread>())
   const abortRef = useRef<AbortController | null>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  // Follow the stream only while the reader is at the bottom; scrolling up pins the view.
-  const stickToBottom = useRef(true)
   const activeThread = threads.find((thread) => thread.id === activeId)
   const plan = activeThread?.plan
   const draft = plan?.draft
   const filedIssue = plan?.issueId
   const activeHarness = activeThread?.harness
   const activeMessages = activeThread?.messages ?? []
-  const lastMessage = activeMessages.at(-1)
   const isEmpty = activeMessages.length === 0
   const activeTaskId = activeThread?.taskId
   const pendingRequests =
     activeTaskId === undefined ? [] : pendingGitRequests(taskEvents(state, activeTaskId))
   const needsThread = options !== null && activeThread === undefined && threadTarget === undefined
   const loadingShared = threadTarget !== undefined && sharedLoaded !== threadTarget
-  const history = embedded
-    ? []
-    : threads
-        .filter((thread) => thread.messages.length > 0)
-        .sort((a, b) => b.updatedAt - a.updatedAt)
+  const history = threads
+    .filter((thread) => thread.messages.length > 0)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
   const groups: { label: string; threads: ChatThread[] }[] = []
   for (const thread of history) {
     const label = groupLabel(thread.updatedAt)
@@ -821,7 +752,7 @@ export function ChatWorkspace({
 
   // Written once a turn ends, not on every streamed chunk.
   useEffect(() => {
-    if (embedded || repo === null || sending) return
+    if (repo === null || sending) return
     try {
       localStorage.setItem(
         storageKey(repo),
@@ -830,7 +761,7 @@ export function ChatWorkspace({
     } catch {
       // The conversation remains available for this page visit if storage is full.
     }
-  }, [embedded, repo, threads, sending])
+  }, [repo, threads, sending])
 
   useEffect(() => {
     if (repo === null || threadTarget === undefined) return
@@ -846,7 +777,6 @@ export function ChatWorkspace({
         })
         .then((thread) => {
           if (!active) return
-          if (embedded && thread.plan === undefined) throw new Error('This is not a task draft.')
           const sharedThread = { ...thread, shared: true }
           sharedSnapshots.current.set(thread.id, sharedThread)
           setThreads((current) => [
@@ -856,9 +786,7 @@ export function ChatWorkspace({
           activeIdRef.current = thread.id
           setActiveId(thread.id)
           setError(null)
-          if (!embedded) {
-            void navigate({ to: '/chat', search: { repo, chat: thread.id }, replace: true })
-          }
+          void navigate({ to: '/chat', search: { repo, chat: thread.id }, replace: true })
         })
         .catch((err: unknown) => {
           if (active) setError(err instanceof Error ? err.message : 'could not load chat session')
@@ -872,7 +800,7 @@ export function ChatWorkspace({
     return () => {
       active = false
     }
-  }, [embedded, repo, threadTarget, navigate])
+  }, [repo, threadTarget, navigate])
 
   useEffect(() => {
     if (
@@ -942,7 +870,6 @@ export function ChatWorkspace({
       taskId: triageTarget,
     }
     setThreads((current) => [thread, ...current])
-    stickToBottom.current = true
     activeIdRef.current = thread.id
     setActiveId(thread.id)
     setError(null)
@@ -966,40 +893,8 @@ export function ChatWorkspace({
     if (activeId !== null && !reviewing) textareaRef.current?.focus()
   }, [activeId, reviewing])
 
-  useEffect(() => {
-    const el = scrollRef.current
-    if (lastMessage !== undefined && el !== null && !reviewing && stickToBottom.current) {
-      el.scrollTop = el.scrollHeight
-    }
-  }, [lastMessage, reviewing])
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure on every value change, including the reset after send.
-  useLayoutEffect(() => {
-    const el = textareaRef.current
-    if (el === null) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 240)}px`
-  }, [text])
-
-  const onScroll = () => {
-    const el = scrollRef.current
-    if (el === null) return
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-    stickToBottom.current = atBottom
-    setShowJump(!atBottom)
-  }
-
-  const jumpToBottom = () => {
-    const el = scrollRef.current
-    if (el === null) return
-    stickToBottom.current = true
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
-  }
-
   const selectThread = (thread: ChatThread) => {
     const id = thread.id
-    stickToBottom.current = true
-    setShowJump(false)
     activeIdRef.current = id
     setReviewing(false)
     setActiveId(id)
@@ -1084,10 +979,8 @@ export function ChatWorkspace({
     )
   }
 
-  const send = (event: FormEvent) => {
-    event.preventDefault()
-    const message = text.trim()
-    if (message === '' || activeThread === undefined) return
+  const send = (message: string) => {
+    if (activeThread === undefined) return
     setText('')
     void sendMessage(activeThread, message)
   }
@@ -1098,8 +991,6 @@ export function ChatWorkspace({
     setError(null)
     setActivity('Thinking…')
     setSending(true)
-    stickToBottom.current = true
-    setShowJump(false)
     const userMessage: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: message }
     const assistantMessage: ChatMessage = {
       id: crypto.randomUUID(),
@@ -1157,7 +1048,7 @@ export function ChatWorkspace({
         current.map((item) => (item.id === thread.id ? { ...item, shared: true } : item)),
       )
       sharedSnapshots.current.set(thread.id, { ...thread, shared: true })
-      if (!embedded && activeIdRef.current === thread.id) {
+      if (activeIdRef.current === thread.id) {
         void navigate({ to: '/chat', search: { repo, chat: thread.id }, replace: true })
       }
       if (response.body === null) throw new Error('chat response has no stream')
@@ -1285,13 +1176,6 @@ export function ChatWorkspace({
     }
   }
 
-  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-      event.preventDefault()
-      event.currentTarget.form?.requestSubmit()
-    }
-  }
-
   const issueForm =
     reviewing && activeThread !== undefined && repo !== null && plan !== undefined && draft != null
       ? {
@@ -1303,29 +1187,17 @@ export function ChatWorkspace({
           onSaved: (id: string) => {
             setReviewing(false)
             updateActive({ plan: { ...plan, draft: null, issueId: id } })
-            onIssueFiled?.(id)
           },
         }
       : null
 
-  if (embedded && issueForm !== null) {
-    return (
-      <div className="rounded-lg border border-line bg-surface p-4 sm:p-6">
-        <IssueForm {...issueForm} heading="Review issue draft" />
-      </div>
-    )
-  }
-
-  const ConversationTitle = embedded ? 'p' : 'h1'
   const conversation = (
     <>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-12 shrink-0 items-center gap-3 px-4 sm:px-6">
-          <ConversationTitle
-            className={`min-w-0 flex-1 truncate text-sm font-medium text-fg ${embedded ? '' : 'ml-20 md:ml-10'}`}
-          >
+          <h1 className="ml-20 min-w-0 flex-1 truncate text-sm font-medium text-fg md:ml-10">
             {isEmpty && plan === undefined ? '' : activeThread?.title}
-          </ConversationTitle>
+          </h1>
           {activeTaskId !== undefined && repo !== null && (
             <Link
               to="/tasks/$id"
@@ -1343,91 +1215,43 @@ export function ChatWorkspace({
           )}
         </header>
 
-        <div className="relative flex min-h-0 flex-1 flex-col">
-          {isEmpty ? (
-            <div className="flex flex-1 flex-col items-center justify-end px-4 pb-8 text-center">
-              {!embedded && <img src={logoGlyph} alt="Amagi" className="mb-5 h-12 w-auto" />}
-              {loadingShared ? (
-                <p role="status" className="text-lg font-medium text-fg-strong">
-                  {embedded ? 'Opening task draft…' : 'Opening chat…'}
+        {isEmpty ? (
+          <ChatEmpty>
+            {loadingShared ? (
+              <p role="status" className="text-lg font-medium text-fg-strong">
+                Opening chat…
+              </p>
+            ) : (
+              <>
+                <h2 className="text-3xl font-normal tracking-tight text-fg-strong">
+                  {plan === undefined ? 'What can I help with?' : 'What task do you want to plan?'}
+                </h2>
+                <p className="mt-2 max-w-md text-sm text-fg-faint">
+                  {plan === undefined
+                    ? `Ask anything about ${repo ?? 'this repository'}. The assistant can read it but not change it.`
+                    : 'Describe the idea. Review and file the draft when it is ready. This will not start implementation.'}
                 </p>
-              ) : embedded && plan === undefined ? null : (
-                <>
-                  <h2 className="text-3xl font-normal tracking-tight text-fg-strong">
-                    {plan === undefined
-                      ? 'What can I help with?'
-                      : 'What task do you want to plan?'}
-                  </h2>
-                  <p className="mt-2 max-w-md text-sm text-fg-faint">
-                    {plan === undefined
-                      ? `Ask anything about ${repo ?? 'this repository'}. The assistant can read it but not change it.`
-                      : 'Describe the idea. Review and file the draft when it is ready. This will not start implementation.'}
-                  </p>
-                </>
-              )}
-            </div>
-          ) : (
-            <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
-              <div className="mx-auto max-w-3xl space-y-6 px-4 pt-4 pb-10 sm:px-6">
-                {activeMessages.map((message) => {
-                  const streaming = sending && message.id === lastMessage?.id
-                  if (message.role === 'user') {
-                    return (
-                      <div key={message.id} className="flex justify-end">
-                        <div className="chat-reply max-w-[85%] rounded-2xl rounded-br-md bg-raised px-4 py-2.5 text-[15px] leading-6 text-fg-strong">
-                          <Markdown text={message.content} />
-                        </div>
-                      </div>
-                    )
-                  }
-                  return (
-                    <article key={message.id} className="group">
-                      {message.content !== '' && (
-                        <div className="chat-reply">
-                          <Markdown text={message.content} />
-                        </div>
-                      )}
-                      {streaming && (message.content === '' || activity !== null) && (
-                        <div className={message.content === '' ? '' : 'mt-3'}>
-                          <ThinkingIndicator label={activity ?? 'Thinking…'} />
-                        </div>
-                      )}
-                      {!streaming && message.content === '' && (
-                        <p className="text-sm italic text-fg-faint">No response.</p>
-                      )}
-                      {!streaming && message.content !== '' && (
-                        <div
-                          className={`-ml-2 mt-2 flex ${message.id === lastMessage?.id ? '' : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100'}`}
-                        >
-                          <CopyButton text={message.content} />
-                        </div>
-                      )}
-                    </article>
-                  )
-                })}
-                {activeThread !== undefined &&
-                  pendingRequests.map((request) => (
-                    <GitRequestCard
-                      key={request.requestId}
-                      request={request}
-                      disabled={sending}
-                      onDecide={(approve) => decideGitRequest(activeThread, request, approve)}
-                    />
-                  ))}
-              </div>
-            </div>
-          )}
-          {showJump && !isEmpty && (
-            <button
-              type="button"
-              onClick={jumpToBottom}
-              aria-label="Scroll to bottom"
-              className="absolute bottom-3 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-line-strong bg-surface text-fg-muted shadow-lg hover:text-fg"
-            >
-              <Icon name="arrowDown" size={16} />
-            </button>
-          )}
-        </div>
+              </>
+            )}
+          </ChatEmpty>
+        ) : (
+          <ChatTranscript
+            key={activeId}
+            messages={activeMessages}
+            streaming={sending}
+            activity={activity}
+          >
+            {activeThread !== undefined &&
+              pendingRequests.map((request) => (
+                <GitRequestCard
+                  key={request.requestId}
+                  request={request}
+                  disabled={sending}
+                  onDecide={(approve) => decideGitRequest(activeThread, request, approve)}
+                />
+              ))}
+          </ChatTranscript>
+        )}
 
         <div className="shrink-0 px-4 pb-3 sm:px-6">
           <div className="mx-auto max-w-3xl">
@@ -1442,19 +1266,6 @@ export function ChatWorkspace({
             {filedIssue !== undefined ? (
               <p role="status" className="mb-2 text-sm text-emerald-ink">
                 Filed {filedIssue}.
-                {embedded && (
-                  <>
-                    {' '}
-                    <Link
-                      to="/tasks/$id"
-                      params={{ id: filedIssue }}
-                      search={{ repo }}
-                      className="text-sky-ink hover:underline"
-                    >
-                      Open task
-                    </Link>
-                  </>
-                )}
               </p>
             ) : (
               !sending &&
@@ -1468,75 +1279,44 @@ export function ChatWorkspace({
                 </button>
               )
             )}
-            <form
-              onSubmit={send}
-              hidden={filedIssue !== undefined || (embedded && plan === undefined)}
-              className="rounded-3xl border border-line-strong bg-surface shadow-[0_6px_24px_-12px_var(--shadow-color)] transition-colors focus-within:border-fg-dim"
+            <ChatComposer
+              text={text}
+              onTextChange={setText}
+              textareaRef={textareaRef}
+              onSend={send}
+              onStop={sending ? () => abortRef.current?.abort() : undefined}
+              hidden={filedIssue !== undefined}
+              disabled={activeThread === undefined || options === null || loadingShared}
+              placeholder={
+                isEmpty
+                  ? plan === undefined
+                    ? 'How can I help you today?'
+                    : 'Describe the task…'
+                  : 'Reply…'
+              }
             >
-              <textarea
-                ref={textareaRef}
-                value={text}
-                onChange={(event) => setText(event.target.value)}
-                onKeyDown={onComposerKeyDown}
-                disabled={activeThread === undefined || options === null || loadingShared}
-                rows={1}
-                maxLength={4000}
-                aria-label="Message"
-                placeholder={
-                  isEmpty
-                    ? plan === undefined
-                      ? 'How can I help you today?'
-                      : 'Describe the task…'
-                    : 'Reply…'
-                }
-                className="block max-h-60 w-full resize-none border-0 bg-transparent px-4 pt-3.5 pb-1 text-[15px] leading-6 text-fg-strong outline-none placeholder:text-fg-faint focus-visible:outline-none!"
-              />
-              <div className="flex items-center gap-2 px-2.5 pt-1 pb-2.5">
-                {activeThread !== undefined && options !== null && (
-                  <ChatOptionsBar
-                    thread={activeThread}
-                    options={options}
-                    modelsStatus={modelStatuses[activeThread.harness]}
-                    disabled={sending}
-                    harnessLocked={
-                      activeThread.sessionId !== undefined || activeThread.messages.length > 0
-                    }
-                    onChange={updateActive}
-                  />
-                )}
-                {sending ? (
-                  <button
-                    type="button"
-                    onClick={() => abortRef.current?.abort()}
-                    aria-label="Stop"
-                    title="Stop"
-                    className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-fg-strong text-app hover:opacity-85"
-                  >
-                    <span className="h-2.5 w-2.5 rounded-[2px] bg-current" />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    aria-label="Send"
-                    title="Send"
-                    disabled={text.trim() === '' || activeThread === undefined || options === null}
-                    className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-on-solid hover:opacity-90 disabled:bg-raised disabled:text-fg-faint"
-                  >
-                    <Icon name="arrowUp" size={16} />
-                  </button>
-                )}
-              </div>
-            </form>
-            {filedIssue === undefined && (!embedded || plan !== undefined) && (
+              {activeThread !== undefined && options !== null && (
+                <ChatOptionsBar
+                  thread={activeThread}
+                  options={options}
+                  modelsStatus={modelStatuses[activeThread.harness]}
+                  disabled={sending}
+                  harnessLocked={
+                    activeThread.sessionId !== undefined || activeThread.messages.length > 0
+                  }
+                  onChange={updateActive}
+                />
+              )}
+            </ChatComposer>
+            {filedIssue === undefined && (
               <p className="mt-2 text-center text-[11px] text-fg-faint">
-                Enter to send, Shift+Enter for a new line.
-                {!embedded && ' Chats are kept in this browser.'}
+                Enter to send, Shift+Enter for a new line. Chats are kept in this browser.
               </p>
             )}
           </div>
         </div>
 
-        {!embedded && isEmpty && plan === undefined && (
+        {isEmpty && plan === undefined && (
           <div className="flex flex-1 flex-wrap content-start justify-center gap-2 px-4 pt-3">
             {SUGGESTIONS.map((suggestion) => (
               <button
@@ -1557,14 +1337,6 @@ export function ChatWorkspace({
       </div>
     </>
   )
-
-  if (embedded) {
-    return (
-      <div className="flex h-[min(44rem,75dvh)] min-h-96 overflow-hidden rounded-lg border border-line bg-surface">
-        {conversation}
-      </div>
-    )
-  }
 
   return (
     <SidebarProvider

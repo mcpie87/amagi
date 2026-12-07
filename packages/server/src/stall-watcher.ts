@@ -231,6 +231,19 @@ export function startStallWatcher({
   async function doomSignalFor(task: ProjectedTask, nowMs: number): Promise<DoomSignal | null> {
     if (doom === undefined) return null
     const recent = store.recentEvents(task.id, RECENT_EVENTS_LIMIT)
+    const lastDiscussion = recent.findLast(
+      ({ type }) =>
+        type === 'workflow.discussion.message' ||
+        type === 'workflow.step.started' ||
+        type === 'workflow.step.finished',
+    )
+    if (
+      lastDiscussion?.type === 'workflow.discussion.message' &&
+      lastDiscussion.author === 'agent'
+    ) {
+      diffSince.delete(task.id)
+      return null
+    }
     const signal = detectDoom(recent, nowMs, {
       toolWindowMs: doom.toolWindowMs,
       toolRepeat: doom.toolRepeat,
@@ -268,6 +281,7 @@ export function startStallWatcher({
     const seen = new Set<string>()
     let count = 0
     for (const task of active) {
+      if (task.executionNode !== undefined) continue
       seen.add(task.id)
       try {
         const signal = await doomSignalFor(task, nowMs)
@@ -329,6 +343,8 @@ export function startStallWatcher({
       let reclaimed = 0
       let parkedCount = 0
       for (const task of found) {
+        const tracked = store.task(task.id)
+        if (tracked?.tracker === 'amagi' || tracked?.executionNode !== undefined) continue
         // A tracker issue that is already closed has no claim to release and no
         // worker will ever pick it up again, so reclaiming would leave the task
         // parked back in a stalled state for the next sweep. Reconcile it out

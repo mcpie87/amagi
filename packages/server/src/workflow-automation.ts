@@ -17,6 +17,7 @@ import {
   workflowDemoStep,
   workflowRouteTarget,
 } from '@amagi/core/workflow'
+import { WorkflowSandbox } from '@amagi/core/workflow-sandbox'
 import { HTTPException } from 'hono/http-exception'
 import * as z from 'zod'
 import {
@@ -182,6 +183,7 @@ export async function executeWorkflow(
 ): Promise<ExecResult> {
   const env = workflowEnvironment(workflow, values)
   if (typeof env === 'string') throw new HTTPException(422, { message: env })
+  await using sandbox = new WorkflowSandbox(exec)
   const limit = new AbortController()
   const commandSignal = AbortSignal.any([signal, limit.signal])
   const deadline = performance.now() + 30_000
@@ -194,6 +196,10 @@ export async function executeWorkflow(
   let step = steps.get(workflowRouteTarget(workflow.graph, 'start'))
   while (step !== undefined) {
     signal.throwIfAborted()
+    if (step.sandboxImage === undefined) {
+      const closing = sandbox.close()
+      if (closing) await closing
+    }
     observer?.start(step)
     let message: string | undefined
     if (step.kind === 'terminal' && step.command !== undefined) {
@@ -201,7 +207,7 @@ export async function executeWorkflow(
       const timeoutMs = Math.ceil(deadline - performance.now())
       if (timeoutMs <= 0)
         throw new HTTPException(422, { message: 'Workflow timed out after 30 seconds' })
-      const result = await command(step.command, {
+      const options: ExecOptions = {
         env,
         timeoutMs,
         signal: commandSignal,
@@ -210,7 +216,17 @@ export async function executeWorkflow(
           if (outputBytes > 64 * 1024) limit.abort()
           else observer?.output(text)
         },
-      })
+      }
+      const { title } = step
+      const result =
+        step.sandboxImage === undefined
+          ? await command(step.command, options)
+          : await sandbox.run(step.sandboxImage, step.command, options).catch((error: unknown) => {
+              signal.throwIfAborted()
+              throw new HTTPException(422, {
+                message: `Sandbox for ${title}: ${errMsg(error)}`,
+              })
+            })
       if (limit.signal.aborted)
         throw new HTTPException(422, { message: 'Workflow output exceeded 64 KiB' })
       signal.throwIfAborted()
@@ -313,7 +329,13 @@ export function createWorkflowAutomation({
     if (workflowDemoStep(workflow.graph)) {
       throw new HTTPException(409, { message: 'Demo recordings cannot use ready issue triggers' })
     }
-    if (issueWorkflowSteps(workflow.graph)) return
+    const steps = issueWorkflowSteps(workflow.graph)
+    if (steps !== undefined) {
+      if (lab && [...steps.values()].some(({ sandboxImage }) => sandboxImage !== undefined)) {
+        throw new HTTPException(409, { message: 'Podman sandboxes cannot run in the workflow lab' })
+      }
+      return
+    }
     if (workflow.graph.customOnly) {
       throw new HTTPException(409, {
         message: 'Connect terminal or issue steps before enabling a trigger',

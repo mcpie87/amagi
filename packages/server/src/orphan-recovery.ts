@@ -2,6 +2,7 @@ import {
   agentStillRunning,
   type Exec,
   errMsg,
+  isTerminal,
   killTree,
   Lease,
   type LiveRun,
@@ -52,6 +53,30 @@ export function recoverOrphanedRuns(
   let polling = false
 
   const reclaim = async (taskId: string, reason: string): Promise<void> => {
+    const task = store.task(taskId)
+    const remote = task?.executionNode
+    if (task?.tracker === 'amagi' || (task && remote !== undefined)) {
+      if (isTerminal(task.state)) return
+      const run = store
+        .events({ taskId, withoutAgentLog: true, limit: 1_000_000 })
+        .findLast(({ type }) => type === 'workflow.started' || type === 'workflow.finished')
+      if (run?.type === 'workflow.started') {
+        store.append(taskId, { type: 'workflow.finished', runSeq: run.seq, status: 'interrupted' })
+      }
+      for (const question of store.unansweredQuestions(taskId)) {
+        store.append(taskId, { type: 'question.timedout', questionId: question.id })
+      }
+      store.append(taskId, {
+        type: 'task.state',
+        from: task.state,
+        to: 'needs_human',
+        reason:
+          remote === undefined
+            ? reason
+            : `Execution node ${remote.nodeId} lost its lease: the controller restarted`,
+      })
+      return
+    }
     try {
       await tracker.release(taskId)
     } catch (err) {
@@ -83,7 +108,7 @@ export function recoverOrphanedRuns(
             console.warn(`recover ${taskId}: kill orphaned agent ${agent.pid}: ${errMsg(err)}`),
           )
           // A stop normally reaches a runner, which hands the claim back; here none runs.
-          if (state === 'cancelled') {
+          if (state === 'cancelled' && store.task(taskId)?.tracker !== 'amagi') {
             await tracker
               .release(taskId)
               .catch((err: unknown) => console.warn(`release ${taskId}: ${errMsg(err)}`))
@@ -110,10 +135,18 @@ export function recoverOrphanedRuns(
     for (const task of store.stalledTasks(STALLED_STATES, Number.MAX_SAFE_INTEGER)) {
       if (stopped) return
       if (live.has(task.id)) continue
+      if (store.task(task.id)?.executionNode !== undefined) {
+        await reclaim(task.id, 'the controller restarted')
+        continue
+      }
       const agent = unfinishedAgent(store, task.id)
       if (agent !== null && (await agentStillRunning(agent, exec))) {
         if (stopped) return
-        const lease = new Lease(tracker, store, task.id)
+        const lease = new Lease(
+          store.task(task.id)?.tracker === 'amagi' ? null : tracker,
+          store,
+          task.id,
+        )
         lease.start()
         watched.set(task.id, { agent, lease })
         timer ??= setInterval(() => void poll(), pollMs)
