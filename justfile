@@ -36,6 +36,11 @@ build:
 test: build-dashboard
     bun test --parallel=8
 
+# Run dashboard browser tests against the isolated fixture
+test-e2e:
+    VITE_API_BASE='' just build-dashboard
+    node node_modules/@playwright/test/cli.js test
+
 # Build dashboard dist (needed before test)
 build-dashboard:
     bun run --filter @amagi/dashboard build

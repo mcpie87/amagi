@@ -1,5 +1,7 @@
 # Project Instructions for AI Agents
 
+Keep all project agent instructions in `AGENTS.md`. Do not create a `CLAUDE.md` copy.
+
 Amagi turns tracker issues into pull requests: it leases a task, runs a coding agent in an isolated git worktree, commits on the agent's behalf and opens the PR itself. Domain vocabulary (runner, worker, watcher, seat, verdict, mention kind) is defined in `CONTEXT.md`; use those terms.
 
 When you are an agent spawned by amagi inside a worktree, the orchestrator prompt wins over everything below: no git writes, no claiming or closing beads, no session-completion protocol.
@@ -13,12 +15,15 @@ just fmt                               # biome check --write .
 just lint                              # biome check .
 just typecheck                         # tsc --noEmit
 bun test packages/core/src/foo.test.ts # one test file: prefer this while iterating
-just check                             # lint + typecheck + dashboard build + all tests (slow, run once at the end)
+just check                             # lint + typecheck + dashboard build + Bun tests
+just test-e2e                          # dashboard browser tests in headless WebKit
 ```
 
 `serve.test.ts` needs `packages/dashboard/dist`: run `just build-dashboard` first if it fails on missing files. `just fresh-check` wipes `node_modules`; it is a merge gate, do not run it while iterating.
 
-In an interactive session on the main checkout, see a UI change in the operator's running `just serve`: the dashboard on :5173 hot-reloads and the server restarts on save (`bun --watch`). Drive it with the `claude-in-chrome` skill. Start no second `serve`: it would lease real tasks.
+For dashboard behavior changes, run `just test-e2e` when it covers the affected flow. Use `e2e/*.pw.ts` for regressions that need a browser. Playwright runs separately from `just check` and uses an isolated fixture, not a live runner. See [README.md](README.md#dashboard-browser-tests) for browser setup.
+
+On the main checkout, the operator's running `just serve` on :5173 hot-reloads the dashboard and restarts the server on save. Do not start a second `serve` to verify UI changes: it would lease real tasks.
 
 ## Layout
 

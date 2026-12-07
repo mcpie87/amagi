@@ -4,6 +4,8 @@ dist/
 .direnv/
 result
 result-*
+/playwright-report/
+/test-results/
 
 # secrets
 .env

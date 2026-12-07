@@ -28,6 +28,33 @@ the URL Vite prints (normally `http://localhost:5173`); `/api` requests proxy
 to the API at `http://127.0.0.1:7777`. Open the single-use login link printed by
 `amagi serve` to authenticate the dashboard.
 
+### Dashboard browser tests
+
+`just test-e2e` builds the dashboard and runs Playwright in headless WebKit
+against an isolated local fixture. It does not start the Amagi API or run
+agents, and it is separate from `just check`. Have Node.js 22.12 or newer on
+your `PATH` in addition to Bun and `just`.
+
+On a platform supported by Playwright, install its pinned WebKit build and run:
+
+```bash
+bun install --frozen-lockfile
+node node_modules/@playwright/test/cli.js install webkit
+just test-e2e
+```
+
+On supported Linux distributions that are missing system libraries, use
+`node node_modules/@playwright/test/cli.js install --with-deps webkit` instead.
+
+On NixOS or another platform that needs a patched build, use a WebKit launcher
+compatible with Playwright 1.63.0, such as the Nix `playwright-webkit` package's
+`pw_run.sh`. Skip the browser download and point the test runner at the launcher:
+
+```bash
+bun install --frozen-lockfile
+PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH=/absolute/path/to/pw_run.sh just test-e2e
+```
+
 ### Dashboard
 
 The dashboard is the shared control room for the connected server. A persistent sidebar navigates between the pages; the header shows the live connection status (streaming, reconnecting, or connecting), the runner status indicator (how many capacity slots are busy), and a **Search** command palette (`Ctrl/Cmd+K`) that jumps to any page or task. On narrow screens the sidebar collapses behind a menu button, and the page content is inert while it is open. The repo selector and the button to register another repository live at the bottom of the sidebar. Six pages, plus a per-task detail:
