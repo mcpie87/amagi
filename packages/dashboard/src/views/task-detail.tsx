@@ -45,7 +45,6 @@ import {
   RecordDemoButton,
   RedoPrButton,
   ResetButton,
-  ResolveConflictsButton,
   RetryNowButton,
   StopButton,
   useDiscussionIntervention,
@@ -597,7 +596,6 @@ function RepositoryTaskDetail({
             <RecheckPrButton repo={repo} taskId={task.id} state={task.state} />
             <RedoPrButton repo={repo} taskId={task.id} state={task.state} />
             <RecordDemoButton repo={repo} taskId={task.id} worktree={task.worktree} />
-            <ResolveConflictsButton repo={repo} taskId={task.id} state={task.state} />
             <FullTriageButton repo={repo} taskId={task.id} state={task.state} />
             <CloseButtons repo={repo} taskId={task.id} state={task.state} />
           </>

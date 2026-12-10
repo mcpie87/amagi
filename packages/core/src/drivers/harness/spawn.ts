@@ -6,7 +6,6 @@ import { jsonLines } from '../../jsonl.ts'
 import { killTree } from '../../process.ts'
 import { findRegistryEntryByPath, repoKey } from '../../registry.ts'
 import { acquireSeat, type SeatLease } from '../../seat-lock.ts'
-import { recordWatcherSeat, removeWatcherSeat } from '../../watcher-seats.ts'
 import type { AgentOutcome, AgentProcess, AgentStartOptions, AgentUsage } from '../types.ts'
 import { harnessEnv, stripHarnessCredentials } from './env.ts'
 import { sandboxArgv } from './sandbox.ts'
@@ -123,18 +122,12 @@ export function spawnAgent(
       if (cancelled) return cancelledOutcome()
       child = spawnUnlocked(argv, opts, translator, options)
       for (const lease of leases) lease.bind(child.pid)
-      if (opts.seatActivity !== undefined && seat !== null) {
-        recordWatcherSeat({ ...opts.seatActivity, pid: child.pid, seat })
-      }
       for await (const event of child.events()) queue.push(event)
       return await child.done
     } catch (err) {
       if (!cancelled) queue.push({ kind: 'error', message: errMsg(err) })
       return cancelled ? cancelledOutcome() : failedOutcome(errMsg(err))
     } finally {
-      if (child !== undefined && opts.seatActivity !== undefined) {
-        removeWatcherSeat(child.pid)
-      }
       for (const lease of leases) lease.release()
       queue.close()
     }

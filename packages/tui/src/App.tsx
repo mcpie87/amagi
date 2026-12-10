@@ -12,7 +12,6 @@ import {
   runHealthNearLimit,
   type TaskState,
   tasksNeedingAttention,
-  watcherRunsFor,
 } from '@amagi/core'
 import type { ReadyTask, RunnerStatus } from '@amagi/core/run-service'
 import { Box, Text, useApp, useInput } from 'ink'
@@ -21,7 +20,6 @@ import { OpenPrs } from './OpenPrs.tsx'
 import { TaskDetail } from './TaskDetail.tsx'
 import { useDashboardStream } from './useDashboardStream.ts'
 import { useOverview } from './useOverview.ts'
-import { WatcherDetail } from './WatcherDetail.tsx'
 
 export type AppProps = { baseUrl: string; repo: string }
 
@@ -31,7 +29,6 @@ type Screen =
   | { name: 'overview' }
   | { name: 'queue' }
   | { name: 'detail'; taskId: string }
-  | { name: 'watcher'; watcherId: string }
   | { name: 'prs' }
 
 export function App({ baseUrl, repo }: AppProps) {
@@ -69,20 +66,6 @@ export function App({ baseUrl, repo }: AppProps) {
     )
   }
 
-  if (screen.name === 'watcher') {
-    const watcher = overview.runner?.workers?.find(
-      (w) => `${w.repo}/${w.name}` === screen.watcherId,
-    )
-    const runs = watcher === undefined ? [] : watcherRunsFor(state, watcher.repo, watcher.name, 20)
-    return (
-      <WatcherDetail
-        watcher={watcher ?? null}
-        runs={runs}
-        onBack={() => setScreen({ name: 'overview' })}
-      />
-    )
-  }
-
   if (screen.name === 'prs') {
     return <OpenPrs prs={overview.prs} onBack={() => setScreen({ name: 'overview' })} />
   }
@@ -94,7 +77,6 @@ export function App({ baseUrl, repo }: AppProps) {
         runner={overview.runner}
         ready={overview.ready}
         onOpenPrs={() => setScreen({ name: 'prs' })}
-        onSelectWatcher={(watcherId) => setScreen({ name: 'watcher', watcherId })}
         onQueue={() => setScreen({ name: 'queue' })}
         onQuit={() => exit()}
       />
@@ -194,7 +176,6 @@ function OverviewScreen({
   runner,
   ready,
   onOpenPrs,
-  onSelectWatcher,
   onQueue,
   onQuit,
 }: {
@@ -202,24 +183,13 @@ function OverviewScreen({
   runner: RunnerStatus | null
   ready: ReadyTask[]
   onOpenPrs: () => void
-  onSelectWatcher: (watcherId: string) => void
   onQueue: () => void
   onQuit: () => void
 }) {
-  const [watcherIndex, setWatcherIndex] = useState(0)
-  const watchers = runner?.workers ?? []
   useInput((input, key) => {
     if (key.tab || input === 'o') onQueue()
     else if (input === 'p') onOpenPrs()
     else if (input === 'q') onQuit()
-    else if (watchers.length > 0 && (key.upArrow || input === 'k')) {
-      setWatcherIndex((i) => Math.max(0, i - 1))
-    } else if (watchers.length > 0 && (key.downArrow || input === 'j')) {
-      setWatcherIndex((i) => Math.min(watchers.length - 1, i + 1))
-    } else if (watchers.length > 0 && key.return) {
-      const watcher = watchers[watcherIndex]
-      if (watcher !== undefined) onSelectWatcher(`${watcher.repo}/${watcher.name}`)
-    }
   })
 
   const running = runner?.running ?? []
@@ -268,27 +238,6 @@ function OverviewScreen({
             const task = state.tasks[id]
             return <Text key={id}>{task !== undefined ? `${task.title} (${id})` : id}</Text>
           })}
-        </Box>
-      )}
-
-      {runner?.workers !== undefined && runner.workers.length > 0 && (
-        <Box flexDirection="column" marginTop={1}>
-          <Text bold>watchers</Text>
-          {watchers.map((w, i) => (
-            <Box key={`${w.repo}/${w.name}`} gap={1}>
-              <Text {...(i === watcherIndex ? { color: 'cyan' } : {})}>
-                {i === watcherIndex ? '>' : ' '}
-              </Text>
-              <Text {...(w.error !== null ? { color: 'red' } : {})}>
-                {w.name} · {w.repo} · last run {w.lastRunAt === 0 ? 'never' : relTime(w.lastRunAt)}
-                {w.error === null
-                  ? w.detail !== null && w.detail !== undefined
-                    ? ` · ${w.detail}`
-                    : w.counters.map((c) => ` · ${c.label} ${c.value}`).join('')
-                  : ` · ${w.error}`}
-              </Text>
-            </Box>
-          ))}
         </Box>
       )}
 
@@ -347,9 +296,7 @@ function OverviewScreen({
       </Box>
 
       <Box marginTop={1}>
-        <Text dimColor>
-          {watchers.length > 0 ? '↑/↓ select watcher · enter log · ' : ''}p PRs · tab queue · q quit
-        </Text>
+        <Text dimColor>p PRs · tab queue · q quit</Text>
       </Box>
     </Box>
   )

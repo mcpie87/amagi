@@ -2,7 +2,7 @@
 
 Keep all project agent instructions in `AGENTS.md`. Do not create a `CLAUDE.md` copy.
 
-Amagi turns tracker issues into pull requests: it leases a task, runs a coding agent in an isolated git worktree, commits on the agent's behalf and opens the PR itself. Domain vocabulary (runner, worker, watcher, seat, verdict, mention kind) is defined in `CONTEXT.md`; use those terms.
+Amagi turns tracker issues into pull requests: it leases a task, runs a coding agent in an isolated git worktree, commits on the agent's behalf and opens the PR itself. Domain vocabulary (runner, worker, watcher, seat, verdict) is defined in `CONTEXT.md`; use those terms.
 
 When you are an agent spawned by amagi inside a worktree, the orchestrator prompt wins over everything below: no git writes, no claiming or closing beads, no session-completion protocol.
 
@@ -32,9 +32,9 @@ On the main checkout, the operator's running `just serve` on :5173 hot-reloads t
   - `prompt.ts` every agent prompt; `pr-body.ts` PR body; `events.ts` the event union; `store/` SQLite event store; `project.ts` the event reducer, shared with the UIs through `view.ts`.
   - `drivers/harness/{claude,codex,opencode}.ts` harness argv and stream translators, `spawn.ts` shared process wiring, `env.ts` agent env, `shim.ts` read-only git/amagi shims.
   - `drivers/tracker/{beads,forge}.ts` trackers, `drivers/pr.ts` GitHub/Forgejo PR driver.
-  - `mentions.ts`, `conflict.ts`, `pointless.ts`, `pr-check.ts`, `triage.ts`, `difficulty.ts`: watcher and classifier logic.
+  - `pr-check.ts`, `triage.ts`, `difficulty.ts`: PR merge-tree and classifier logic.
   - `config.ts` config schema (repo `.amagi/config.toml` layered over the user config).
-- `packages/server/src`: Hono API + SSE (`app.ts`), `serve.ts`, and the pollers/watchers (`*-poller.ts`, `*-watcher.ts`).
+- `packages/server/src`: Hono API + SSE (`app.ts`), `serve.ts`, and the pollers (`*-poller.ts`).
 - `packages/cli/src`: the `amagi` CLI, one file per command in `commands/`.
 - `packages/dashboard/src`: React 19 + TanStack Router web UI. `routes.tsx` is only the route tree; each page lives in `views/*.tsx`, shared pieces in `layout.tsx`, `badges.tsx`, `format.ts`, `markdown.tsx`; `store.tsx` holds client state.
 - `packages/tui/src`: Ink terminal UI.

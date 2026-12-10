@@ -86,7 +86,7 @@ export function SeatsView() {
         </EmptyState>
       ) : seats.length === 0 ? (
         <EmptyState icon="sessions" title="No configured seats">
-          Configure a worker, watcher, or implement seat to list it here.
+          Configure a worker or implement seat to list it here.
         </EmptyState>
       ) : (
         <>

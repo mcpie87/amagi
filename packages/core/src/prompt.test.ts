@@ -3,14 +3,11 @@ import { lintCommitMessage } from './commit-lint.ts'
 import type { TrackerTask } from './drivers/types.ts'
 import {
   agentCommitMessage,
-  classifyMentionPrompt,
   commitMessage,
   commitSummary,
-  explainMentionPrompt,
   fixChecksPrompt,
   implementPrompt,
   implementSystemPrompt,
-  MAX_EXPLAIN_ANSWER_CHARS,
   prFailurePrompt,
   prFailureSystemPrompt,
   prTitle,
@@ -247,84 +244,4 @@ describe('implementPrompt', () => {
     expect(prompt).not.toContain('Issue notes:')
     expect(prompt).not.toContain('Issue comments:')
   })
-})
-
-describe('classifyMentionPrompt', () => {
-  test('maps questions about a change still being relevant to explain, not ambiguous', () => {
-    const prompt = classifyMentionPrompt({
-      pr: {
-        number: 102,
-        title: 'Revert PR #36',
-        body: 'Reverts the earlier change.',
-        url: 'https://github.com/owner/repo/pull/102',
-      },
-      changes: {
-        baseSha: 'base123',
-        headSha: 'head456',
-        changedFiles: ['src/feature.ts'],
-        fileCount: 1,
-      },
-      mention: { user: 'mcpie87', body: '@chise-maru is this change still relevant?' },
-    })
-    expect(prompt).toContain('explain: the human is asking anything about the PR')
-    expect(prompt).toContain('still relevant')
-    expect(prompt).toContain('never ambiguous')
-    expect(prompt).toContain('flag: the human explicitly wants this PR closed or reverted')
-    expect(prompt).toContain('ambiguous: the comment is not a request at all')
-    expect(prompt).toContain('chosen from: explain, fix-pr, add-a-task, flag, ambiguous.')
-    expect(prompt).toContain('explain, fix-pr.')
-    expect(prompt).toContain('flag and ambiguous always stand alone.')
-    expect(prompt).toContain(
-      'A direct demand to close or revert this PR is flag; a neutral question about its relevance is explain.',
-    )
-  })
-
-  test('renders the PR description, base and head shas, and changed files', () => {
-    const files = Array.from({ length: 100 }, (_, i) => `src/f${i}.ts`)
-    const prompt = classifyMentionPrompt({
-      pr: { number: 7, title: 'T', body: 'Adds the parser.', url: 'https://x/pull/7' },
-      changes: { baseSha: 'base123', headSha: 'head456', changedFiles: files, fileCount: 250 },
-      mention: { user: 'bob', body: '@chise-maru why?' },
-    })
-
-    expect(prompt).toContain('PR description:\nAdds the parser.')
-    expect(prompt).toContain('Base: base123\nHead: head456\nChanged files:\n- src/f0.ts')
-    expect(prompt).toContain('- src/f99.ts\n(150 more not shown)')
-  })
-
-  test('routes an already-resolved question to explain', () => {
-    const prompt = classifyMentionPrompt({
-      pr: {
-        number: 247,
-        title: 'Old task',
-        body: '',
-        url: 'https://github.com/owner/repo/pull/247',
-      },
-      changes: { baseSha: null, headSha: null, changedFiles: [], fileCount: 0 },
-      mention: { user: 'reviewer', body: "@chise-maru isn't this already resolved?" },
-    })
-
-    expect(prompt).toContain('"is this already resolved?"')
-    expect(prompt).toContain('are explain')
-  })
-})
-
-test('explain prompt answers an already-resolved question briefly', () => {
-  const prompt = explainMentionPrompt({
-    pr: { number: 247, title: 'Old task', url: 'https://github.com/owner/repo/pull/247' },
-    mention: { user: 'reviewer', body: "@chise-maru isn't this already resolved?" },
-    diff: 'diff',
-    baseCommits: ['abc123 Fix the relevant behavior'],
-    outPath: '/tmp/answer.md',
-    conflicted: false,
-  })
-
-  expect(prompt).toContain('say yes or no with one decisive fact')
-  expect(prompt).toContain('If it is resolved, stop there')
-  expect(prompt).toContain(`${MAX_EXPLAIN_ANSWER_CHARS} characters`)
-  expect(prompt).toContain('Do not recap the PR')
-  expect(prompt).toContain("Answer the human's actual question directly and first")
-  expect(prompt).toContain(
-    'Base commits landed since the PR branch point:\nabc123 Fix the relevant behavior',
-  )
 })

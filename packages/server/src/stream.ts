@@ -72,7 +72,6 @@ export function eventStream(
           sinceSeq: cursor,
           limit: BACKLOG_PAGE,
           withoutAgentLog: compact,
-          withoutWatcherRuns: compact,
         })
         let chunk = ''
         for (const event of page) {
@@ -106,7 +105,6 @@ export function eventStream(
             sinceSeq: known,
             limit: BACKLOG_PAGE,
             withoutAgentLog: compacting,
-            withoutWatcherRuns: compacting,
           })
           let chunk = ''
           let reached = false

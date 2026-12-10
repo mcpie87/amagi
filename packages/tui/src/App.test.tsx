@@ -54,27 +54,6 @@ const RUNNER = {
   running: ['am-1'],
   startedAt: { 'am-1': 1_700_000_000_000 },
   resources: { 'am-1': { processes: 3, rssBytes: 123_456, cpuMs: 5_000 } },
-  workers: [
-    {
-      repo: 'repo1',
-      name: 'mention-watcher',
-      lastRunAt: 1_700_000_000_000,
-      ok: true,
-      error: null,
-      counters: [],
-      detail: 'scanned 3 PRs',
-      status: 'active',
-      runs: 2,
-      successes: 1,
-      failures: 1,
-      nextRunAt: 1_700_000_004_000,
-      intervalMs: 4_000,
-      log: [
-        { ts: 1_700_000_000_000, message: 'run 2 started', level: 'info' },
-        { ts: 1_700_000_001_000, message: 'PR #12: failed to read comments', level: 'error' },
-      ],
-    },
-  ],
 }
 
 const READY: ReadyTask[] = [
@@ -100,31 +79,6 @@ const EVENTS: StoredEvent[] = [
     options: ['npm', 'nexus'],
     gateRef: null,
   }),
-  ev(5, null, {
-    type: 'watcher.run.started',
-    repo: 'repo1',
-    name: 'mention-watcher',
-    runId: 'run-2',
-  }),
-  ev(6, null, {
-    type: 'watcher.action',
-    repo: 'repo1',
-    name: 'mention-watcher',
-    runId: 'run-2',
-    targetType: 'pr',
-    targetId: '12',
-    prNumber: 12,
-    result: 'failed to read comments',
-    level: 'error',
-  }),
-  ev(7, null, {
-    type: 'watcher.run.finished',
-    repo: 'repo1',
-    name: 'mention-watcher',
-    runId: 'run-2',
-    ok: false,
-    error: 'comment service unavailable',
-  }),
 ]
 
 function streamMock(events: StoredEvent[], extra?: (url: string, init?: RequestInit) => Response) {
@@ -143,7 +97,7 @@ function streamMock(events: StoredEvent[], extra?: (url: string, init?: RequestI
 }
 
 describe('App', () => {
-  test('overview shows runner, watchers, claimable tasks, open PRs and needs attention', async () => {
+  test('overview shows runner, claimable tasks, open PRs and needs attention', async () => {
     const events: StoredEvent[] = [
       ...EVENTS,
       ev(5, 'am-2', { type: 'task.claimed', title: 'Stuck task', tracker: 'beads' }),
@@ -159,7 +113,6 @@ describe('App', () => {
       const frame = instance.lastFrame() ?? ''
       expect(frame).toContain('available · 1/2 seats')
       expect(frame).not.toContain('auto-queue')
-      expect(frame).toContain('mention-watcher')
       expect(frame).toContain('Fix the thing')
       expect(frame).toContain('claimable (1)')
       expect(frame).toContain('am-9 Claimable chore')
@@ -205,26 +158,6 @@ describe('App', () => {
       expect(instance.lastFrame()).toContain('conflict')
       expect(instance.lastFrame()).toContain('feature/independent → main')
       expect(instance.lastFrame()).toContain('https://example.test/pull/12')
-
-      instance.stdin.write('\u001b')
-      await waitFor(() => (instance.lastFrame() ?? '').includes('amagi overview'))
-    } finally {
-      instance.unmount()
-    }
-  })
-
-  test('opens a watcher activity log and returns to the overview', async () => {
-    globalThis.fetch = streamMock(EVENTS)
-
-    const instance = render(createElement(App, { baseUrl: 'http://amagi.test', repo: 'repo1' }))
-    try {
-      await waitFor(() => (instance.lastFrame() ?? '').includes('mention-watcher'))
-      instance.stdin.write('\r')
-      await waitFor(() => (instance.lastFrame() ?? '').includes('activity log'))
-      const frame = instance.lastFrame() ?? ''
-      expect(frame).toContain('2 runs')
-      expect(frame).toContain('run started')
-      expect(frame).toContain('pr 12: failed to read comments')
 
       instance.stdin.write('\u001b')
       await waitFor(() => (instance.lastFrame() ?? '').includes('amagi overview'))

@@ -9,7 +9,6 @@ import {
   diffBase,
   errMsg,
   exec,
-  forgeToken,
   HARDCODED_EFFORTS,
   HARDCODED_MODELS,
   type Harness,
@@ -17,11 +16,12 @@ import {
   HUMAN_ONLY_LABEL,
   isTerminal,
   type LiveRun,
+  loadLiveRuns,
   mergeBaseForChat,
   mergeLiveRuns,
   type Notifier,
-  PR_TASK_STATES,
-  PRIMARY_FORGE,
+  pidAlive,
+  prRedoInFlight,
   type Question,
   Runner,
   type RunServiceApi,
@@ -34,10 +34,10 @@ import {
   type StoredEvent,
   stageAndCommit,
   type Tracker,
-  type WorkerActivity,
   type Workspace,
   type Workspaces,
 } from '@amagi/core'
+import { nodeAssignment } from '@amagi/core/node-protocol'
 import { NODE_QUESTION_PREFIX } from '@amagi/core/remote-task-workspace'
 import { acquireSeat } from '@amagi/core/seat-lock'
 import {
@@ -52,7 +52,6 @@ import { WorktreePool } from '@amagi/core/worktree-pool'
 import { type Context, Hono } from 'hono'
 import * as z from 'zod'
 import { taskChatKey } from './chat-routes.ts'
-import { type ConflictQueueResult, taskBusy } from './pr-conflict-watcher.ts'
 import { capabilityError, resolveWorkspace, valid } from './route-utils.ts'
 import {
   AgentLogQuery,
@@ -70,31 +69,46 @@ import {
   RepoTaskIdParam,
   RunBody,
   TaskListQuery,
-  WatcherHistoryParam,
-  WatcherHistoryQuery,
 } from './schemas.ts'
 import { WorkflowValues, workflowEnvironment } from './workflow-automation.ts'
 import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
 import { runIssueWorkflow } from './workflow-repositories.ts'
 
 const RecordDemoBody = z.strictObject({ workflowId: z.uuid() })
-const CreateTaskBody = z.strictObject({
-  workflowId: z.uuid(),
-  inputs: WorkflowValues.default({}),
-  harness: HarnessKind.optional(),
-  model: z.string().trim().min(1).optional(),
-  effort: z.string().trim().min(1).optional(),
-})
+
+/** True while an operator chat or a live worker process is working on the task. */
+function taskBusy(store: Store, repo: string, taskId: string): boolean {
+  return (
+    store.activeChatAgents().some((agent) => agent.taskId === taskId) ||
+    prRedoInFlight(store, taskId) ||
+    loadLiveRuns().some(
+      (live) => live.repoKey === repo && live.taskId === taskId && pidAlive(live.pid),
+    )
+  )
+}
+const CreateTaskBody = z.union([
+  z.strictObject({
+    workflowId: z.uuid(),
+    inputs: WorkflowValues.default({}),
+    harness: HarnessKind.optional(),
+    model: z.string().trim().min(1).optional(),
+    effort: z.string().trim().min(1).optional(),
+  }),
+  z.strictObject({
+    workflowId: z.uuid(),
+    inputs: WorkflowValues.default({}),
+    assignment: z.strictObject({
+      nodeId: nodeAssignment.shape.nodeId,
+      workerId: nodeAssignment.shape.workerId,
+    }),
+  }),
+])
 
 export type TaskRouteDeps = {
   workspaces: Workspaces
   notify: Notifier[]
   runnerFor: (repo: string) => RunServiceApi | undefined
-  workers: (() => WorkerActivity[]) | undefined
   liveRuns: (() => LiveRun[]) | undefined
-  queueConflictResolution:
-    | ((repo: string, prNumber: number, prUrl: string | null) => ConflictQueueResult)
-    | undefined
   chatFor: (ws: Workspace) => ChatService
   /** The implement harness for agent runs the routes start themselves. */
   harnessFor: (ws: Workspace) => Harness
@@ -120,9 +134,7 @@ export function createTaskRoutes({
   workspaces,
   notify,
   runnerFor,
-  workers,
   liveRuns,
-  queueConflictResolution,
   chatFor,
   harnessFor,
   liveTaskChats,
@@ -182,10 +194,11 @@ export function createTaskRoutes({
       '/api/repos/:repo/tasks',
       valid('param', RepoParam),
       valid('json', CreateTaskBody),
-      (c) => {
+      async (c) => {
         const { repo } = c.req.valid('param')
         resolveWorkspace(workspaces, repo)
-        const { workflowId, inputs, ...options } = c.req.valid('json')
+        const body = c.req.valid('json')
+        const { workflowId, inputs } = body
         const saved = readWorkflowLibrary(workflowLibraryPath()).find(({ id }) => id === workflowId)
         if (saved === undefined) return c.json({ error: 'Saved workflow not found' }, 404)
         if (saved.category !== 'task') return c.json({ error: 'Select a Task workflow' }, 409)
@@ -195,9 +208,27 @@ export function createTaskRoutes({
         const extra = Object.keys(inputs).find((name) => !Object.hasOwn(env, name))
         if (extra !== undefined) return c.json({ error: `Unknown workflow input ${extra}` }, 409)
         const runner = runnerFor(repo)
+        if ('assignment' in body) {
+          if (runner?.startWorkflowOnNode === undefined) {
+            return c.json({ error: 'Node execution is unavailable for this repository' }, 409)
+          }
+          const result = await runner.startWorkflowOnNode(
+            saved.name,
+            saved.workflow,
+            env,
+            body.assignment,
+          )
+          if (!result.ok) return c.json({ error: result.error }, result.status)
+          return c.json({ id: result.taskId }, 201)
+        }
         if (runner?.startWorkflow === undefined)
           return c.json({ error: 'runner service is unavailable' }, 501)
-        const result = runner.startWorkflow(saved.name, saved.workflow, env, options)
+        const { harness, model, effort } = body
+        const result = runner.startWorkflow(saved.name, saved.workflow, env, {
+          harness,
+          model,
+          effort,
+        })
         if (!result.ok) return c.json({ error: result.error }, result.status)
         return c.json({ id: result.taskId }, 201)
       },
@@ -480,101 +511,6 @@ export function createTaskRoutes({
       return c.json({ taskId: id }, 202)
     })
 
-    .post('/api/repos/:repo/tasks/:id/resolve-conflicts', valid('param', RepoTaskIdParam), (c) => {
-      const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-      if (task.state !== 'pr_merge_conflict' || task.prMergeStatus !== 'conflicted') {
-        return c.json({ error: `task ${id} has no open conflicted PR` }, 409)
-      }
-      if (task.prNumber === null) {
-        return c.json({ error: `task ${id} has no recorded pull request number` }, 409)
-      }
-      const forge = ws.prForge?.(task.prUrl)
-      if (forge !== undefined && forge.key !== PRIMARY_FORGE) {
-        const { kind } = forge.config.forge
-        if (forgeToken(kind, ws.root) === null) {
-          return c.json({ error: `no ${kind} token configured for PR #${task.prNumber}` }, 409)
-        }
-      }
-      if (!queueConflictResolution?.(repo, task.prNumber, task.prUrl)) {
-        return c.json({ error: `PR conflict watcher is unavailable for ${repo}` }, 501)
-      }
-      ws.store.append(task.id, {
-        type: 'task.state',
-        from: task.state,
-        to: 'pr_conflict_fixing',
-        reason: `Conflict resolution queued for PR #${task.prNumber}`,
-      })
-      return c.json({ taskId: id, queued: true })
-    })
-
-    .post('/api/repos/:repo/resolve-conflicts', valid('param', RepoParam), async (c) => {
-      const { repo } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      if (ws.prForge === null) {
-        return c.json({ error: `forge driver unavailable for ${repo}` }, 501)
-      }
-      const prForge = ws.prForge
-      const openPrs = new Map<string, Promise<Set<number>>>()
-      let queued = 0
-      let skipped = 0
-      const failures: string[] = []
-      const snapshot = ws.store.tasks({ states: PR_TASK_STATES, limit: Number.MAX_SAFE_INTEGER })
-      for (const listed of snapshot) {
-        const prNumber = listed.prNumber
-        if (prNumber === null) {
-          skipped++
-          continue
-        }
-        const forge = prForge(listed.prUrl)
-        let open = openPrs.get(forge.key)
-        if (open === undefined) {
-          open = forge.driver
-            .listOpenPrs(ws.root)
-            .then((prs) => new Set(prs.map((pr) => pr.number)))
-          openPrs.set(forge.key, open)
-        }
-        let isOpen: boolean
-        try {
-          isOpen = (await open).has(prNumber)
-        } catch (error) {
-          failures.push(`${listed.id}: could not list open PRs: ${errMsg(error)}`)
-          continue
-        }
-        // Re-read after the forge round trip: the watcher may have moved the task meanwhile.
-        const task = ws.store.task(listed.id)
-        if (
-          !isOpen ||
-          task === null ||
-          task.prNumber !== prNumber ||
-          task.state === 'pr_conflict_fixing' ||
-          !canTransition(task.state, 'pr_conflict_fixing') ||
-          taskBusy(ws.store, ws.key, task.id)
-        ) {
-          skipped++
-          continue
-        }
-        const result = queueConflictResolution?.(repo, prNumber, task.prUrl)
-        if (!result) {
-          return c.json({ error: `PR conflict watcher is unavailable for ${repo}` }, 501)
-        }
-        if (result === 'pending') {
-          skipped++
-          continue
-        }
-        ws.store.append(task.id, {
-          type: 'task.state',
-          from: task.state,
-          to: 'pr_conflict_fixing',
-          reason: `Conflict resolution queued for PR #${prNumber}`,
-        })
-        queued++
-      }
-      return c.json({ queued, skipped, failures })
-    })
-
     .post(
       '/api/repos/:repo/tasks/:id/filed-as-error',
       valid('param', RepoTaskIdParam),
@@ -768,27 +704,8 @@ export function createTaskRoutes({
       if (liveRuns !== undefined) {
         status = await mergeLiveRuns(status, liveRuns(), undefined, repo)
       }
-      if (workers === undefined) return c.json(status)
-      return c.json({ ...status, workers: workers().filter((worker) => worker.repo === repo) })
+      return c.json(status)
     })
-
-    .get(
-      '/api/repos/:repo/watchers/:name/runs',
-      valid('param', WatcherHistoryParam),
-      valid('query', WatcherHistoryQuery),
-      (c) => {
-        const { repo, name } = c.req.valid('param')
-        const { limit, beforeSeq } = c.req.valid('query')
-        const ws = resolveWorkspace(workspaces, repo)
-        const runs = ws.store.watcherRuns({
-          repo,
-          name,
-          limit,
-          ...(beforeSeq === undefined ? {} : { beforeSeq }),
-        })
-        return c.json({ runs, nextBeforeSeq: runs.at(-1)?.startSeq ?? null })
-      },
-    )
 
     .get('/api/repos/:repo/runner/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')

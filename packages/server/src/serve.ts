@@ -1,5 +1,5 @@
 import { resolve, sep } from 'node:path'
-import type { Notifier, RunServiceApi, WorkerActivity, Workspace, Workspaces } from '@amagi/core'
+import type { Notifier, RunServiceApi, Workspace, Workspaces } from '@amagi/core'
 import { BeadsTracker, errMsg, InteractionTimings, loadLiveRuns, RequestTimings } from '@amagi/core'
 import type { NodeRegistry } from '@amagi/core/node-registry'
 import { hostAllowed } from './access.ts'
@@ -7,17 +7,10 @@ import { createApp } from './app.ts'
 import { startBeadsGcPoller } from './beads-gc-poller.ts'
 import { type EpicClosePoller, startEpicClosePoller } from './epic-close-poller.ts'
 import { type GatePoller, startGatePoller } from './gate-poller.ts'
-import { type MentionWatcher, startMentionWatcher } from './mention-watcher.ts'
 import { loopbackNodeBindings } from './node-routes.ts'
 import { type OrphanRecovery, recoverOrphanedRuns } from './orphan-recovery.ts'
 import type { Poller } from './poller.ts'
-import {
-  type ConflictQueueResult,
-  type PrConflictWatcher,
-  startPrConflictWatcher,
-} from './pr-conflict-watcher.ts'
 import { type PrPoller, startPrPoller } from './pr-poller.ts'
-import { type StallWatcher, startStallWatcher } from './stall-watcher.ts'
 import { liveWorkflowAutomation } from './workflow-repositories.ts'
 
 export type ServeOptions = {
@@ -31,9 +24,6 @@ export type ServeOptions = {
   onRunnerUnavailable?: (repo: string, detail: string) => void
   gatePollIntervalMs?: number
   prPollIntervalMs?: number
-  mentionWatchIntervalMs?: number
-  prConflictWatchIntervalMs?: number
-  stallWatchIntervalMs?: number
   epicCloseIntervalMs?: number
   /** Poller supervisor interval, overridable for tests. */
   repoPollerSupervisorIntervalMs?: number
@@ -72,9 +62,8 @@ async function staticAsset(dir: string, pathname: string): Promise<Response> {
 }
 
 /**
- * Gate and PR pollers are per repo, plus agent-mention and PR-conflict
- * watchers where a forge driver exists, and stall, epic-close and beads GC
- * watchers as configured. A supervisor checks the registry every few seconds so a repo
+ * Gate and PR pollers are per repo, plus epic-close and beads GC pollers as
+ * configured. A supervisor checks the registry every few seconds so a repo
  * added (or removed) after startup gets (or loses) its pollers without
  * restarting the server.
  */
@@ -83,30 +72,19 @@ function startRepoPollers(
   {
     gateIntervalMs,
     prIntervalMs,
-    mentionIntervalMs,
-    prConflictIntervalMs,
-    stallIntervalMs,
     epicCloseIntervalMs,
     supervisorIntervalMs,
-    workflowHoldsClaim,
   }: {
     gateIntervalMs?: number | undefined
     prIntervalMs?: number | undefined
-    mentionIntervalMs?: number | undefined
-    prConflictIntervalMs?: number | undefined
-    stallIntervalMs?: number | undefined
     epicCloseIntervalMs?: number | undefined
     supervisorIntervalMs?: number
-    workflowHoldsClaim?: ((repo: string, id: string) => boolean) | undefined
   },
 ) {
   const pollers = new Map<
     string,
     {
       gate: GatePoller
-      mention: MentionWatcher | null
-      conflict: PrConflictWatcher | null
-      stall: StallWatcher | null
       epicClose: EpicClosePoller | null
       beadsGc: Poller | null
     }
@@ -137,9 +115,6 @@ function startRepoPollers(
       if (keys.has(key)) continue
       const p = pollers.get(key)
       p?.gate.stop()
-      p?.mention?.stop()
-      p?.conflict?.stop()
-      p?.stall?.stop()
       p?.epicClose?.stop()
       p?.beadsGc?.stop()
       pollers.delete(key)
@@ -153,63 +128,10 @@ function startRepoPollers(
         continue
       }
       if (!ws) continue
-      const forge = ws.forge
-      const prForge = ws.prForge
-      const mentionEnabled = forge !== null && ws.config.watchers.mention.enabled
-      const conflictEnabled =
-        forge !== null && (ws.config.watchers.prConflict.enabled || ws.config.loop.autoRebase)
-      const stallEnabled = ws.config.watchers.stall.enabled
       const epicCloseEnabled =
         ws.tracker instanceof BeadsTracker && ws.config.watchers.epicClose.enabled
       const beads = ws.beads
       const beadsGcEnabled = beads !== null && ws.config.watchers.beadsGc.enabled
-      const startMention = () =>
-        forge === null
-          ? null
-          : startMentionWatcher({
-              repo: ws.key,
-              root: ws.root,
-              repoName: ws.name,
-              config: ws.config,
-              driver: forge,
-              tracker: ws.tracker,
-              store: ws.store,
-              intervalMs: mentionIntervalMs ?? ws.config.loop.mentionWatchIntervalSec * 1000,
-            })
-      const startConflict = () =>
-        forge === null
-          ? null
-          : startPrConflictWatcher({
-              repo: ws.key,
-              root: ws.root,
-              repoName: ws.name,
-              config: ws.config,
-              store: ws.store,
-              tracker: ws.tracker,
-              driver: forge,
-              ...(prForge === null ? {} : { forgeFor: prForge }),
-              intervalMs: prConflictIntervalMs ?? ws.config.loop.prCheckIntervalSec * 1000,
-            })
-      const startStall = () =>
-        startStallWatcher({
-          repo: ws.key,
-          store: ws.store,
-          tracker: ws.tracker,
-          timeoutMs: ws.config.loop.stallTimeoutSec * 1000,
-          intervalMs: stallIntervalMs ?? ws.config.loop.stallWatchIntervalSec * 1000,
-          ...(workflowHoldsClaim === undefined
-            ? {}
-            : { workflowHoldsClaim: (id: string) => workflowHoldsClaim(ws.key, id) }),
-          ...(ws.config.loop.doomEnabled
-            ? {
-                doom: {
-                  toolWindowMs: ws.config.loop.doomToolWindowSec * 1000,
-                  toolRepeat: ws.config.loop.doomToolRepeat,
-                  diffWindowMs: ws.config.loop.doomDiffWindowSec * 1000,
-                },
-              }
-            : {}),
-        })
       const startEpicClose = () =>
         startEpicClosePoller({
           repo: ws.key,
@@ -232,28 +154,10 @@ function startRepoPollers(
             tracker: ws.tracker,
             intervalMs: gateIntervalMs,
           }),
-          mention: mentionEnabled ? startMention() : null,
-          conflict: conflictEnabled ? startConflict() : null,
-          stall: stallEnabled ? startStall() : null,
           epicClose: epicCloseEnabled ? startEpicClose() : null,
           beadsGc: beadsGcEnabled ? startBeadsGc() : null,
         })
         continue
-      }
-      if (mentionEnabled && existing.mention === null) existing.mention = startMention()
-      else if (!mentionEnabled && existing.mention !== null) {
-        existing.mention.stop()
-        existing.mention = null
-      }
-      if (conflictEnabled && existing.conflict === null) existing.conflict = startConflict()
-      else if (!conflictEnabled && existing.conflict !== null) {
-        existing.conflict.stop()
-        existing.conflict = null
-      }
-      if (stallEnabled && existing.stall === null) existing.stall = startStall()
-      else if (!stallEnabled && existing.stall !== null) {
-        existing.stall.stop()
-        existing.stall = null
       }
       if (epicCloseEnabled && existing.epicClose === null) {
         existing.epicClose = startEpicClose()
@@ -271,30 +175,11 @@ function startRepoPollers(
 
   ensure()
   const supervisor = setInterval(ensure, supervisorIntervalMs ?? 10_000)
-  const workers = (): WorkerActivity[] =>
-    [...pollers.values()].flatMap((p) => [
-      ...(p.mention ? [p.mention.activity()] : []),
-      ...(p.conflict ? [p.conflict.activity()] : []),
-      ...(p.stall ? [p.stall.activity()] : []),
-    ])
   return {
-    workers,
-    queueConflictResolution(
-      repo: string,
-      prNumber: number,
-      prUrl: string | null,
-    ): ConflictQueueResult {
-      const watcher = pollers.get(repo)?.conflict
-      if (watcher === null || watcher === undefined) return false
-      return watcher.queue(prNumber, prUrl) ? 'queued' : 'pending'
-    },
     stop() {
       clearInterval(supervisor)
       for (const p of pollers.values()) {
         p.gate.stop()
-        p.mention?.stop()
-        p.conflict?.stop()
-        p.stall?.stop()
         p.epicClose?.stop()
         p.beadsGc?.stop()
       }
@@ -329,9 +214,6 @@ export function serve({
   onRunnerUnavailable,
   gatePollIntervalMs,
   prPollIntervalMs,
-  mentionWatchIntervalMs,
-  prConflictWatchIntervalMs,
-  stallWatchIntervalMs,
   epicCloseIntervalMs,
   repoPollerSupervisorIntervalMs,
   staticDir,
@@ -404,14 +286,10 @@ export function serve({
   const repoPollers = startRepoPollers(workspaces, {
     gateIntervalMs: gatePollIntervalMs,
     prIntervalMs: prPollIntervalMs,
-    mentionIntervalMs: mentionWatchIntervalMs,
-    prConflictIntervalMs: prConflictWatchIntervalMs,
-    stallIntervalMs: stallWatchIntervalMs,
     epicCloseIntervalMs,
     ...(repoPollerSupervisorIntervalMs === undefined
       ? {}
       : { supervisorIntervalMs: repoPollerSupervisorIntervalMs }),
-    workflowHoldsClaim: workflowAutomation?.holdsClaim,
   })
   const timings = new RequestTimings(timingsPath)
   const interactions = new InteractionTimings(timingsPath)
@@ -428,13 +306,10 @@ export function serve({
     runnerRepo,
     runnerForRepo,
     syncRunners,
-    workers: repoPollers.workers,
-    queueConflictResolution: repoPollers.queueConflictResolution,
     liveRuns: () => loadLiveRuns(),
     ...(workflowAutomation === undefined ? {} : { workflowAutomation }),
     nodes,
   })
-  const allowNodeHttp = process.env.AMAGI_NODE_ALLOW_HTTP === '1'
   const trustNodeProxy = process.env.AMAGI_NODE_TRUST_LOOPBACK_PROXY === '1'
   const proxyHost = process.env.AMAGI_HTTPS_PROXY_HOST?.toLowerCase()
   const server = Bun.serve({
@@ -445,15 +320,12 @@ export function serve({
     idleTimeout: 0,
     async fetch(req, server) {
       const url = new URL(req.url)
-      const nodeRequest = nodes !== undefined && url.pathname.startsWith('/api/node/')
       const bindings =
-        (nodeRequest && allowNodeHttp) ||
-        (trustNodeProxy && req.headers.get('x-forwarded-proto') === 'https')
+        trustNodeProxy && req.headers.get('x-forwarded-proto') === 'https'
           ? loopbackNodeBindings(
               req,
               server.hostname,
               server.requestIP(req)?.address,
-              allowNodeHttp,
               trustNodeProxy,
               proxyHost,
             )
@@ -468,10 +340,7 @@ export function serve({
       if (staticDir !== undefined && !url.pathname.startsWith('/api')) {
         return staticAsset(staticDir, url.pathname)
       }
-      const nodeSecureTransport =
-        bindings?.nodeSecureTransport === true ||
-        (server.protocol === 'https' && url.protocol === 'https:')
-      return app.fetch(req, { ...bindings, nodeSecureTransport })
+      return app.fetch(req, bindings)
     },
   })
   nodes?.fenceOrphanedLeases()

@@ -131,7 +131,7 @@ describe('diagnoseRepo', () => {
         name: 'harness amagi-no-such-harness',
         ok: false,
         detail:
-          'amagi-no-such-harness not on PATH (used by harness.implement, mention watcher, prConflict watcher); shell aliases and functions are not visible, point bin at an executable or an argv list starting with one',
+          'amagi-no-such-harness not on PATH (used by harness.implement); shell aliases and functions are not visible, point bin at an executable or an argv list starting with one',
         advisory: true,
       },
     ])

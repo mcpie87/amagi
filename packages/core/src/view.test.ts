@@ -21,7 +21,6 @@ import {
   taskEvents,
   taskStage,
   tasksNeedingAttention,
-  watcherRunsFor,
 } from './view.ts'
 
 function ev(seq: number, taskId: string | null, ts: number, body: object): StoredEvent {
@@ -73,17 +72,6 @@ const recorded: StoredEvent[] = [
 ]
 
 describe('dashboard state reducer', () => {
-  test('replays a single-kind mention.classified event as a one-element kinds list', () => {
-    const body = { type: 'mention.classified', reply: 'explain', prNumber: 7, mentionId: '1' }
-    const state = reduceBatch(initialDashboardState(), [
-      ev(1, null, 1, { ...body, kind: 'explain' }),
-      ev(2, null, 2, { ...body, kinds: ['explain', 'fix-pr'] }),
-    ])
-
-    expect(state.events[0]).toEqual(ev(1, null, 1, { ...body, kinds: ['explain'] }))
-    expect(state.events[1]).toMatchObject({ kinds: ['explain', 'fix-pr'] })
-  })
-
   test('folds review rounds, findings and stop reason into the shared task projection', () => {
     const finding = {
       id: 'finding-1',
@@ -252,79 +240,6 @@ describe('dashboard state reducer', () => {
     expect(batched).toEqual(single)
     expect(taskEvents(batched, 'am-2').map((e) => e.seq)).toEqual([12, 13, 14])
     expect(taskEvents(batched, 'am-9')).toEqual([])
-  })
-
-  test('folds watcher starts, actions and outcomes into live durable history', () => {
-    const state = [
-      ev(1, null, 1000, {
-        type: 'watcher.run.started',
-        repo: 'repo',
-        name: 'mention-watcher',
-        runId: 'r1',
-      }),
-      ev(2, null, 1100, {
-        type: 'watcher.action',
-        repo: 'repo',
-        name: 'mention-watcher',
-        runId: 'r1',
-        targetType: 'mention',
-        targetId: '123',
-        prNumber: 45,
-        url: 'https://example/pr/45',
-        result: 'classified as explain',
-        level: 'info',
-      }),
-      ev(3, null, 1200, {
-        type: 'watcher.run.finished',
-        repo: 'repo',
-        name: 'mention-watcher',
-        runId: 'r1',
-        ok: false,
-        error: 'post failed',
-      }),
-    ].reduce(reduceState, initialDashboardState())
-    const [run] = watcherRunsFor(state, 'repo', 'mention-watcher')
-    expect(run?.startedAt).toBe(1000)
-    expect(run?.actions[0]?.targetId).toBe('123')
-    expect(run?.actions[0]?.prNumber).toBe(45)
-    expect(run?.ok).toBe(false)
-    expect(run?.error).toBe('post failed')
-    expect(run?.log).toHaveLength(3)
-  })
-
-  test('a batched fold closes runs interrupted across and within batches', () => {
-    const start = (seq: number, name: string, runId: string) =>
-      ev(seq, null, seq * 100, { type: 'watcher.run.started', repo: 'repo', name, runId })
-    const finish = (seq: number, name: string, runId: string) =>
-      ev(seq, null, seq * 100, {
-        type: 'watcher.run.finished',
-        repo: 'repo',
-        name,
-        runId,
-        ok: true,
-      })
-    const events = [
-      start(1, 'mention-watcher', 'r1'),
-      start(2, 'pr-conflict-watcher', 'c1'),
-      start(3, 'mention-watcher', 'r2'),
-      start(4, 'mention-watcher', 'r3'),
-      start(5, 'mention-watcher', 'r4'),
-      finish(6, 'mention-watcher', 'r4'),
-    ]
-    const single = events.reduce(reduceState, initialDashboardState())
-    const before = reduceBatch(initialDashboardState(), events.slice(0, 3))
-    const snapshot = structuredClone(before)
-    const batched = reduceBatch(before, events.slice(3))
-    expect(before).toEqual(snapshot)
-    expect(batched).toEqual(single)
-    const runs = watcherRunsFor(batched, 'repo', 'mention-watcher')
-    expect(runs.map((run) => [run.runId, run.error])).toEqual([
-      ['r4', null],
-      ['r3', 'interrupted: the watcher restarted before this run finished'],
-      ['r2', 'interrupted: the watcher restarted before this run finished'],
-      ['r1', 'interrupted: the watcher restarted before this run finished'],
-    ])
-    expect(watcherRunsFor(batched, 'repo', 'pr-conflict-watcher')[0]?.endedAt).toBeNull()
   })
 
   test('a batch leaves the previous state untouched', () => {
@@ -912,22 +827,14 @@ describe('run health', () => {
     expect(health.costUsd).toBe(2)
   })
 
-  test('collects doom-loop and context guard warnings', () => {
+  test('collects context guard warnings', () => {
     const state = [
       ...healthEvents(),
-      ev(6, 'am-1', 1500, {
-        type: 'doom.detected',
-        kind: 'tool_repeat',
-        detail: 'repeated the same command 21 times',
-      }),
       ev(7, 'am-1', 1600, { type: 'run.context', contextTokens: 160_000 }),
       ev(8, 'am-1', 1700, { type: 'context.warn', contextTokens: 160_000, limit: 150_000 }),
     ].reduce(reduceState, initialDashboardState())
     const health = runHealth(state, 'am-1', 1800)
-    expect(health.warnings).toEqual([
-      'doom loop: repeated the same command 21 times',
-      'context warning: 160000/150000 tokens',
-    ])
+    expect(health.warnings).toEqual(['context warning: 160000/150000 tokens'])
     expect(runHealthNearLimit(health)).toBe(true)
   })
 

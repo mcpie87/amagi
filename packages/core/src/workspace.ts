@@ -111,7 +111,6 @@ export class Workspaces {
     if (entry === undefined) return null
     const { config } = loadConfig(entry.path)
     workspace.config.watchers = config.watchers
-    workspace.config.loop.autoRebase = config.loop.autoRebase
     return workspace
   }
 

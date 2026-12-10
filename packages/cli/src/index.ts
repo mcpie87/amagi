@@ -5,7 +5,6 @@ import { addCommand } from './commands/add.ts'
 import { answerCommand } from './commands/answer.ts'
 import { askCommand } from './commands/ask.ts'
 import { attachCommand } from './commands/attach.ts'
-import { checkPrsCommand } from './commands/check-prs.ts'
 import { cleanCommand } from './commands/clean.ts'
 import { configCommand } from './commands/config.ts'
 import { continueCommand } from './commands/continue.ts'
@@ -15,7 +14,6 @@ import { newCommand } from './commands/new.ts'
 import { nodeCommand } from './commands/node.ts'
 import { removeCommand } from './commands/remove.ts'
 import { reposCommand } from './commands/repos.ts'
-import { respondToMentionsCommand } from './commands/respond-to-mentions.ts'
 import { reviewCommand } from './commands/review.ts'
 import { runCommand } from './commands/run.ts'
 import { serveCommand } from './commands/serve.ts'
@@ -49,9 +47,7 @@ const main = defineCommand({
     remove: removeCommand,
     node: nodeCommand,
     review: reviewCommand,
-    'check-prs': checkPrsCommand,
     'mergeable-prs': mergeablePrsCommand,
-    'respond-to-mentions': respondToMentionsCommand,
   },
 })
 

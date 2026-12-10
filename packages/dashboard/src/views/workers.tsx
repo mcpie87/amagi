@@ -17,7 +17,7 @@ import { Link } from '@tanstack/react-router'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { apiBase } from '../api.ts'
 import { Badge, PILL } from '../badges.tsx'
-import { fmtElapsed, fmtLastRun } from '../format.ts'
+import { fmtElapsed } from '../format.ts'
 import { pollOk, usePoll } from '../hub-client.ts'
 import {
   type RepoInfo,
@@ -26,7 +26,6 @@ import {
   useRepoState,
   useRunner,
 } from '../store.tsx'
-import { WatcherDetailDialog } from './watcher-detail-dialog.tsx'
 
 /** The tail of one task's ring buffer, live from the rAF-batched log store. */
 function LastLogLine({ repo, taskId, attempt }: { repo: string; taskId: string; attempt: number }) {
@@ -194,7 +193,6 @@ function RepositoryWorkersPanel({
   const poll = usePoll(showRepo ? `${apiBase}/api/repos/${selected}/runner` : null, 4000)
   const status = showRepo ? (pollOk(poll) ? (poll.body as RunnerStatus) : null) : selectedStatus
   const [now, setNow] = useState(() => Date.now())
-  const [watcherOpen, setWatcherOpen] = useState<string | null>(null)
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
@@ -283,41 +281,6 @@ function RepositoryWorkersPanel({
           </div>
         )}
       </div>
-      {status.workers !== undefined && status.workers.length > 0 && (
-        <div className="mt-2 space-y-2">
-          {status.workers.map((w) => (
-            <button
-              key={`${w.repo}/${w.name}`}
-              type="button"
-              onClick={() => setWatcherOpen(`${w.repo}/${w.name}`)}
-              title="open watcher detail"
-              className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-surface/60 px-4 py-2 text-left text-xs text-fg-muted hover:bg-raised"
-            >
-              <span className={`${PILL} bg-teal-soft text-teal-ink ring-teal-edge`}>{w.name}</span>
-              <span className="font-medium text-fg">{w.repo}</span>
-              <span>last run: {fmtLastRun(w.lastRunAt)}</span>
-              {w.error === null ? (
-                w.detail !== null && w.detail !== undefined ? (
-                  <span>{w.detail}</span>
-                ) : (
-                  <span>{w.counters.map((c) => `${c.label} ${c.value}`).join(' · ')}</span>
-                )
-              ) : (
-                <span className="text-red-ink">error: {w.error}</span>
-              )}
-              <span className="ml-auto text-fg-faint">details ›</span>
-            </button>
-          ))}
-        </div>
-      )}
-      {status.workers !== undefined && (
-        <WatcherDetailDialog
-          selected={watcherOpen}
-          workers={status.workers}
-          state={state}
-          onClose={() => setWatcherOpen(null)}
-        />
-      )}
     </section>
   )
 }

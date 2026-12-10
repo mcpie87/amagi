@@ -1,8 +1,8 @@
 /**
  * The config keys the dashboard edits through the generic settings route, with
- * where each one is written. Keys with their own routes (autoRebase,
+ * where each one is written. Keys with their own routes (
  * notify ntfy/desktopFailureAlerts, review enabled/maxRounds,
- * forge kind/remote, epicClose, workers, seats, profiles, watcher harnesses) are
+ * forge kind/remote, epicClose, workers, seats, profiles) are
  * not listed here.
  */
 
@@ -28,24 +28,13 @@ export const EDITABLE_SETTINGS = [
   { path: 'services.stop', layer: 'repo' },
   { path: 'services.ports', layer: 'repo' },
   { path: 'tracker.kind', layer: 'repo', idleOnly: true, restart: true },
-  { path: 'forge.agentHandle', layer: 'repo' },
   { path: 'review.harness', layer: 'repo' },
   { path: 'review.threshold', layer: 'repo' },
   { path: 'review.finalPass', layer: 'repo' },
   { path: 'review.maxTokens', layer: 'repo' },
   { path: 'review.lenses', layer: 'repo' },
-  { path: 'loop.mentionWatchIntervalSec', layer: 'repo', restart: true },
-  { path: 'loop.prCheckIntervalSec', layer: 'repo', restart: true },
-  { path: 'loop.stallWatchIntervalSec', layer: 'repo', restart: true },
   { path: 'loop.epicCloseIntervalSec', layer: 'repo', restart: true },
   { path: 'loop.beadsGcIntervalSec', layer: 'repo', restart: true },
-  { path: 'loop.conflictMaxIterations', layer: 'repo' },
-  { path: 'loop.mergeTreeCheck', layer: 'repo' },
-  { path: 'loop.stallTimeoutSec', layer: 'repo' },
-  { path: 'loop.doomEnabled', layer: 'repo' },
-  { path: 'loop.doomToolWindowSec', layer: 'repo' },
-  { path: 'loop.doomToolRepeat', layer: 'repo' },
-  { path: 'loop.doomDiffWindowSec', layer: 'repo' },
   { path: 'loop.questionTimeoutSec', layer: 'repo' },
   { path: 'loop.questionParkTimeoutSec', layer: 'repo' },
   { path: 'loop.maxRetries', layer: 'repo' },
@@ -58,7 +47,6 @@ export const EDITABLE_SETTINGS = [
   { path: 'loop.maxRunMinutes', layer: 'repo' },
   { path: 'loop.maxCostUsd', layer: 'repo' },
   { path: 'notify.desktop', layer: 'repo' },
-  { path: 'watchers.mention.allowedAuthors', layer: 'global' },
   { path: 'watchers.beadsGc.enabled', layer: 'global' },
   { path: 'difficulty.enabled', layer: 'global' },
   { path: 'difficulty.levels', layer: 'global' },

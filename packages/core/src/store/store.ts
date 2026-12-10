@@ -13,10 +13,8 @@ import {
   emptyProjection,
   type ProjectedQuestion,
   type ProjectedTask,
-  type ProjectedWatcherRun,
   type Projection,
   project,
-  projectAll,
 } from '../project.ts'
 
 export { InvalidTransitionError } from '../project.ts'
@@ -391,8 +389,7 @@ export class Store {
    * dashboard keeps only in its log buffers, leaving usage and task chat,
    * which it folds into state.
    * Those lines are most of a long-lived store's bytes; `agentLog` serves them
-   * per task instead. `withoutWatcherRuns` likewise drops watcher history,
-   * which `watcherRuns` pages per watcher.
+   * per task instead.
    */
   events(
     opts: {
@@ -400,20 +397,15 @@ export class Store {
       sinceSeq?: number
       limit?: number
       withoutAgentLog?: boolean
-      withoutWatcherRuns?: boolean
     } = {},
   ): StoredEvent[] {
     const since = opts.sinceSeq ?? 0
     const limit = opts.limit ?? 500
-    const logFilter =
-      (opts.withoutAgentLog
-        ? ` and type != 'checks.output'
+    const logFilter = opts.withoutAgentLog
+      ? ` and type != 'checks.output'
           and (type != 'agent.stream' or json_extract(body, '$.event.kind') = 'usage'
           or (task_id is not null and json_extract(body, '$.role') = 'chat'))`
-        : '') +
-      (opts.withoutWatcherRuns
-        ? ` and type not in ('watcher.run.started', 'watcher.action', 'watcher.run.finished')`
-        : '')
+      : ''
     const rows = (
       opts.taskId
         ? this.db
@@ -513,56 +505,6 @@ export class Store {
       taskId: r.task_id,
       ...(JSON.parse(r.body) as EventBody),
     }))
-  }
-
-  /** Durable watcher history, newest runs first. Pages are cut on run boundaries. */
-  watcherRuns(opts: {
-    repo: string
-    name: string
-    limit: number
-    beforeSeq?: number
-  }): ProjectedWatcherRun[] {
-    const beforeSeq = opts.beforeSeq ?? Number.MAX_SAFE_INTEGER
-    // A watcher's ticks are sequential, so the page's runs and their events
-    // begin at its oldest run start. On a later page the start that marks the
-    // newest run interrupted sits at beforeSeq, outside the window, so such a
-    // run reads as still open.
-    const starts = this.db
-      .query(
-        `select seq from events where type = 'watcher.run.started'
-         and json_extract(body, '$.repo') = ? and json_extract(body, '$.name') = ?
-         and seq < ? order by seq desc limit ?`,
-      )
-      .all(opts.repo, opts.name, beforeSeq, opts.limit) as { seq: number }[]
-    const fromSeq = starts.at(-1)?.seq
-    if (fromSeq === undefined) return []
-    const rows = this.db
-      .query(
-        `select * from events where type in ('watcher.run.started', 'watcher.action', 'watcher.run.finished')
-         and json_extract(body, '$.repo') = ? and json_extract(body, '$.name') = ?
-         and seq >= ? and seq < ? order by seq`,
-      )
-      .all(opts.repo, opts.name, fromSeq, beforeSeq) as {
-      seq: number
-      ts: number
-      task_id: string | null
-      body: string
-    }[]
-    const projection = projectAll(
-      emptyProjection(),
-      rows.map(
-        (row) =>
-          ({
-            seq: row.seq,
-            ts: row.ts,
-            taskId: row.task_id,
-            ...(JSON.parse(row.body) as EventBody),
-          }) as StoredEvent,
-      ),
-    )
-    return Object.values(projection.watcherRuns)
-      .sort((a, b) => b.startSeq - a.startSeq)
-      .slice(0, opts.limit)
   }
 
   question(id: string): ProjectedQuestion | null {

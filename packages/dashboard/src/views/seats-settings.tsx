@@ -169,8 +169,8 @@ export function ProcessCapSettings() {
     <div className={`mt-6 ${card}`}>
       <h2 className="mb-2 text-sm text-fg-muted">Harness process cap</h2>
       <p className="mb-3 text-sm text-fg-faint">
-        Most agent processes running at once on this host: workers, watchers and chats. A launch
-        past the cap waits for one to exit. Chats wait only on this cap, never on seats.
+        Most agent processes running at once on this host: workers and chats. A launch past the cap
+        waits for one to exit. Chats wait only on this cap, never on seats.
       </p>
       <div className="flex items-center gap-2">
         <input

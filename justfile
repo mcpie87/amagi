@@ -82,14 +82,6 @@ run $task $harness $model $workflow $effort='':
     if [ -n "$effort" ]; then set -- "$@" --effort "$effort"; fi; \
     exec bun run packages/cli/src/index.ts run "$@"
 
-# Reply to mentions directed at the bot
-respond-to-mentions:
-    bun run packages/cli/src/index.ts respond-to-mentions
-
-# Check PRs the bot is involved in
-check-prs:
-    bun run packages/cli/src/index.ts check-prs
-
 # List open PRs that are currently mergeable, for the configured forge
 mergeable-prs:
     bun run packages/cli/src/index.ts mergeable-prs

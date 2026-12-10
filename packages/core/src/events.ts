@@ -6,14 +6,6 @@ export const MERGE_STATUSES = ['mergeable', 'conflicted', 'unknown'] as const
 export const MergeStatus = z.enum(MERGE_STATUSES)
 export type MergeStatus = z.infer<typeof MergeStatus>
 
-/**
- * Every mention kind, in the order the responder runs their handlers. The
- * classifier vocabulary (MENTION_KINDS in prompt.ts) is built from this list.
- */
-export const MENTION_KIND_NAMES = ['explain', 'fix-pr', 'add-a-task', 'flag', 'ambiguous'] as const
-export const MentionKind = z.enum(MENTION_KIND_NAMES)
-export type MentionKind = z.infer<typeof MentionKind>
-
 export const TASK_STATES = [
   'queued',
   'claimed',
@@ -240,7 +232,11 @@ export const NodeGitVerb = z.enum(['merge-base', 'commit'])
 export type NodeGitVerb = z.infer<typeof NodeGitVerb>
 
 export const EventBody = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('task.created'), title: z.string() }),
+  z.object({
+    type: z.literal('task.created'),
+    title: z.string(),
+    executionNode: ExecutionNode.optional(),
+  }),
   z.object({
     type: z.literal('task.claimed'),
     title: z.string(),
@@ -268,12 +264,6 @@ export const EventBody = z.discriminatedUnion('type', [
   z.object({ type: z.literal('task.reclaimed'), reason: z.string().optional() }),
   /** Operator reset: the task starts a fresh attempt; earlier events stay as history. */
   z.object({ type: z.literal('task.reset'), reason: z.string().optional() }),
-  z.object({
-    type: z.literal('doom.detected'),
-    /** Which heuristic tripped: repeated tool calls, identical check failures, static diff. */
-    kind: z.enum(['tool_repeat', 'check_repeat', 'diff_static']),
-    detail: z.string(),
-  }),
   z.object({
     type: z.literal('worktree.created'),
     path: z.string(),
@@ -307,6 +297,8 @@ export const EventBody = z.discriminatedUnion('type', [
       effort: z.string().nullable(),
       /** Name of the fleet worker whose runner spawned the agent; unset for ad-hoc runs. */
       worker: z.string().optional(),
+      /** Execution profile the agent ran on; unset when it ran on the repository harness. */
+      profile: z.string().optional(),
       cwd: z.string().optional(),
       workspace: z.object({ nodeId: z.string(), id: z.string() }).optional(),
       resumed: z.boolean(),
@@ -563,46 +555,6 @@ export const EventBody = z.discriminatedUnion('type', [
     detail: z.string(),
   }),
   z.object({ type: z.literal('notify.idle'), title: z.string(), body: z.string() }),
-  z.object({
-    type: z.literal('watcher.run.started'),
-    repo: z.string(),
-    name: z.string(),
-    runId: z.string(),
-  }),
-  z.object({
-    type: z.literal('watcher.action'),
-    repo: z.string(),
-    name: z.string(),
-    runId: z.string(),
-    targetType: z.enum(['pr', 'mention', 'task']),
-    targetId: z.string(),
-    prNumber: z.number().int().optional(),
-    url: z.string().optional(),
-    result: z.string(),
-    level: z.enum(['info', 'error']).default('info'),
-  }),
-  z.object({
-    type: z.literal('watcher.run.finished'),
-    repo: z.string(),
-    name: z.string(),
-    runId: z.string(),
-    ok: z.boolean(),
-    error: z.string().nullable().optional(),
-  }),
-  z.object({
-    type: z.literal('mention.classified'),
-    /**
-     * Every response path the classifier chose, in handler order. Events stored
-     * before multi-kind routing carry a single `kind`; view.ts folds it in.
-     */
-    kinds: z.array(MentionKind),
-    /** The raw classifier reply; when the parse is wrong this is all that explains why. */
-    reply: z.string(),
-    /** The PR the mention was on. */
-    prNumber: z.number().int(),
-    /** The comment id of the mention. */
-    mentionId: z.string(),
-  }),
   z.object({
     type: z.literal('triage.decision'),
     action: TriageAction,

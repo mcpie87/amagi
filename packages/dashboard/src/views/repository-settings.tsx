@@ -1309,13 +1309,9 @@ export function RepositorySettingsCard({
         'Automation',
         <>
           <p className="text-sm text-fg-muted">
-            Manage seats and watchers in{' '}
-            <Link to="/settings" search={{ repo: repo.key, tab: 'workers' }} className="underline">
-              Workers
-            </Link>{' '}
-            and execution settings in{' '}
-            <Link to="/settings" search={{ repo: repo.key, tab: 'profiles' }} className="underline">
-              Profiles
+            Manage shared presets in{' '}
+            <Link to="/worker-profiles" className="underline">
+              Worker profiles
             </Link>
             .
           </p>
@@ -1338,13 +1334,7 @@ export function RepositorySettingsCard({
           </summary>
           <ConfigSettings
             repo={repo.key}
-            groups={[
-              'Run limits',
-              'Watcher intervals',
-              'Stall and doom-loop guard',
-              'Questions and retries',
-              'Context budget',
-            ]}
+            groups={['Run limits', 'Watcher intervals', 'Questions and retries', 'Context budget']}
             onChanged={changed}
           />
         </details>,

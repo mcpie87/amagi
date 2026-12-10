@@ -9,11 +9,23 @@ import {
   loadLiveRuns,
   pidAlive,
   type Store,
+  type TaskState,
   type Tracker,
   type UnfinishedAgent,
   unfinishedAgent,
 } from '@amagi/core'
-import { STALLED_STATES } from './stall-watcher.ts'
+
+const STALLED_STATES: readonly TaskState[] = [
+  'claimed',
+  'worktree_ready',
+  'implementing',
+  'reviewing',
+  'fixing',
+  'awaiting_answer',
+  'checks',
+  'retrying',
+  'committed',
+]
 
 export type OrphanRecoveryOptions = {
   /** How often a surviving agent is checked for exit. */

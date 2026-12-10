@@ -33,11 +33,10 @@ type Group =
   | 'Review'
   | 'Run limits'
   | 'Watcher intervals'
-  | 'Stall and doom-loop guard'
   | 'Questions and retries'
   | 'Context budget'
   | 'Notifications'
-  | 'Mentions and difficulty (all repositories)'
+  | 'Maintenance and difficulty (all repositories)'
   | 'Harnesses (all repositories)'
 
 type Field = { group: Group; label: string; help?: string } & (
@@ -47,7 +46,7 @@ type Field = { group: Group; label: string; help?: string } & (
   | { kind: 'harnesses' | 'contextOverrides' }
 )
 
-const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp'] as const
+const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp', 'agy'] as const
 
 const FIELDS: Record<EditableSettingPath, Field> = {
   'repo.baseBranch': { group: 'Repository', label: 'Base branch', kind: 'text' },
@@ -88,12 +87,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     kind: 'select',
     options: ['beads', 'github', 'forgejo'],
   },
-  'forge.agentHandle': {
-    group: 'Repository',
-    label: 'Agent handle',
-    help: 'Forge user (without @) whose mentions trigger responses.',
-    kind: 'text',
-  },
   'loop.maxRunMinutes': {
     group: 'Run limits',
     label: 'Max run minutes (0 = unbounded)',
@@ -103,17 +96,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     group: 'Run limits',
     label: 'Max cost per task, USD (0 = unbounded)',
     kind: 'number',
-  },
-  'loop.conflictMaxIterations': {
-    group: 'Run limits',
-    label: 'Conflict resolutions per PR',
-    kind: 'int',
-  },
-  'loop.mergeTreeCheck': {
-    group: 'Run limits',
-    label: 'Merge-tree audit',
-    help: 'Logs local merge-tree verdicts next to the forge’s; changes no behaviour.',
-    kind: 'bool',
   },
   'review.harness': {
     group: 'Review',
@@ -131,21 +113,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
   'review.finalPass': { group: 'Review', label: 'Final clean pass', kind: 'bool' },
   'review.maxTokens': { group: 'Review', label: 'Review token budget', kind: 'int' },
   'review.lenses': { group: 'Review', label: 'Review lenses', kind: 'list' },
-  'loop.mentionWatchIntervalSec': {
-    group: 'Watcher intervals',
-    label: 'Mention watcher, seconds',
-    kind: 'int',
-  },
-  'loop.prCheckIntervalSec': {
-    group: 'Watcher intervals',
-    label: 'PR conflict watcher, seconds',
-    kind: 'int',
-  },
-  'loop.stallWatchIntervalSec': {
-    group: 'Watcher intervals',
-    label: 'Stall watcher, seconds',
-    kind: 'int',
-  },
   'loop.epicCloseIntervalSec': {
     group: 'Watcher intervals',
     label: 'Epic close, seconds',
@@ -154,31 +121,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
   'loop.beadsGcIntervalSec': {
     group: 'Watcher intervals',
     label: 'Beads garbage collection, seconds',
-    kind: 'int',
-  },
-  'loop.stallTimeoutSec': {
-    group: 'Stall and doom-loop guard',
-    label: 'Stall timeout, seconds',
-    kind: 'int',
-  },
-  'loop.doomEnabled': {
-    group: 'Stall and doom-loop guard',
-    label: 'Doom-loop guard',
-    kind: 'bool',
-  },
-  'loop.doomToolWindowSec': {
-    group: 'Stall and doom-loop guard',
-    label: 'Repeated tool window, seconds',
-    kind: 'int',
-  },
-  'loop.doomToolRepeat': {
-    group: 'Stall and doom-loop guard',
-    label: 'Repeated tool calls that trip it',
-    kind: 'int',
-  },
-  'loop.doomDiffWindowSec': {
-    group: 'Stall and doom-loop guard',
-    label: 'Unchanged diff window, seconds',
     kind: 'int',
   },
   'loop.questionTimeoutSec': {
@@ -207,24 +149,18 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     kind: 'contextOverrides',
   },
   'notify.desktop': { group: 'Notifications', label: 'Desktop notifications', kind: 'bool' },
-  'watchers.mention.allowedAuthors': {
-    group: 'Mentions and difficulty (all repositories)',
-    label: 'Mention authors allowed to trigger agents',
-    help: 'Empty lets nobody trigger the mention watcher.',
-    kind: 'list',
-  },
   'watchers.beadsGc.enabled': {
-    group: 'Mentions and difficulty (all repositories)',
+    group: 'Maintenance and difficulty (all repositories)',
     label: 'Beads garbage collection',
     kind: 'bool',
   },
   'difficulty.enabled': {
-    group: 'Mentions and difficulty (all repositories)',
+    group: 'Maintenance and difficulty (all repositories)',
     label: 'Difficulty triage',
     kind: 'bool',
   },
   'difficulty.levels': {
-    group: 'Mentions and difficulty (all repositories)',
+    group: 'Maintenance and difficulty (all repositories)',
     label: 'Difficulty levels',
     kind: 'list',
   },

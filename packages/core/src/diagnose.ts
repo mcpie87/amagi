@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import { type Config, loadConfig, watcherHarnessConfig } from './config.ts'
+import { type Config, loadConfig } from './config.ts'
 import { forgeJson, resolveForge } from './drivers/forge-api.ts'
 import { forgeHostname, gitRemoteUrls, remoteHostname } from './drivers/forge-cred.ts'
 import { makePrDriver } from './drivers/pr.ts'
@@ -72,15 +72,7 @@ async function forgeAuthCheck(
 
 /** Manual launches validate their selected binary. The repository inventory is advisory. */
 function harnessChecks(config: Config): Diagnostic[] {
-  const uses = [
-    { user: 'harness.implement', harness: config.harness.implement },
-    ...(['mention', 'prConflict'] as const)
-      .filter((watcher) => config.watchers[watcher].enabled)
-      .map((watcher) => ({
-        user: `${watcher} watcher`,
-        harness: watcherHarnessConfig(config, watcher),
-      })),
-  ]
+  const uses = [{ user: 'harness.implement', harness: config.harness.implement }]
 
   const byBin = new Map<string, string[]>()
   for (const { user, harness } of uses) {

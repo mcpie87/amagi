@@ -11,7 +11,6 @@ import {
   emptyProjection,
   type ProjectedQuestion,
   type ProjectedTask,
-  type ProjectedWatcherRun,
   type Projection,
   project,
   projectAll,
@@ -41,18 +40,15 @@ export const initialDashboardState = (): DashboardState => ({
 
 /**
  * What a compact replay carries for this event, or null when it leaves it out:
- * agent log lines other than usage and task chat, and running check output
- * (log views backfill both per task), watcher history (paged per watcher) and transient notices. Check
+ * agent log lines other than usage and task chat, running check output
+ * (log views backfill both per task), and transient notices. Check
  * output is emptied; the task page fetches its run's output by seq. The
- * store's `withoutAgentLog`/`withoutWatcherRuns` SQL filter must agree.
+ * store's `withoutAgentLog` SQL filter must agree.
  */
 export function compactReplayEvent(event: StoredEvent): StoredEvent | null {
   switch (event.type) {
     case 'notify.idle':
     case 'notify.failed':
-    case 'watcher.run.started':
-    case 'watcher.action':
-    case 'watcher.run.finished':
     case 'checks.output':
       return null
     case 'agent.stream':
@@ -66,13 +62,6 @@ export function compactReplayEvent(event: StoredEvent): StoredEvent | null {
   }
 }
 
-/** A mention.classified event stored before multi-kind routing, with its one `kind`, as a `kinds` list. */
-function withMentionKinds(event: StoredEvent): StoredEvent {
-  if (event.type !== 'mention.classified' || 'kinds' in event) return event
-  const { kind, ...rest } = event as StoredEvent & { kind: string }
-  return { ...rest, kinds: [kind] } as StoredEvent
-}
-
 /**
  * Folds a batch of events in one pass: the log and each touched task's slice
  * are copied once per batch rather than once per event, which keeps a full
@@ -81,11 +70,10 @@ function withMentionKinds(event: StoredEvent): StoredEvent {
 export function reduceBatch(state: DashboardState, stored: readonly StoredEvent[]): DashboardState {
   const last = stored.at(-1)
   if (last === undefined) return state
-  const batch = stored.map(withMentionKinds)
-  const projection = projectAll(state, batch)
+  const projection = projectAll(state, stored)
   const byTask = { ...state.byTask }
   const grown = new Set<string>()
-  for (const event of batch) {
+  for (const event of stored) {
     if (event.taskId === null) continue
     if (!grown.has(event.taskId)) {
       byTask[event.taskId] = [...(byTask[event.taskId] ?? [])]
@@ -96,8 +84,7 @@ export function reduceBatch(state: DashboardState, stored: readonly StoredEvent[
   return {
     tasks: projection.tasks,
     questions: projection.questions,
-    watcherRuns: projection.watcherRuns,
-    events: state.events.concat(batch),
+    events: state.events.concat(stored),
     byTask,
     latestSeq: last.seq,
   }
@@ -214,19 +201,6 @@ export function openQuestionsFor(state: DashboardState, taskId: string): Project
   return Object.values(state.questions)
     .filter((q) => q.taskId === taskId && q.resolvedAt === null)
     .sort((a, b) => a.askedAt - b.askedAt)
-}
-
-/** Completed and in-flight watcher runs, newest first. */
-export function watcherRunsFor(
-  state: DashboardState,
-  repo: string,
-  name: string,
-  limit = Number.MAX_SAFE_INTEGER,
-): ProjectedWatcherRun[] {
-  return Object.values(state.watcherRuns)
-    .filter((run) => run.repo === repo && run.name === name)
-    .sort((a, b) => b.startSeq - a.startSeq)
-    .slice(0, limit)
 }
 
 export function currentAgentFor(
@@ -539,9 +513,6 @@ export function runHealth(state: DashboardState, taskId: string, now = Date.now(
           costUsd += event.event.costUsd
           costSeen = true
         }
-        break
-      case 'doom.detected':
-        warnings.push(`doom loop: ${event.detail}`)
         break
       case 'context.warn':
         warnings.push(`context warning: ${event.contextTokens}/${event.limit} tokens`)

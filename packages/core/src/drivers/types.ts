@@ -165,8 +165,6 @@ export type AgentStartOptions = {
   seatMaxWaitMs?: number | null
   /** Queue priority for this harness launch. Defaults to high. */
   seatPriority?: SeatRequestPriority
-  /** Identifies watcher agents while they hold a shared credential seat. */
-  seatActivity?: { repo: string; watcher: string }
 }
 
 export type AgentUsage = {
