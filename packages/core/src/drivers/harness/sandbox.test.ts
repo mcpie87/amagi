@@ -662,7 +662,11 @@ test.skipIf(process.platform !== 'linux' || Bun.which('bwrap') === null)(
           [${JSON.stringify(helper)}, 'get'],
         ]) {
           try {
-            const result = Bun.spawnSync(args, { stdin: input, stderr: 'pipe' });
+            const result = Bun.spawnSync(args, {
+              stdin: input,
+              stderr: 'pipe',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            });
             if (result.stdout.toString().includes('synthetic-secret')) process.exit(1);
             if (result.exitCode === 0) process.exit(2);
           } catch (error) {

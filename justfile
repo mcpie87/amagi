@@ -34,7 +34,7 @@ build:
 # gitignored build output, not checked-in source.
 # Run the tests (builds dashboard dist first)
 test: build-dashboard
-    bun test --parallel=8
+    bun run scripts/run-tests.ts --parallel=8
 
 # Run dashboard browser tests against the isolated fixture
 test-e2e:
