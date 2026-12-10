@@ -7,7 +7,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { expandWorkers, loadGlobalConfig, Workspaces } from '@amagi/core'
+import { loadGlobalConfig, Workspaces } from '@amagi/core'
 import { loadNodeConfig } from '@amagi/core/node-config'
 import { makeNodeExecutor } from '@amagi/core/node-executor'
 import { NodeRegistry } from '@amagi/core/node-registry'
@@ -30,8 +30,8 @@ const registerCommand = defineCommand({
       throw new Error(`Unknown repository: ${repo}`)
     }
     const config = loadGlobalConfig()
-    if (!expandWorkers(config.worker, config.seats).some((entry) => entry.id === worker)) {
-      throw new Error(`Unknown global worker: ${worker}`)
+    if (!config.profiles.some((entry) => entry.profile_name === worker)) {
+      throw new Error(`Unknown profile: ${worker}`)
     }
 
     const registry = new NodeRegistry()
@@ -78,16 +78,19 @@ const revokeCommand = defineCommand({
 const startCommand = defineCommand({
   meta: { name: 'start', description: 'Run the Linux node service in the foreground' },
   args: {
-    config: { type: 'string', description: 'Node-local TOML configuration', required: true },
+    config: { type: 'string', description: 'Node-local YAML configuration', required: true },
   },
   async run({ args }) {
     const config = loadNodeConfig(args.config)
+    console.log(`Starting node ${config.id} -> ${config.controller}`)
     const shutdown = new AbortController()
     const stop = () => shutdown.abort()
     process.on('SIGINT', stop)
     process.on('SIGTERM', stop)
     try {
-      await runNodeService(config, makeNodeExecutor(config), shutdown.signal)
+      await runNodeService(config, makeNodeExecutor(config), shutdown.signal, (message) =>
+        console.log(message),
+      )
     } finally {
       process.off('SIGINT', stop)
       process.off('SIGTERM', stop)

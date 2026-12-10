@@ -2,12 +2,12 @@ import { Database } from 'bun:sqlite'
 import { closeSync, constants, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from 'node:http'
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
-import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { z } from 'zod'
 import type { AgentEvent } from './events.ts'
 import { type NodeConfig, readNodeToken } from './node-config.ts'
+import { sampleNodeHealth } from './node-health-linux.ts'
 import {
   NODE_MAX_POLL_MS,
   NODE_PROTOCOL_VERSION,
@@ -128,18 +128,15 @@ type Post = (
 
 function controllerClient(config: NodeConfig, token: string) {
   const origin = URL.parse(config.controller)
-  if (!origin || origin.origin !== config.controller || !nodeId.safeParse(config.id).success) {
+  if (
+    !origin ||
+    (origin.protocol !== 'http:' && origin.protocol !== 'https:') ||
+    origin.origin !== config.controller ||
+    !nodeId.safeParse(config.id).success
+  ) {
     throw new NodeFailure('Invalid node controller origin or node ID')
   }
   const secure = origin.protocol === 'https:'
-  const host = origin.hostname
-  if (
-    !secure &&
-    (origin.protocol !== 'http:' ||
-      !(host === '[::1]' || (host.startsWith('127.') && isIPv4(host))))
-  ) {
-    throw new NodeFailure('Node controller requires secure transport')
-  }
   const agent = secure
     ? new HttpsAgent({ keepAlive: true, rejectUnauthorized: true })
     : new HttpAgent({ keepAlive: true })
@@ -177,7 +174,8 @@ function controllerClient(config: NodeConfig, token: string) {
         if (status >= 300 && status < 400)
           throw new NodeFailure('Node controller redirects are not allowed')
         if (leaseScoped && (status === 404 || status === 409)) throw new LeaseConflict()
-        if (status === 408 || status === 429 || status >= 500) throw new Disconnected()
+        if (status === 408 || status === 429 || status >= 500)
+          throw new Disconnected(`HTTP ${status}`)
         throw new NodeFailure(`Node controller rejected ${endpoint} (HTTP ${status})`)
       }
       const chunks: Buffer[] = []
@@ -199,7 +197,7 @@ function controllerClient(config: NodeConfig, token: string) {
     } catch (error) {
       if (error instanceof NodeFailure || error instanceof LeaseConflict) throw error
       signal.throwIfAborted()
-      throw new Disconnected()
+      throw new Disconnected(error instanceof Error ? error.message : undefined)
     }
   }
   return { post, close: () => agent.destroy() }
@@ -448,11 +446,13 @@ export async function runNodeService(
   config: NodeConfig,
   executor: NodeExecutor,
   shutdown: AbortSignal,
+  log?: (message: string) => void,
 ): Promise<void> {
   if (process.platform !== 'linux') throw new NodeFailure('Node service requires Linux')
   const token = readNodeToken(config.tokenFile)
   const client = controllerClient(config, token)
   const state = openNodeState(config)
+  const sampleHealth = sampleNodeHealth(config.stateDir)
   const abort = new AbortController()
   const signal = AbortSignal.any([abort.signal, shutdown])
   const active = new Map<string, { finished: Promise<void>; cancel: AbortController }>()
@@ -460,6 +460,7 @@ export async function runNodeService(
   let helloInFlight: Promise<void> | undefined
   let advertised: z.infer<typeof nodeHello> | undefined
   let nextHello = 0
+  let loggedDisconnect = false
   const stopped = new Set(
     state.journal
       .query<{ id: string }, []>('select id from node_leases')
@@ -486,6 +487,7 @@ export async function runNodeService(
       ...capabilities,
       version: NODE_PROTOCOL_VERSION,
       slots: config.slots,
+      health: sampleHealth(),
     })
     if (!checked.success) throw new NodeFailure('Invalid local node capabilities')
     const response = await client.post('hello', checked.data, signal)
@@ -493,8 +495,30 @@ export async function runNodeService(
     if (!parsed.success || parsed.data.version !== NODE_PROTOCOL_VERSION) {
       throw new NodeFailure('Incompatible node controller hello')
     }
+    const wasConnected = advertised !== undefined
     advertised = parsed.data
     nextHello = performance.now() + HELLO_REFRESH_MS
+    if (!wasConnected && log !== undefined) {
+      loggedDisconnect = false
+      const readyWorkers = capabilities.workers.filter((worker) => worker.ready).length
+      const missingRepos = Object.keys(config.repos).filter(
+        (repo) => !capabilities.repos.includes(repo),
+      )
+      const parts = [
+        `Connected node ${config.id} to ${config.controller}`,
+        `${capabilities.repos.length}/${Object.keys(config.repos).length} repos`,
+        `${readyWorkers}/${capabilities.workers.length} workers ready`,
+      ]
+      log(parts.join(' | '))
+      if (missingRepos.length > 0) {
+        log(`Missing bare Git mirror for: ${missingRepos.join(', ')}`)
+      }
+      for (const worker of capabilities.workers) {
+        if (!worker.ready) {
+          log(`Worker not ready: ${worker.id}${worker.reason ? ` (${worker.reason})` : ''}`)
+        }
+      }
+    }
   }
 
   function hello() {
@@ -530,8 +554,8 @@ export async function runNodeService(
   try {
     try {
       await executor.reconcile()
-    } catch {
-      throw new NodeFailure('Cannot reconcile owned node resources')
+    } catch (error) {
+      throw new NodeFailure('Cannot reconcile owned node resources', { cause: error })
     }
     while (!signal.aborted) {
       try {
@@ -592,12 +616,14 @@ export async function runNodeService(
           }
           record.run(lease.leaseId)
           seen.add(lease.leaseId)
+          log?.(`Lease ${lease.leaseId} started (${lease.repo}, ${lease.workerId})`)
           const cancel = new AbortController()
           const leaseSignal = AbortSignal.any([signal, cancel.signal])
           const finished = runLease(lease, started, executor, client.post, hello, leaseSignal, fail)
             .then((released) => {
               if (released) forget.run(lease.leaseId)
               else stopped.add(lease.leaseId)
+              log?.(`Lease ${lease.leaseId} ${released ? 'finished' : 'stopped'}`)
             })
             .catch(fail)
             .finally(() => active.delete(lease.leaseId))
@@ -610,6 +636,11 @@ export async function runNodeService(
       } catch (error) {
         if (!(error instanceof Disconnected)) throw error
         advertised = undefined
+        if (!loggedDisconnect) {
+          loggedDisconnect = true
+          const detail = error.message ? ` (${error.message})` : ''
+          log?.(`Disconnected from ${config.controller}${detail}, retrying...`)
+        }
         await delay(RETRY_MS, undefined, { signal })
       }
     }

@@ -254,10 +254,13 @@ export async function publishNodePullRequest({
       beforeWrite: assertLive,
       gitExec: exec,
     })
+    assertLive()
     if (created.number > 0 && created.url !== '') return created
-    throw new Error('Forge did not confirm the merge request')
+    throw new Error('Forge did not confirm the pull request')
   } catch (error) {
+    assertLive()
     const reconciled = await lookup().catch(() => null)
+    assertLive()
     if (reconciled) return reconciled
     throw error
   }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import type { Config } from '../config.ts'
 import type { MergeStatus } from '../events.ts'
@@ -216,6 +217,84 @@ function cachedPrEndpoint(kind: ForgeEndpoint['kind'], remote: string, exec: Exe
     }))
 }
 
+const PUBLICATION_MARKER = '<!-- amagi-node-publication:'
+
+function publicationMarker(ownerRepo: string, branch: string, base: string, head: string): string {
+  const key = JSON.stringify([ownerRepo.toLowerCase(), branch, base, head])
+  return `${PUBLICATION_MARKER}${createHash('sha256').update(key).digest('hex')} -->`
+}
+
+async function publicationBody(ownerRepo: string, opts: CreatePrOptions): Promise<string> {
+  const { cwd, branch, base, body, gitExec } = opts
+  if (gitExec === undefined) return body
+  const head = (
+    await execOk(gitExec, ['git', 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], {
+      cwd,
+    })
+  ).trim()
+  // The PR must carry provenance even if label setup or attachment didn't complete.
+  return `${publicationMarker(ownerRepo, branch, base, head)}\n\n${body}`
+}
+
+type PublicationRef = {
+  ref?: string
+  label?: string
+  sha?: string
+  repo?: { id?: number } | null
+  repo_id?: number
+}
+
+function exactPublication(
+  prs: Array<Record<string, unknown>>,
+  kind: 'github' | 'forgejo',
+  ownerRepo: string,
+  branch: string,
+  base: string,
+  head: string,
+): PullRequest | null {
+  const marker = publicationMarker(ownerRepo, branch, base, head)
+  for (const pr of prs) {
+    const source = pr?.head as PublicationRef | null | undefined
+    const target = pr?.base as PublicationRef | null | undefined
+    if (source?.sha !== head || target?.ref !== base) continue
+    // Forgejo's head ref can be refs/pull/<number>/head after source branch deletion.
+    const sourceBranch = kind === 'forgejo' ? source.label : source.ref
+    const sourceRepo = kind === 'forgejo' ? source.repo_id : source.repo?.id
+    const targetRepo = kind === 'forgejo' ? target.repo_id : target.repo?.id
+    if (
+      sourceBranch !== branch ||
+      typeof sourceRepo !== 'number' ||
+      sourceRepo <= 0 ||
+      sourceRepo !== targetRepo
+    ) {
+      continue
+    }
+    const body = typeof pr.body === 'string' ? pr.body : ''
+    // A marked older PR can report a newer SHA if the source branch has been reused.
+    const owned = body.startsWith(PUBLICATION_MARKER)
+      ? body.startsWith(marker)
+      : Array.isArray(pr.labels) && pr.labels.some((label) => label?.name === AMAGI_LABEL)
+    if (!owned) continue
+    const { number, html_url: url } = pr
+    if (typeof number === 'number' && number > 0 && typeof url === 'string' && url !== '') {
+      return { number, url }
+    }
+  }
+  return null
+}
+
+async function ensurePrLabel(
+  endpoint: PrEndpoint,
+  label: string,
+  beforeWrite?: () => void,
+): Promise<void> {
+  beforeWrite?.()
+  // Best effort: the label may already exist or the token may lack label permissions.
+  await endpoint
+    .json('POST', `repos/${endpoint.ownerRepo}/labels`, { name: label, color: 'A0A0A0' })
+    .catch(() => {})
+}
+
 /**
  * GitHub PRs over the REST API. The repository is the owner/repo path of the
  * forge remote; a missing token fails the first call, naming GH_TOKEN.
@@ -287,33 +366,26 @@ function githubPr(exec: Exec, forgeRemote: string): PrDriver {
   }
 
   return {
-    async createPr({ cwd, branch, base, remote, title, body, labels, fastForwardOnly }) {
+    async createPr(opts) {
+      const { cwd, branch, base, title, labels, beforeWrite, gitExec } = opts
       const { ownerRepo } = await forge(cwd)
       const [owner] = ownerRepo.split('/')
-      await pushTaskBranch(
-        exec,
-        { cwd, remote, branch, fastForwardOnly },
-        'github',
-        async (head) => {
-          const open = (
-            await pages(
-              cwd,
-              `repos/${ownerRepo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}`,
-            )
-          )[0]
-          return open === undefined
-            ? null
-            : { number: Number(open.number), url: text(open.html_url) }
-        },
-      )
+      const body = await publicationBody(ownerRepo, opts)
+      await pushTaskBranch(gitExec ?? exec, opts, 'github', async (head) => {
+        const open = (
+          await pages(
+            cwd,
+            `repos/${ownerRepo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}`,
+          )
+        )[0]
+        return open === undefined ? null : { number: Number(open.number), url: text(open.html_url) }
+      })
       for (const label of [...labels, REWORK_LABEL]) {
-        // best effort: a label that exists (422) or a run without write perms is not fatal
-        await api(cwd, 'POST', await repoPath(cwd, 'labels'), {
-          name: label,
-          color: 'A0A0A0',
-        }).catch(() => {})
+        await ensurePrLabel(await forge(cwd), label, beforeWrite)
       }
-      const created = (await api(cwd, 'POST', await repoPath(cwd, 'pulls'), {
+      const endpoint = await forge(cwd)
+      beforeWrite?.()
+      const created = (await endpoint.json('POST', `repos/${endpoint.ownerRepo}/pulls`, {
         title,
         body,
         head: branch,
@@ -321,7 +393,9 @@ function githubPr(exec: Exec, forgeRemote: string): PrDriver {
       })) as Record<string, unknown>
       const number = Number(created.number ?? 0)
       // The pulls create endpoint takes no labels; the issue labels endpoint attaches them.
-      await api(cwd, 'POST', await repoPath(cwd, `issues/${number}/labels`), { labels })
+      const attach = await forge(cwd)
+      beforeWrite?.()
+      await attach.json('POST', `repos/${attach.ownerRepo}/issues/${number}/labels`, { labels })
       return { url: text(created.html_url), number }
     },
     async getPr(cwd, number) {
@@ -340,6 +414,13 @@ function githubPr(exec: Exec, forgeRemote: string): PrDriver {
       const prs: PrInfo[] = []
       for (const pr of listed) prs.push(toPrInfo(await pull(cwd, Number(pr.number))))
       return prs
+    },
+    async findPublishedPr(cwd, branch, base, head) {
+      const { ownerRepo, pages } = await forge(cwd)
+      const [owner] = ownerRepo.split('/')
+      const filters = new URLSearchParams({ state: 'all', head: `${owner}:${branch}`, base })
+      const prs = await pages(`repos/${ownerRepo}/pulls?${filters}`)
+      return exactPublication(prs, 'github', ownerRepo, branch, base, head)
     },
     // GitHub computes mergeability on first read: the answer stays unknown for a
     // moment, so retry briefly until it resolves.
@@ -536,29 +617,19 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
   }
 
   return {
-    async createPr({
-      cwd,
-      branch,
-      base,
-      remote: remoteName,
-      title,
-      body,
-      labels,
-      fastForwardOnly,
-    }) {
+    async createPr(opts) {
+      const { cwd, branch, base, title, labels, beforeWrite, gitExec } = opts
       const r = await forge(cwd)
-      await pushTaskBranch(
-        exec,
-        { cwd, remote: remoteName, branch, fastForwardOnly },
-        'forgejo',
-        async (head) => (await listOpenPrs(cwd)).find((pr) => pr.headRefName === head) ?? null,
-      )
+      const body = await publicationBody(r.ownerRepo, opts)
+      await pushTaskBranch(gitExec ?? exec, opts, 'forgejo', async (head) => {
+        const prs = await pages(cwd, `repos/${r.ownerRepo}/pulls?state=open`)
+        const open = prs.find((pr) => refName(pr?.head) === head)
+        return open === undefined
+          ? null
+          : { number: Number(open.number ?? 0), url: String(open.html_url ?? '') }
+      })
       for (const label of [...labels, REWORK_LABEL]) {
-        // best effort: a label that exists or a run without write perms is not fatal
-        await api(cwd, 'POST', `repos/${(await forge(cwd)).ownerRepo}/labels`, {
-          name: label,
-          color: 'A0A0A0',
-        }).catch(() => {})
+        await ensurePrLabel(await forge(cwd), label, beforeWrite)
       }
       // The create endpoint takes label ids, not names. A label still missing after its
       // best-effort create is skipped.
@@ -567,13 +638,15 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
         const id = await labelId(cwd, r.ownerRepo, label)
         if (id !== null) labelIds.push(id)
       }
-      const created = await api(cwd, 'POST', `repos/${r.ownerRepo}/pulls`, {
+      const endpoint = await forge(cwd)
+      beforeWrite?.()
+      const created = (await endpoint.json('POST', `repos/${endpoint.ownerRepo}/pulls`, {
         head: branch,
         base,
         title,
         body,
         labels: labelIds,
-      })
+      })) as Record<string, unknown>
       return { url: String(created.html_url ?? ''), number: Number(created.number ?? 0) }
     },
     async getPr(cwd, number) {
@@ -587,6 +660,11 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
       return ((pr.labels as Array<{ name?: string }> | undefined) ?? []).map((l) => l.name ?? '')
     },
     listOpenPrs,
+    async findPublishedPr(cwd, branch, base, head) {
+      const { ownerRepo, pages } = await forge(cwd)
+      const prs = await pages(`repos/${ownerRepo}/pulls?state=all`)
+      return exactPublication(prs, 'forgejo', ownerRepo, branch, base, head)
+    },
     async getMergeStatus(cwd, number) {
       const pr = await api(cwd, 'GET', `repos/${(await forge(cwd)).ownerRepo}/pulls/${number}`)
       await fetchBases(cwd, [pr])
@@ -663,11 +741,7 @@ function forgejoPr(exec: Exec, forgeRemote: string): PrDriver {
     },
     async addLabel(cwd, number, label) {
       const r = await forge(cwd)
-      // best effort: a label that exists or a run without write perms is not fatal
-      await api(cwd, 'POST', `repos/${r.ownerRepo}/labels`, {
-        name: label,
-        color: 'A0A0A0',
-      }).catch(() => {})
+      await ensurePrLabel(r, label)
       const id = await labelId(cwd, r.ownerRepo, label)
       if (id === null) return
       await api(cwd, 'POST', `repos/${r.ownerRepo}/issues/${number}/labels`, { labels: [id] })

@@ -148,6 +148,22 @@ export const workspaceCommand = z
     z.strictObject({ kind: z.literal('status') }),
     z.strictObject({ kind: z.literal('snapshot') }),
     z.strictObject({ kind: z.literal('check') }),
+    z.strictObject({
+      kind: z.literal('terminal'),
+      command: z
+        .string()
+        .min(1)
+        .max(16 * 1024),
+      env: z
+        .record(
+          z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+          z
+            .string()
+            .max(8192)
+            .refine((value) => !value.includes('\0')),
+        )
+        .optional(),
+    }),
     z.strictObject({ kind: z.literal('review'), previousSnapshot: nodeCommit.optional() }),
     z.strictObject({ kind: z.literal('replies.prepare'), round, schema: jsonSchema }),
     z.strictObject({ kind: z.literal('replies.read'), round }),
@@ -238,6 +254,7 @@ const resultSchemas = {
   status: z.string(),
   snapshot: nodeCommit,
   check: z.array(CheckResult).max(256),
+  terminal: z.strictObject({ exitCode: z.number().int(), output: z.string() }),
   review: z.strictObject({ diff: z.string(), changedFiles: z.array(z.string()) }),
   'replies.prepare': z.strictObject({ agentPath: singleLine.max(4096) }),
   'replies.read': z.string(),

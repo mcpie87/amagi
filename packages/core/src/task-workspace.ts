@@ -26,6 +26,7 @@ import { headReflog } from './git-bypass.ts'
 import { runStateDir } from './paths.ts'
 import { diffBase } from './pr-body.ts'
 import {
+  expandWorkflowGraph,
   type TaskWorkflow,
   type WorkflowRoute,
   workflowRouteChoices,
@@ -87,6 +88,11 @@ export interface NodeTaskWorkspace extends WorkspaceInspection {
   readonly kind: 'node'
   readonly id: string
   attach(entries: AsyncIterable<WorkspaceAttachment>): Promise<void>
+  terminal?(
+    command: string,
+    env: Record<string, string> | undefined,
+    signal: AbortSignal,
+  ): Promise<{ exitCode: number; output: string }>
   /** The returned process carries normalized events, completion and step cancellation. */
   run(request: WorkspaceAgentRequest, signal: AbortSignal): Promise<Omit<AgentProcess, 'pid'>>
   resume(
@@ -124,7 +130,39 @@ export type PreparedLocalTaskWorkspace = {
 export function nodeWorkflowRejection(
   workflow: TaskWorkflow | undefined,
   implement: Config['harness']['implement'],
+  standalone = false,
 ): string | null {
+  if (implement.permissions === 'bypass' || implement.extraArgs.length > 0)
+    return 'Node execution does not support bypass permissions or extra harness arguments'
+  if (standalone) {
+    if (workflow === undefined || !workflow.graph.customOnly)
+      return 'Connect Start to a standalone workflow step'
+    const graph = expandWorkflowGraph(workflow.graph)
+    const start = graph.routes.start
+    if (!graph.customOnly || start === undefined)
+      return 'Connect Start to a standalone workflow step'
+    const visited = new Set<string>()
+    const visit = (id: string): string | null => {
+      if (visited.has(id)) return null
+      visited.add(id)
+      const step = graph.steps?.find((item) => item.id === id)
+      if (step === undefined) return `Unknown workflow step ${id}`
+      if (step.kind !== 'agent' && step.kind !== 'human' && step.kind !== 'terminal') {
+        return `${step.title} needs an existing task or tracker issue`
+      }
+      if (step.sandboxImage !== undefined) {
+        return `Workflow step ${step.title} requires a custom sandbox image, which is not supported on nodes`
+      }
+      if (step.profile !== undefined) {
+        return `Workflow step ${step.title} selects a step profile, which is not supported on nodes`
+      }
+      return (
+        (step.next === undefined ? null : visit(step.next)) ??
+        (step.failed === undefined ? null : visit(step.failed))
+      )
+    }
+    return visit(start)
+  }
   if (workflow === undefined || workflow.graph.customOnly)
     return 'Node execution requires a tracker-backed coding workflow'
   if (workflow.inputs?.length) return 'Workflow inputs are not supported on nodes'
@@ -139,10 +177,6 @@ export function nodeWorkflowRejection(
     if (!workflowRouteChoices(graph, route).includes(target))
       return `Workflow route ${route} to ${target} is not supported on nodes`
   }
-  if (implement.kind !== 'codex' && implement.kind !== 'claude')
-    return `Harness ${implement.kind} is not supported on nodes`
-  if (implement.permissions === 'bypass' || implement.extraArgs.length > 0)
-    return 'Node execution does not support bypass permissions or extra harness arguments'
   return null
 }
 

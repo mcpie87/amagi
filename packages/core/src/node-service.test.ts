@@ -63,34 +63,34 @@ function endpoint(
   return server.url.origin
 }
 
-function localConfig(origin: string, allowHttp = true, slots = 1) {
+function localConfig(origin: string, allowHttp?: boolean, slots = 1) {
   const root = mkdtempSync(join(tmpdir(), 'amagi-node-service-'))
   fixtureCleanup.push(() => rmSync(root, { force: true, recursive: true }))
-  const path = join(root, 'node.toml')
+  const path = join(root, 'node.yaml')
   const tokenPath = join(root, 'token')
   writeFileSync(tokenPath, token, { mode: 0o600 })
-  const toml = `id = "edge"
-controller = ${JSON.stringify(origin)}
-allow_http = ${allowHttp}
-token_file = "token"
-state_dir = "state"
-image = "localhost/workspace:fixture"
-slots = ${slots}
-[limits]
-cpu = 1.5
-memory_mib = 1024
-pids = 64
-[repos]
-repo = "mirror"
-[workers]
-worker = "native"
-[profiles.native]
-kind = "codex"
-image = "localhost/harness:fixture"
-login_dir = "login"
+  const yaml = `id: edge
+controller: ${JSON.stringify(origin)}
+${allowHttp === undefined ? '' : `allow_http: ${allowHttp}\n`}token_file: token
+state_dir: state
+image: localhost/workspace:fixture
+slots: ${slots}
+limits:
+  cpu: 1.5
+  memory_mib: 1024
+  pids: 64
+repos:
+  repo: mirror
+workers:
+  worker: native
+profiles:
+  native:
+    kind: codex
+    image: localhost/harness:fixture
+    login_dir: login
 `
-  writeFileSync(path, toml)
-  return { path, root, toml, tokenPath }
+  writeFileSync(path, yaml)
+  return { path, root, yaml, tokenPath }
 }
 
 function fakeExecutor(overrides: Partial<NodeExecutor> = {}): NodeExecutor {
@@ -117,8 +117,8 @@ async function until(condition: () => boolean) {
   }
 }
 
-test('loads strict node TOML and refuses insecure or ambiguous controller origins', () => {
-  const { path, root, toml } = localConfig('https://controller.example:9443/')
+test('loads strict node YAML and accepts HTTP(S) origins without ambiguous URL components', () => {
+  const { path, root, yaml } = localConfig('https://controller.example:9443/')
   const config = loadNodeConfig(path)
   expect(config.controller).toBe('https://controller.example:9443')
   expect(config.tokenFile).toBe(join(root, 'token'))
@@ -127,10 +127,6 @@ test('loads strict node TOML and refuses insecure or ambiguous controller origin
   expect(config.limits).toEqual({ cpu: 1.5, memoryMiB: 1024, pids: 64 })
   expect(Object.keys(config.projects)).toEqual([])
   for (const origin of [
-    'http://controller.example',
-    'http://localhost',
-    'http://127.1',
-    'http://0.0.0.0',
     'https://name:password@controller.example',
     'https://controller.example/path',
     'https://controller.example?',
@@ -139,17 +135,19 @@ test('loads strict node TOML and refuses insecure or ambiguous controller origin
   ]) {
     writeFileSync(
       path,
-      toml.replace(JSON.stringify('https://controller.example:9443/'), JSON.stringify(origin)),
+      yaml.replace(JSON.stringify('https://controller.example:9443/'), JSON.stringify(origin)),
     )
-    expect(() => loadNodeConfig(path)).toThrow('HTTPS origin')
+    expect(() => loadNodeConfig(path)).toThrow('HTTP(S) origin')
   }
-  const local = localConfig('http://127.0.0.1:5000', false)
-  expect(() => loadNodeConfig(local.path)).toThrow('HTTPS origin')
-  const ip6 = localConfig('http://[::1]:5000')
+  const remote = localConfig('http://controller.example:5000')
+  expect(loadNodeConfig(remote.path).controller).toBe('http://controller.example:5000')
+  const tlsOnly = localConfig('http://127.0.0.1:5000', false)
+  expect(() => loadNodeConfig(tlsOnly.path)).toThrow('HTTPS origin')
+  const ip6 = localConfig('http://[::1]:5000', true)
   expect(loadNodeConfig(ip6.path).controller).toBe('http://[::1]:5000')
-  writeFileSync(path, `unknown = true\n${toml}`)
+  writeFileSync(path, `unknown: true\n${yaml}`)
   expect(() => loadNodeConfig(path)).toThrow('Invalid node configuration')
-  writeFileSync(path, toml.replace('worker = "native"', 'worker = "missing"'))
+  writeFileSync(path, yaml.replace('worker: native', 'worker: missing'))
   expect(() => loadNodeConfig(path)).toThrow('configured profiles')
 })
 
@@ -187,6 +185,23 @@ test('invalid local credentials prevent both controller contact and executor sta
   ).rejects.toThrow('regular, owned 0400 or 0600')
   expect(requests).toBe(0)
   expect(started).toBe(false)
+})
+
+test('preserves the cause of node resource reconciliation failures', async () => {
+  const { path } = localConfig(endpoint(() => Response.json(hello)))
+  const cause = new Error('Node sandbox image is missing')
+  const error = await runNodeService(
+    loadNodeConfig(path),
+    fakeExecutor({
+      async reconcile() {
+        throw cause
+      },
+    }),
+    AbortSignal.timeout(1_000),
+  ).catch((error: unknown) => error)
+  if (!(error instanceof Error)) throw error
+  expect(error.message).toBe('Cannot reconcile owned node resources')
+  expect(error.cause).toBe(cause)
 })
 
 test.each([

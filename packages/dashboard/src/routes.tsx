@@ -12,6 +12,8 @@ import { SeatsView } from './views/seats.tsx'
 import { SettingsView } from './views/settings.tsx'
 import { TaskDetailView } from './views/task-detail.tsx'
 import { TasksView } from './views/tasks.tsx'
+import { WorkerNodesView } from './views/worker-nodes.tsx'
+import { WorkerProfilesView } from './views/worker-profiles.tsx'
 import { validateWorkflowSearch, WorkflowsView } from './views/workflows.tsx'
 
 const rootRoute = createRootRoute({ component: RootLayout })
@@ -103,8 +105,6 @@ const settingsTabs = [
   'general',
   'configuration',
   'appearance',
-  'profiles',
-  'workers',
   'repositories',
   'credentials',
 ] as const
@@ -135,6 +135,16 @@ const seatsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/seats',
   component: SeatsView,
+})
+const workerNodesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/worker-nodes',
+  component: WorkerNodesView,
+})
+const workerProfilesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/worker-profiles',
+  component: WorkerProfilesView,
 })
 export const taskRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -169,6 +179,8 @@ const routeTree = rootRoute.addChildren([
   settingsRoute,
   diagnosticsRoute,
   seatsRoute,
+  workerNodesRoute,
+  workerProfilesRoute,
   manualRoute,
   taskRoute,
   gitRoute,

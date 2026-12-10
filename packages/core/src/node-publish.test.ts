@@ -107,7 +107,11 @@ test.each(['attributes', 'symlink'] as const)(
   },
 )
 
-test('reconciles an uncertain MR result and never writes a second time for the same head', async () => {
+test.each([
+  'uncertain response',
+  'lease revoked after create',
+  'lease revoked during lookup',
+] as const)('handles %s without writing a second time for the same head', async (scenario) => {
   await git('branch', branch)
   const opts: CreatePrOptions = {
     cwd,
@@ -120,22 +124,40 @@ test('reconciles an uncertain MR result and never writes a second time for the s
   }
   let creates = 0
   let opened: PullRequest | null = null
+  let live = true
   const expected = { number: 7, url: 'https://example.invalid/fixture/-/merge_requests/7' }
   const forge = {
     ...makePrDriver('gitlab', 'origin', exec),
     async findPublishedPr(_path: string, branchName: string, baseName: string, head: string) {
       expect([branchName, baseName, head]).toEqual([branch, 'main', base])
+      if (opened && scenario === 'lease revoked during lookup') live = false
       return opened
     },
     async createPr(options: CreatePrOptions) {
       options.beforeWrite?.()
       creates++
       opened = expected
+      if (scenario === 'lease revoked after create') {
+        live = false
+        return expected
+      }
       throw new Error('Response lost after creation')
     },
   }
-  const publish = () => publishNodePullRequest({ forge, opts, exec, assertLive() {} })
-  expect(await publish()).toEqual(expected)
-  expect(await publish()).toEqual(expected)
+  const publish = () =>
+    publishNodePullRequest({
+      forge,
+      opts,
+      exec,
+      assertLive() {
+        if (!live) throw new Error('Lease revoked')
+      },
+    })
+  if (scenario === 'uncertain response') {
+    expect(await publish()).toEqual(expected)
+    expect(await publish()).toEqual(expected)
+  } else {
+    await expect(publish()).rejects.toThrow('Lease revoked')
+  }
   expect(creates).toBe(1)
 })

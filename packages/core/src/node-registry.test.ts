@@ -122,7 +122,7 @@ test('only the exact live agent request can receive one matching Git response', 
   reject(409, () => registry.sendCommand(leaseId, response))
 })
 
-test('enrollment rolls back on provisioning failure and stores only a private verifier', () => {
+test('enrollment rolls back on provisioning failure and stores verifier and token in a private db', () => {
   const path = fileRegistry()
   const identity = { id: 'node-one', repos: ['repo-one'], workers: ['worker-one'] }
   let failedToken = ''
@@ -133,7 +133,13 @@ test('enrollment rolls back on provisioning failure and stores only a private ve
     }),
   ).toThrow('provision failed')
   expect(registry.authenticate(identity.id, failedToken)).toBe(false)
-  reject(400, () => registry.register({ ...identity, repos: [] }, () => {}))
+  reject(400, () => registry.register({ ...identity, id: 'Bad ID' }, () => {}))
+  registry.register({ id: 'node-empty', repos: [], workers: [] }, () => {})
+  expect(registry.readCapabilities('node-empty')).toMatchObject({
+    id: 'node-empty',
+    allowedRepos: [],
+    allowedWorkers: [],
+  })
   const token = register()
   reject(409, () => register())
   const otherToken = register('node-two', 'repo-two')
@@ -141,16 +147,22 @@ test('enrollment rolls back on provisioning failure and stores only a private ve
   expect(registry.authenticate('node-one', token)).toBe(true)
   expect(registry.authenticate('node-one', otherToken)).toBe(false)
   expect(registry.authenticate('node-missing', token)).toBe(false)
+  expect(registry.readCapabilities('node-one')?.token).toBe(token)
   expect(statSync(path).mode & 0o777).toBe(0o600)
   const db = new Database(path, { readonly: true })
   try {
     const row = db
-      .query<{ verifier: Uint8Array }, []>("select verifier from nodes where id = 'node-one'")
+      .query<{ verifier: Uint8Array; token: string | null }, []>(
+        "select verifier, token from nodes where id = 'node-one'",
+      )
       .get()
     expect(Buffer.from(row?.verifier ?? [])).toEqual(createHash('sha256').update(token).digest())
+    expect(row?.token).toBe(token)
   } finally {
     db.close()
   }
+  expect(registry.revoke('node-one')).toBe(true)
+  expect(registry.readCapabilities('node-one')?.token).toBeNull()
 })
 
 test('negotiates version, intersects advertised capabilities with ACL, and requires readiness', () => {
@@ -186,23 +198,21 @@ test('negotiates version, intersects advertised capabilities with ACL, and requi
   expect(registry.queue(pin)).toMatchObject(pin)
 })
 
-test('reserves one lease per task and chooses among global seat slots across repos and local starts', () => {
+test('reserves one lease per task and enforces per-node slot capacity', () => {
   register()
   register('node-two', 'repo-two')
   registry.hello('node-one', { ...ready, slots: 1 })
   registry.hello('node-two', ready)
-  registry.seats.set('seat-1', 'local/task')
   const one = registry.queue({ ...pin, slotKeys: ['seat-1', 'seat-2', 'seat-3'] })
-  expect(one.seatKey).toBe('seat-2')
-  expect(registry.seats.get('seat-2')).toBe('node:node-one')
-  expect(registry.seats.delete('seat-2')).toBe(false)
-  reject(409, () => registry.seats.set('seat-2', 'local/task'))
+  expect(one.seatKey).toBe('seat-1')
+  expect(registry.seats.get('seat-1')).toBe('node:node-one')
+  expect(registry.seats.delete('seat-1')).toBe(false)
+  reject(409, () => registry.seats.set('seat-1', 'local/task'))
   reject(409, () => registry.queue({ ...pin, attempt: 2, seat: 'unused' }))
   reject(409, () => registry.queue({ ...pin, taskId: 'bd-2', seat: 'unused' }))
   const other = { ...pin, nodeId: 'node-two', repo: 'repo-two' }
-  reject(409, () => registry.queue({ ...other, slotKeys: ['seat-1', 'seat-2'] }))
   const two = registry.queue({ ...other, slotKeys: ['seat-1', 'seat-2', 'seat-3'] })
-  expect(two.seatKey).toBe('seat-3')
+  expect(two.seatKey).toMatch(/^seat-1-node-two-/)
   expect(registry.poll('node-two', {})).toEqual({ kind: 'run', lease: two })
   expect(registry.poll('node-one', {})).toEqual({ kind: 'run', lease: one })
   expect(registry.poll('node-one', {})).toEqual({ kind: 'idle', reason: 'ready' })
@@ -319,7 +329,7 @@ test('only the matching active fence renews a lease, and expiry quarantines unti
     commands: [],
   })
   now += NODE_LEASE_TTL_MS - 1
-  registry.hello('node-one', ready)
+  registry.hello('node-one', { ...ready, slots: 1 })
   registry.hello('node-two', ready)
   expect(registry.poll('node-one', {})).toEqual({ kind: 'idle', reason: 'ready' })
   now += 1
@@ -329,8 +339,8 @@ test('only the matching active fence renews a lease, and expiry quarantines unti
     leaseId,
     reason: 'expired',
   })
-  const other = { ...pin, nodeId: 'node-two', repo: 'repo-two' }
-  reject(409, () => registry.queue(other))
+  const sameNodeOtherTask = { ...pin, taskId: 'bd-2' }
+  reject(409, () => registry.queue(sameNodeOtherTask))
   reject(404, () => registry.complete('node-two', { leaseId, status: 'stopped' }))
   expect(registry.seats.has(pin.seat)).toBe(true)
   expect(registry.complete('node-one', { leaseId, status: 'stopped' })).toEqual({
@@ -339,7 +349,7 @@ test('only the matching active fence renews a lease, and expiry quarantines unti
   expect(registry.complete('node-one', { leaseId, status: 'stopped' })).toEqual({
     status: 'stopped',
   })
-  expect(registry.queue(other)).toMatchObject({ seatKey: pin.seat })
+  expect(registry.queue(sameNodeOtherTask)).toMatchObject({ seatKey: pin.seat })
 })
 
 test('removing a repository fences its issued lease and keeps the seat until cleanup', () => {
@@ -425,6 +435,29 @@ test('draining stops undelivered offers, then revocation quarantines only issued
   registry.complete('node-one', { leaseId: active.leaseId, status: 'stopped' })
   expect(registry.poll('node-one', {})).toEqual({ kind: 'idle', reason: 'revoked' })
   expect(registry.seats.has(active.seat)).toBe(false)
+})
+
+test('removing a node requires revocation and no live or quarantined leases, then clears history', () => {
+  expect(registry.remove('node-missing')).toBe(false)
+  register()
+  registry.hello('node-one', ready)
+  const active = registry.queue(pin)
+  const cmdId = registry.sendCommand(active.leaseId, { kind: 'status' })
+  expect(registry.poll('node-one', {})).toHaveProperty('kind', 'run')
+  registry.poll('node-one', { leaseId: active.leaseId })
+  registry.appendEvents('node-one', {
+    leaseId: active.leaseId,
+    events: [{ seq: 1, event: { kind: 'command.done', commandId: cmdId, value: 'ok' } }],
+  })
+  reject(409, () => registry.remove('node-one'))
+  expect(registry.revoke('node-one')).toBe(true)
+  reject(409, () => registry.remove('node-one'))
+  registry.complete('node-one', { leaseId: active.leaseId, status: 'stopped' })
+  expect(registry.remove('node-one')).toBe(true)
+  expect(registry.remove('node-one')).toBe(false)
+  expect(registry.listCapabilities()).toEqual([])
+  expect(registry.readLease(active.leaseId)).toBeUndefined()
+  expect(register()).toBeTruthy()
 })
 
 test('restart preserves authentication, issued and cancelled leases, cursor and accepted result', () => {

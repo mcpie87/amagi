@@ -1,8 +1,16 @@
-import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { z } from 'zod'
 import { ATTACHMENTS_DIR } from './attachments.ts'
-import type { AgentProcess } from './drivers/types.ts'
+import type { HarnessKind } from './config.ts'
+import { sandboxProjectCommand } from './drivers/harness/sandbox.ts'
+import type { AgentProcess, AgentStartOptions } from './drivers/types.ts'
 import { AgentEvent, CheckResult } from './events.ts'
+import { exec } from './exec.ts'
+import { makeHarness } from './factory.ts'
+import { listModelsCached } from './models.ts'
 import {
   NodeCheckout,
   nodeAttemptRoot,
@@ -13,16 +21,11 @@ import {
   workspaceAttachments,
   writeWorkspaceEntry,
 } from './node-checkout.ts'
-import type { NativeNodeProfile, NodeConfig } from './node-config.ts'
-import { nodeHarnessStatus, removeNodeHarnessState, startNodeAgent } from './node-harness.ts'
+import { type NodeConfig, type NodeProfile, readNodeToken } from './node-config.ts'
 import type { NodeLease } from './node-registry.ts'
-import {
-  assertNodeSandbox,
-  createNodeSandbox,
-  type NodeSandbox,
-  reconcileNodeSandboxes,
-} from './node-sandbox.ts'
+import type { NodeSandbox } from './node-sandbox.ts'
 import type { NodeExecutor } from './node-service.ts'
+import type { RequestNodeInteraction } from './node-tool-bridge.ts'
 import {
   jsonBytes,
   type NodeInteraction,
@@ -34,23 +37,167 @@ import { TASK_SCRATCH_DIR, type WorkspaceAgentRequest } from './task-workspace.t
 const MAX_REPORT_TEXT = 4000
 const MAX_EVENT_BYTES = 48 * 1024
 const MAX_REPLIES_BYTES = 1024 * 1024
+const COMMAND_TIMEOUT_MS = 30 * 60_000
+
+type NodeHarnessKind = z.infer<typeof HarnessKind>
+
+const HARNESS_BIN: Record<NodeHarnessKind, string> = {
+  claude: 'claude',
+  codex: 'codex',
+  opencode: 'opencode',
+  omp: 'omp',
+  agy: 'agy',
+}
 
 type Runtime = {
-  ready: typeof assertNodeSandbox
-  sandbox: typeof createNodeSandbox
-  reconcile: typeof reconcileNodeSandboxes
-  startAgent: typeof startNodeAgent
-  harnessStatus: typeof nodeHarnessStatus
-  removeHarnessState: typeof removeNodeHarnessState
+  ready: (config: NodeConfig) => Promise<void>
+  sandbox: (
+    config: NodeConfig,
+    lease: NodeLease,
+    cwd: string,
+    signal: AbortSignal,
+  ) => Promise<NodeSandbox>
+  reconcile: (config: NodeConfig) => Promise<void>
+  startAgent: (
+    profile: NodeProfile,
+    config: NodeConfig,
+    sandbox: NodeSandbox,
+    request: WorkspaceAgentRequest,
+    sessionId: string | null,
+    signal: AbortSignal,
+    onInteraction?: RequestNodeInteraction,
+    cwd?: string,
+  ) => Promise<AgentProcess>
+  harnessStatus: (
+    profile: NodeProfile,
+    config: NodeConfig,
+  ) => Promise<{ ready: boolean; reason?: string }>
+  removeHarnessState: (config: NodeConfig, attemptLabel?: string) => void
+  listModels?: (kind: NodeHarnessKind) => Promise<string[]>
+  fetchBundle?: (config: NodeConfig, leaseId: string, signal: AbortSignal) => Promise<Uint8Array>
+}
+
+async function hostSandbox(
+  _config: NodeConfig,
+  lease: NodeLease,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<NodeSandbox> {
+  signal.throwIfAborted()
+  const closing = new AbortController()
+  return {
+    name: lease.workspaceId,
+    label: lease.workspaceId,
+    async run(command, opts) {
+      const runSignal = opts?.signal
+        ? AbortSignal.any([closing.signal, opts.signal])
+        : closing.signal
+      runSignal.throwIfAborted()
+      const { command: argv, env } = await sandboxProjectCommand(command, cwd)
+      return exec(argv, {
+        cwd,
+        env: opts?.env === undefined ? env : { ...env, ...opts.env },
+        signal: runSignal,
+        timeoutMs: COMMAND_TIMEOUT_MS,
+      })
+    },
+    async stop() {
+      closing.abort()
+    },
+  }
+}
+
+async function hostHarnessStatus(
+  profile: NodeProfile,
+): Promise<{ ready: boolean; reason?: string }> {
+  const bin = HARNESS_BIN[profile.kind]
+  if (Bun.which(bin) === null) {
+    return { ready: false, reason: `${bin} CLI is not on PATH` }
+  }
+  return { ready: true }
+}
+
+async function hostStartAgent(
+  profile: NodeProfile,
+  _config: NodeConfig,
+  _sandbox: NodeSandbox,
+  request: WorkspaceAgentRequest,
+  sessionId: string | null,
+  signal: AbortSignal,
+  _onInteraction?: RequestNodeInteraction,
+  cwd?: string,
+): Promise<AgentProcess> {
+  signal.throwIfAborted()
+  if (cwd === undefined) throw new Error('node workspace directory is required')
+  const harness = makeHarness({
+    kind: profile.kind,
+    permissions: 'workspace-write',
+    extraArgs: [],
+  })
+  const schema =
+    request.outputSchema === undefined
+      ? undefined
+      : join(tmpdir(), `amagi-node-schema-${randomUUID()}.json`)
+  if (schema !== undefined) {
+    writeFileSync(schema, JSON.stringify(request.outputSchema, null, 2), { mode: 0o600 })
+  }
+  const cleanup = () => {
+    if (schema !== undefined) rmSync(schema, { force: true })
+  }
+  const opts: AgentStartOptions = {
+    cwd,
+    prompt: request.prompt,
+    ...(request.systemPrompt === undefined ? {} : { systemPrompt: request.systemPrompt }),
+    ...(request.model === undefined ? {} : { model: request.model }),
+    ...(request.effort === undefined ? {} : { effort: request.effort }),
+    permissions: request.permissions,
+    ...(schema === undefined ? {} : { outputSchema: schema }),
+    seat: null,
+  }
+  try {
+    const proc = sessionId === null ? harness.start(opts) : harness.resume(sessionId, opts)
+    if (schema !== undefined) void proc.done.then(cleanup, cleanup).catch(() => undefined)
+    return proc
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}
+
+async function fetchControllerBundle(
+  config: NodeConfig,
+  leaseId: string,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  const token = readNodeToken(config.tokenFile)
+  const url = new URL(`/api/node/v1/${config.id}/bundle`, config.controller)
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ leaseId }),
+    signal,
+  })
+  if (!response.ok) {
+    throw new Error(`controller bundle request failed (HTTP ${response.status})`)
+  }
+  return new Uint8Array(await response.arrayBuffer())
 }
 
 const realRuntime: Runtime = {
-  ready: assertNodeSandbox,
-  sandbox: createNodeSandbox,
-  reconcile: reconcileNodeSandboxes,
-  startAgent: startNodeAgent,
-  harnessStatus: nodeHarnessStatus,
-  removeHarnessState: removeNodeHarnessState,
+  ready: async () => {},
+  sandbox: hostSandbox,
+  reconcile: async () => {},
+  startAgent: hostStartAgent,
+  harnessStatus: hostHarnessStatus,
+  removeHarnessState: () => {},
+  listModels: (kind) =>
+    listModelsCached(kind, () =>
+      makeHarness({ kind, permissions: 'workspace-write', extraArgs: [] }).listModels(),
+    ).catch(() => []),
+  fetchBundle: fetchControllerBundle,
 }
 
 type Active = {
@@ -71,7 +218,7 @@ type Active = {
 type Attempt = {
   lease: NodeLease
   checkout: NodeCheckout
-  profile: NativeNodeProfile
+  profile: NodeProfile
   sessions: Map<string, Pick<WorkspaceAgentRequest, 'role' | 'permissions'>>
   replyRounds: Set<number>
   sandbox?: NodeSandbox
@@ -224,6 +371,7 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
           if (active.interaction === entry) delete active.interaction
         }
       },
+      attempt.checkout.cwd,
     )
     active.process = proc
     const done = proc.done
@@ -272,7 +420,14 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
         throw new Error('node setup does not match the configured project')
       const mirror = config.repos[lease.repo]
       if (mirror === undefined) throw new Error('node repository is not configured')
-      await checkout.prepare(mirror, command.branch, signal)
+      if (existsSync(mirror)) {
+        await checkout.prepare(mirror, command.branch, signal)
+      } else if (runtime.fetchBundle !== undefined) {
+        const bundle = await runtime.fetchBundle(config, lease.leaseId, signal)
+        await checkout.prepareFromBundle(bundle, command.branch, signal)
+      } else {
+        await checkout.prepare(mirror, command.branch, signal)
+      }
       const sandbox = await runtime.sandbox(config, lease, checkout.cwd, signal)
       attempt.sandbox = sandbox
       signal.throwIfAborted()
@@ -328,6 +483,16 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
         }
         return results
       }
+      case 'terminal': {
+        const unsafe = await checkout.guard(signal)
+        signal.throwIfAborted()
+        if (unsafe.length > 0) throw new Error(unsafe[0]?.output ?? 'Unsafe worktree change')
+        const { exitCode, stdout, stderr } = await sandbox.run(command.command, {
+          ...(command.env === undefined ? {} : { env: command.env }),
+          signal,
+        })
+        return { exitCode, output: `${stdout}${stderr}`.slice(-64 * 1024) }
+      }
       case 'replies.prepare': {
         const path = replyPath(command.round)
         removeWorkspaceFile(checkout.cwd, path)
@@ -337,7 +502,7 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
           Buffer.from(JSON.stringify(command.schema)),
         )
         attempt.replyRounds.add(command.round)
-        return { agentPath: `/workspace/${path}` }
+        return { agentPath: path }
       }
       case 'replies.read': {
         if (!attempt.replyRounds.has(command.round))
@@ -399,20 +564,11 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
             const profile = config.profiles[name]
             if (profile === undefined)
               return { id, ready: false, reason: 'Worker profile is not configured' }
-            if (profile.kind === 'agy') {
-              return {
-                id,
-                kind: profile.kind,
-                ready: false,
-                reason:
-                  'Antigravity CLI tool isolation has not been qualified for native subscription credentials',
-              }
-            }
             let probe = checks.get(name)
             if (probe === undefined) {
               probe = runtime.harnessStatus(profile, config).catch(() => ({
                 ready: false,
-                reason: 'Native subscription readiness check failed',
+                reason: 'Harness readiness check failed',
               }))
               checks.set(name, probe)
             }
@@ -426,7 +582,28 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
         ),
       ])
       const repoBases = Object.fromEntries(baseEntries.filter(([, bases]) => bases.length > 0))
-      return { repos: Object.keys(repoBases), repoBases, repoSetup, workers }
+      const modelKinds = [
+        ...new Set(Object.values(config.profiles).map((profile) => profile.kind)),
+      ] as NodeHarnessKind[]
+      const modelEntries =
+        runtime.listModels === undefined
+          ? []
+          : await Promise.all(
+              modelKinds.map(async (kind) => {
+                const listed = await runtime.listModels?.(kind).catch(() => [])
+                return [kind, listed ?? []] as const
+              }),
+            )
+      const models = Object.fromEntries(modelEntries.filter(([, listed]) => listed.length > 0))
+      const repos =
+        runtime.fetchBundle !== undefined ? Object.keys(config.repos) : Object.keys(repoBases)
+      return {
+        repos,
+        ...(Object.keys(repoBases).length > 0 ? { repoBases } : {}),
+        repoSetup,
+        workers,
+        ...(Object.keys(models).length > 0 ? { models } : {}),
+      }
     },
     async run(lease, id, command, emit, signal) {
       signal.throwIfAborted()
@@ -500,7 +677,6 @@ export function makeNodeExecutor(config: NodeConfig, runtime: Runtime = realRunt
         const profile = config.profiles[worker]
         if (
           profile === undefined ||
-          profile.kind === 'agy' ||
           (lease.workerKind !== undefined && profile.kind !== lease.workerKind)
         )
           throw new Error('invalid node worker profile')

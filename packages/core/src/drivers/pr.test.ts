@@ -1008,6 +1008,187 @@ describe('forgejoPr', () => {
   })
 })
 
+const publicationBranch = 'amagi/am-1'
+const publicationHead = 'a'.repeat(40)
+const publicationRepo = 'repos/owner/repo'
+
+function nodePublication(kind: 'github' | 'forgejo', onPush?: () => void) {
+  const host = kind === 'github' ? 'github.com' : 'git.example.com'
+  process.env[kind === 'github' ? 'GH_TOKEN' : 'FORGEJO_TOKEN'] = 'test-token'
+  const url = `git@${host}:owner/repo.git`
+  const controller = fake((cmd) => (cmd.includes('get-url') ? ok(url) : undefined))
+  const git = fake((cmd) => {
+    if (cmd.includes('get-url')) return ok(url)
+    if (cmd.includes('rev-parse')) return ok(`${publicationHead}\n`)
+    if (cmd.includes('push')) onPush?.()
+    return undefined
+  })
+  const opts = {
+    cwd: '/wt',
+    branch: publicationBranch,
+    base: 'main',
+    remote: 'origin',
+    title: 'Do the thing',
+    body: 'Task: am-1',
+    labels: ['amagi'],
+    fastForwardOnly: true,
+    gitExec: git.exec,
+  }
+  return { driver: makePrDriver(kind, 'origin', controller.exec), opts, controller, git }
+}
+
+test.each(['github', 'forgejo'] as const)('%s fences every node write', async (kind) => {
+  const expected = [
+    'push',
+    `${publicationRepo}/labels`,
+    `${publicationRepo}/labels`,
+    `${publicationRepo}/pulls`,
+    ...(kind === 'github' ? [`${publicationRepo}/issues/7/labels`] : []),
+  ]
+  for (let staleAt = 0; staleAt <= expected.length; staleAt++) {
+    let fence = 0
+    let armed = false
+    const writes: Array<{ path: string; fenced: boolean }> = []
+    const record = (path: string) => writes.push({ path, fenced: armed })
+    const { driver, opts, controller, git } = nodePublication(kind, () => record('push'))
+    const created = { number: 7, html_url: 'https://forge.example/owner/repo/pulls/7' }
+    await withFetch(
+      (path, method, body) => {
+        if (method === 'GET') {
+          return Response.json([{ id: 9, name: 'amagi' }], {
+            headers: { 'x-total-count': '1' },
+          })
+        }
+        record(path)
+        if (path === `${publicationRepo}/labels`) return new Response('exists', { status: 422 })
+        if (path === `${publicationRepo}/pulls`) {
+          if (kind === 'forgejo') expect(body).toMatchObject({ labels: [9] })
+          return Response.json(created)
+        }
+        expect(body).toEqual({ labels: ['amagi'] })
+        return Response.json([])
+      },
+      async () => {
+        const publish = driver.createPr({
+          ...opts,
+          beforeWrite() {
+            if (fence++ === staleAt) throw new Error('stale lease')
+            armed = true
+            queueMicrotask(() => {
+              armed = false
+            })
+          },
+        })
+        if (staleAt < expected.length) await expect(publish).rejects.toThrow('stale lease')
+        else expect(await publish).toEqual({ number: 7, url: created.html_url })
+      },
+    )
+    expect(writes).toEqual(expected.slice(0, staleAt).map((path) => ({ path, fenced: true })))
+    expect(controller.calls.every((cmd) => cmd.includes('get-url'))).toBe(true)
+    if (staleAt !== 0) {
+      expect(git.calls).toContainEqual([
+        'git',
+        'rev-parse',
+        '--verify',
+        `refs/heads/${publicationBranch}^{commit}`,
+      ])
+      expect(git.calls.find((cmd) => cmd.includes('push'))).toEqual([
+        'git',
+        'push',
+        'origin',
+        `refs/heads/${publicationBranch}:refs/heads/${publicationBranch}`,
+      ])
+    }
+  }
+})
+
+test.each(['github', 'forgejo'] as const)('%s recovers an unlabeled node PR', async (kind) => {
+  const { driver, opts } = nodePublication(kind)
+  const repo = (id: number): { repo?: { id: number }; repo_id?: number } =>
+    kind === 'github' ? { repo: { id } } : { repo_id: id }
+  const source = {
+    ...repo(1),
+    ref: kind === 'github' ? publicationBranch : 'refs/pull/7/head',
+    label: publicationBranch,
+    sha: publicationHead,
+  }
+  const labels: Array<{ name: string }> = []
+  const existing = {
+    number: 7,
+    html_url: 'https://forge.example/owner/repo/pulls/7',
+    state: 'closed',
+    merged: true,
+    body: '',
+    labels,
+    head: source,
+    base: { ...repo(1), ref: 'main' },
+  }
+  let candidates: Array<typeof existing | null> = []
+  let createCalls = 0
+  await withFetch(
+    (path, method, body) => {
+      if (path === `${publicationRepo}/labels` && method === 'POST') {
+        return new Response('missing permissions', { status: 403 })
+      }
+      if (path.startsWith(`${publicationRepo}/labels?`)) return Response.json([])
+      if (path === `${publicationRepo}/pulls` && method === 'POST') {
+        createCalls++
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          !('body' in body) ||
+          typeof body.body !== 'string'
+        ) {
+          throw new Error('expected a PR body')
+        }
+        existing.body = body.body
+        expect(existing.body).toStartWith('<!-- amagi-node-publication:')
+        expect(existing.body).toEndWith(`\n\n${opts.body}`)
+        if (kind === 'forgejo') expect(body).toMatchObject({ labels: [] })
+        return new Response('lost response', { status: 503 })
+      }
+      expect(method).toBe('GET')
+      expect(path).toStartWith(`${publicationRepo}/pulls?state=all&`)
+      const filters = new URLSearchParams(path.split('?')[1])
+      if (kind === 'github') {
+        expect(filters.get('head')).toBe(`owner:${publicationBranch}`)
+        expect(filters.get('base')).toBe('main')
+      }
+      const total = String(candidates.length + 1)
+      if (filters.get('page') === '2') {
+        return Response.json([existing], { headers: { 'x-total-count': total } })
+      }
+      return Response.json(candidates, {
+        headers: {
+          link: '<https://api.github.com/next>; rel="next"',
+          'x-total-count': total,
+        },
+      })
+    },
+    async () => {
+      await expect(driver.createPr(opts)).rejects.toThrow('lost response')
+      candidates = [
+        null,
+        { ...existing, number: 1, body: opts.body, labels: [{ name: 'amagi/bug' }] },
+        { ...existing, number: 2, head: { ...source, sha: 'b'.repeat(40) } },
+        { ...existing, number: 3, head: { ...source, ...repo(2) } },
+        { ...existing, number: 4, head: { ...source, ref: 'other', label: 'other' } },
+        { ...existing, number: 5, base: { ...existing.base, ref: 'stable' } },
+      ]
+      const find = (sha?: string) =>
+        driver.findPublishedPr?.(opts.cwd, opts.branch, opts.base, sha ?? publicationHead)
+      expect(await find()).toEqual({ number: 7, url: existing.html_url })
+      // Reusing a branch can make its old closed PR report the new head, even with its old label.
+      existing.head = { ...source, sha: 'c'.repeat(40) }
+      existing.labels = [{ name: 'amagi' }]
+      expect(await find(existing.head.sha)).toBeNull()
+      existing.body = opts.body
+      expect(await find(existing.head.sha)).toEqual({ number: 7, url: existing.html_url })
+    },
+  )
+  expect(createCalls).toBe(1)
+})
+
 describe('gitlabPr', () => {
   const mr = (over: Record<string, unknown> = {}) => ({
     iid: 7,

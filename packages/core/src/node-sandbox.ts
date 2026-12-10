@@ -42,7 +42,10 @@ type Podman = (args: string[], signal?: AbortSignal, timeout?: number) => Promis
 export type NodeSandbox = {
   name: string
   label: string
-  run(command: string, opts?: { readOnly?: boolean; signal?: AbortSignal }): Promise<ExecResult>
+  run(
+    command: string,
+    opts?: { readOnly?: boolean; env?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<ExecResult>
   stop(): Promise<void>
 }
 
@@ -160,10 +163,19 @@ async function localImage(podman: Podman, image: string): Promise<string> {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9./_:@-]*$/.test(image) || image.includes(':/')) {
     throw new Error('Node sandbox image must name a local Podman image')
   }
-  const id = (await checked(podman, ['image', 'inspect', '--format={{.Id}}', '--', image])).replace(
-    /^sha256:/,
-    '',
-  )
+  const { exitCode, stdout, stderr } = await podman([
+    'image',
+    'inspect',
+    '--format={{.Id}}',
+    '--',
+    image,
+  ])
+  if (exitCode !== 0) {
+    throw new Error(
+      `Node sandbox Podman image "${image}" failed (exit ${exitCode})${podmanDiagnostic(stderr)}`,
+    )
+  }
+  const id = stdout.trim().replace(/^sha256:/, '')
   if (!ID.test(id)) throw new Error('Node sandbox image did not resolve to a local image ID')
   return id
 }
@@ -375,9 +387,11 @@ class Attempt implements NodeSandbox {
 
   run(
     command: string,
-    opts: { readOnly?: boolean; signal?: AbortSignal } = {},
+    opts: { readOnly?: boolean; env?: Record<string, string>; signal?: AbortSignal } = {},
   ): Promise<ExecResult> {
-    const pending = this.tail.then(() => this.execute(command, opts.readOnly ?? false, opts.signal))
+    const pending = this.tail.then(() =>
+      this.execute(command, opts.readOnly ?? false, opts.env, opts.signal),
+    )
     this.tail = pending.catch(() => undefined)
     return pending
   }
@@ -385,6 +399,7 @@ class Attempt implements NodeSandbox {
   private async execute(
     command: string,
     readOnly: boolean,
+    env?: Record<string, string>,
     requested?: AbortSignal,
   ): Promise<ExecResult> {
     const closing = this.closing.signal
@@ -396,12 +411,19 @@ class Attempt implements NodeSandbox {
     }
     signal.throwIfAborted()
     this.mountpoint()
+    const envArgs = Object.entries(env ?? {}).map(([key, value]) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes('\0')) {
+        throw new Error('Invalid node sandbox command environment')
+      }
+      return `--env=${key}=${value}`
+    })
     const id = await this.create(readOnly ? 'none' : this.name, [
       '--image-volume=ignore',
       '--read-only',
       '--user=0:0',
       '--workdir=/workspace',
       '--env=HOME=/tmp',
+      ...envArgs,
       `--timeout=${COMMAND_MS / 1000}`,
       bind(this.workspace(), '/workspace', readOnly),
       bind(this.git(), '/workspace/.git', true),

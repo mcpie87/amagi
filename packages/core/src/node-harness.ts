@@ -73,6 +73,7 @@ function podman(args: string[]): string[] {
 const homeDir = '/amagi-home'
 const cwd = '/amagi-cwd'
 const inputDir = '/amagi-input'
+const providerPath = '/usr/local/bin:/usr/bin:/bin'
 const timeoutMs = 30_000
 const maxAuthBytes = 128 * 1024
 const codexDisabled = [
@@ -279,7 +280,7 @@ function codexConfig(instructions: string): string {
     analytics: { enabled: false },
     agents: { enabled: false },
     features: Object.fromEntries(codexDisabled.map((feature) => [feature, false])),
-    shell_environment_policy: { inherit: 'none' },
+    shell_environment_policy: { inherit: 'none', set: { PATH: providerPath } },
     permissions: {
       amagi: {
         filesystem: {
@@ -381,6 +382,10 @@ function statePaths(profile: Profile, config: NodeConfig, label: string): Paths 
     rmSync(input, { recursive: true, force: true })
     throw new HarnessFailure('Node state_dir is too long for its private MCP Unix socket')
   }
+  if (profile.kind === 'codex') {
+    // Recent Codex releases only honor this opt-out as a managed requirement.
+    storeInput(input, 'requirements.toml', '[features]\nunified_exec = false\n')
+  }
   return { home, input, socket }
 }
 
@@ -450,7 +455,12 @@ function containerCommand(
     '--volume',
     `${paths.input}:${inputDir}:ro,Z`,
     ...(profile.kind === 'codex'
-      ? ['--volume', `${paths.input}/config.toml:${homeDir}/config.toml:ro,Z`]
+      ? [
+          '--volume',
+          `${paths.input}/config.toml:${homeDir}/config.toml:ro,Z`,
+          '--volume',
+          `${paths.input}/requirements.toml:/etc/codex/requirements.toml:ro,Z`,
+        ]
       : []),
     ...Object.entries(nodeSandboxOwner(config)).flatMap(([key, value]) => [
       '--label',
@@ -465,7 +475,7 @@ function containerCommand(
     '--',
     image,
     '-i',
-    'PATH=/usr/local/bin:/usr/bin:/bin',
+    `PATH=${providerPath}`,
     `HOME=${homeDir}`,
     'LANG=C.UTF-8',
     ...(profile.kind === 'codex' ? [`CODEX_HOME=${homeDir}`] : claudeEnv),
@@ -516,7 +526,11 @@ if [ "$1" = codex ]; then
     grep -Eq "^$feature[[:space:]].*[[:space:]]false$" /tmp/amagi-features || exit 52
   done
   test -r ${homeDir}/auth.json && test -r /proc/self/environ || exit 53
-  result=$(codex sandbox linux -- /bin/sh -eu -c 'test ! -r ${homeDir}/auth.json; test ! -r /proc/self/environ; test ! -w ${inputDir}; printf amagi-confined') || exit 53
+  sandbox_subcommand=
+  if codex sandbox --help | grep -Eq '^[[:space:]]+linux[[:space:]]'; then
+    sandbox_subcommand=linux
+  fi
+  result=$(codex sandbox $sandbox_subcommand -- /bin/sh -eu -c 'test ! -r ${homeDir}/auth.json; test ! -r /proc/self/environ; test ! -w ${inputDir}; printf amagi-confined') || exit 53
   test "$result" = amagi-confined || exit 53
 else
   "$@" --init-only >/dev/null 2>&1 || exit 52

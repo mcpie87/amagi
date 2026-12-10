@@ -1,4 +1,6 @@
+import type { ProfileConfig } from '../packages/core/src/config.ts'
 import type { EventBody, StoredEvent } from '../packages/core/src/events.ts'
+import { randomNodeId } from '../packages/core/src/node-protocol.ts'
 import type { ReadyTask, RunnerStatus } from '../packages/core/src/run-service.ts'
 import { compactReplayEvent } from '../packages/core/src/view.ts'
 import {
@@ -25,6 +27,7 @@ const worker = {
   seat: 'codex-seat',
   repos: [repo.key],
 }
+let profiles: ProfileConfig[] = []
 const assignment = { nodeId: 'edge', workerId: worker.id }
 const planId = `${WORKFLOW_PLAN_QUESTION_PREFIX}fixture`
 const ready: ReadyTask[] = []
@@ -33,7 +36,8 @@ const enrolled = new Map<
   string,
   {
     id: string
-    online: boolean
+    token: string | null
+    lastHeartbeat: number | null
     revoked: boolean
     allowedRepos: string[]
     allowedWorkers: string[]
@@ -194,7 +198,6 @@ function runnerStatus(): RunnerStatus {
     resources: {},
     totalSeats: 1,
     busySeats: 0,
-    workers: [],
     fleet: [],
     autoQueue: false,
   }
@@ -268,13 +271,31 @@ Bun.serve({
     },
     '/workflows': { GET: () => new Response(index) },
     '/settings': { GET: () => new Response(index) },
+    '/worker-nodes': { GET: () => new Response(index) },
+    '/worker-profiles': { GET: () => new Response(index) },
     '/api/auth-status': { GET: () => Response.json({ authenticated: true }) },
-    '/api/repos': { GET: () => Response.json([repo]) },
+    '/api/repos': {
+      GET: (request) =>
+        Response.json(request.headers.get('cookie')?.includes('fixture-no-repos=1') ? [] : [repo]),
+    },
     '/api/repos/readiness': {
       GET: () => Response.json({ sandbox: { path: repo.path, ready: [] } }),
     },
     '/api/seats': { GET: () => Response.json({ seats: [] }) },
     '/api/diagnostics/interactions': { POST: () => new Response(null, { status: 204 }) },
+    '/api/profiles': {
+      GET: () =>
+        Response.json({
+          profiles,
+          models: { codex: ['gpt-5-codex'] },
+          efforts: { codex: ['high'] },
+        }),
+      PUT: async (request) => {
+        const body = (await request.json()) as { profiles: ProfileConfig[] }
+        profiles = body.profiles
+        return Response.json({ ok: true })
+      },
+    },
     '/api/repos/sandbox/ready-queue': { GET: () => Response.json(ready) },
     '/api/workflows': {
       GET: () =>
@@ -296,33 +317,68 @@ Bun.serve({
         ]),
     },
     '/api/fleet/nodes': {
-      GET: () =>
+      GET: (request) =>
         Response.json({
           repos: [repo],
-          workers: [worker],
-          nodes: [...enrolled.values()].map(({ online, revoked, ...node }) => ({
+          workers: [
+            worker,
+            ...(request.headers.get('cookie')?.includes('fixture-node-profiles=1')
+              ? profiles.map((profile) => ({
+                  id: profile.profile_name,
+                  name: profile.profile_name,
+                  kind: profile.harness,
+                  model: profile.model,
+                  effort: profile.effort,
+                  seat: '',
+                  repos: [repo.key],
+                }))
+              : []),
+          ],
+          nodes: [...enrolled.values()].map(({ revoked, token, ...node }) => ({
             ...node,
-            status: revoked ? 'Revoked' : online ? 'Ready' : 'Offline',
-            slots: online ? 1 : 0,
-            lastHeartbeat: online ? Date.now() : null,
-            workers: online ? [{ id: worker.id, kind: worker.kind, ready: true }] : [],
+            token: revoked ? null : token,
+            status: revoked ? 'Revoked' : node.lastHeartbeat === null ? 'Offline' : 'Ready',
+            slots: node.lastHeartbeat === null ? 0 : 1,
+            health:
+              node.lastHeartbeat === null
+                ? null
+                : {
+                    hostname: 'edge-host',
+                    addresses: ['192.0.2.12', '2001:db8::12'],
+                    reportedAt: node.lastHeartbeat,
+                    cpu: { cores: 8, usedCores: 1.5 },
+                    memory: { totalBytes: 16 * 1024 ** 3, usedBytes: 6 * 1024 ** 3 },
+                    storage: {
+                      totalBytes: 100 * 1024 ** 3,
+                      usedBytes: 28 * 1024 ** 3,
+                      availableBytes: 72 * 1024 ** 3,
+                    },
+                    cgroupCpu: { cores: 1, usedCores: 0.25 },
+                    cgroupMemory: { totalBytes: 4 * 1024 ** 3, usedBytes: 1 * 1024 ** 3 },
+                  },
+            workers:
+              node.lastHeartbeat === null
+                ? []
+                : [{ id: worker.id, kind: worker.kind, ready: true }],
             assignments: [],
           })),
         }),
       POST: async (request) => {
-        const { id, repos, workers } = (await request.json()) as {
-          id: string
-          repos: string[]
-          workers: string[]
+        const body = (await request.json().catch(() => ({}))) as {
+          id?: string
+          repos?: string[]
+          workers?: string[]
         }
+        const id = body.id ?? randomNodeId(new Set(enrolled.keys()))
         enrolled.set(id, {
           id,
-          online: false,
+          token: 'fixture-node-token',
+          lastHeartbeat: null,
           revoked: false,
-          allowedRepos: repos,
-          allowedWorkers: workers,
+          allowedRepos: body.repos ?? [],
+          allowedWorkers: body.workers ?? [],
         })
-        return new Response('fixture-node-token\n', { status: 201 })
+        return Response.json({ id, token: 'fixture-node-token' }, { status: 201 })
       },
     },
     '/api/fleet/nodes/:id/permissions': {
@@ -340,6 +396,7 @@ Bun.serve({
         const node = enrolled.get(params.id)
         if (!node || node.revoked) return new Response(null, { status: 404 })
         node.revoked = true
+        node.token = null
         return new Response(null, { status: 204 })
       },
     },
@@ -347,7 +404,7 @@ Bun.serve({
       POST: ({ params }) => {
         const node = enrolled.get(params.id)
         if (!node) return new Response(null, { status: 404 })
-        node.online = true
+        node.lastHeartbeat = Date.now()
         return new Response(null, { status: 204 })
       },
     },

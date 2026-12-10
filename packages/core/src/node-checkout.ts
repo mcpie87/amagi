@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   readSync,
   realpathSync,
@@ -19,10 +20,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { ATTACHMENTS_DIR } from './attachments.ts'
 import { checkWorktreeTooling } from './check-tooling.ts'
-import type { ExecResult } from './exec.ts'
+import { type ExecResult, exec } from './exec.ts'
 import { killTree } from './process.ts'
 import { MAX_WORKSPACE_DELTA_BYTES, TASK_SCRATCH_DIR } from './task-workspace.ts'
 
@@ -477,6 +479,48 @@ async function copyTree(
   }
 }
 
+export async function createCommitBundle(
+  repoPath: string,
+  base: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (!oid.test(base)) throw new Error('invalid pinned Git base')
+  const execOpts = { timeoutMs: GIT_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) }
+  const commonDir = await exec(
+    ['git', '-C', repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+    execOpts,
+  )
+  if (commonDir.exitCode !== 0) {
+    throw new Error(`could not resolve Git directory for ${repoPath}`)
+  }
+  const verify = await exec(['git', '-C', repoPath, 'cat-file', '-t', base], execOpts)
+  if (verify.exitCode !== 0 || verify.stdout.trim() !== 'commit') {
+    throw new Error('pinned Git base is not a commit in the controller repository')
+  }
+  const staging = mkdtempSync(join(tmpdir(), 'amagi-bundle-'))
+  try {
+    mkdirSync(join(staging, 'objects', 'info'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(staging, 'refs', 'heads'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(staging, 'HEAD'), 'ref: refs/heads/pinned\n')
+    writeFileSync(
+      join(staging, 'objects', 'info', 'alternates'),
+      `${resolve(commonDir.stdout.trim(), 'objects')}\n`,
+    )
+    writeFileSync(join(staging, 'refs', 'heads', 'pinned'), `${base}\n`)
+    const out = join(staging, 'repo.bundle')
+    const bundled = await exec(
+      ['git', `--git-dir=${staging}`, 'bundle', 'create', out, 'refs/heads/pinned'],
+      execOpts,
+    )
+    if (bundled.exitCode !== 0) {
+      throw new Error(`could not create Git bundle: ${bundled.stderr.trim()}`)
+    }
+    return new Uint8Array(readFileSync(out))
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+}
+
 export class NodeCheckout {
   readonly cwd: string
   private readonly gitDir: string
@@ -488,6 +532,19 @@ export class NodeCheckout {
   ) {
     this.cwd = `${directory}/workspace`
     this.gitDir = `${directory}/git`
+  }
+
+  private async checkoutPinned(git: Git, ref: string): Promise<void> {
+    const top = splitPaths(await ok(git, ['ls-tree', '--name-only', '-z', this.base]))
+    if (top.some((name) => reserved(name, '')))
+      throw new Error('pinned checkout contains a reserved workspace path')
+    await ok(git, ['symbolic-ref', 'HEAD', ref])
+    await ok(git, ['update-ref', 'HEAD', this.base])
+    await ok(git, ['config', 'core.bare', 'false'])
+    await ok(git, ['read-tree', '--reset', '-u', this.base], { cwd: this.cwd, workTree: this.cwd })
+    mkdirSync(`${this.cwd}/.git`, { mode: 0o700 })
+    mkdirSync(`${this.gitDir}/info`, { mode: 0o700, recursive: true })
+    writeFileSync(`${this.gitDir}/info/exclude`, `/${ATTACHMENTS_DIR}\n/${TASK_SCRATCH_DIR}\n`)
   }
 
   async prepare(mirror: string, branch: string, signal: AbortSignal): Promise<void> {
@@ -522,16 +579,40 @@ export class NodeCheckout {
     } finally {
       rmSync(seed, { recursive: true, force: true })
     }
-    const top = splitPaths(await ok(git, ['ls-tree', '--name-only', '-z', this.base]))
-    if (top.some((name) => reserved(name, '')))
-      throw new Error('pinned checkout contains a reserved workspace path')
-    await ok(git, ['symbolic-ref', 'HEAD', ref])
-    await ok(git, ['update-ref', 'HEAD', this.base])
-    await ok(git, ['config', 'core.bare', 'false'])
-    await ok(git, ['read-tree', '--reset', '-u', this.base], { cwd: this.cwd, workTree: this.cwd })
-    mkdirSync(`${this.cwd}/.git`, { mode: 0o700 })
-    mkdirSync(`${this.gitDir}/info`, { mode: 0o700, recursive: true })
-    writeFileSync(`${this.gitDir}/info/exclude`, `/${ATTACHMENTS_DIR}\n/${TASK_SCRATCH_DIR}\n`)
+    await this.checkoutPinned(git, ref)
+  }
+
+  async prepareFromBundle(bundle: Uint8Array, branch: string, signal: AbortSignal): Promise<void> {
+    if (!oid.test(this.base)) throw new Error('invalid pinned Git base')
+    const bundlePath = `${this.directory}/source.bundle`
+    mkdirSync(this.gitDir, { mode: 0o700 })
+    mkdirSync(this.cwd, { mode: 0o700 })
+    const git = gitAt(this.gitDir, signal)
+    await initGit(git, this.base)
+    const ref = `refs/heads/${branch}`
+    await ok(git, ['check-ref-format', ref])
+    writeFileSync(bundlePath, bundle, { mode: 0o600 })
+    try {
+      await ok(
+        git,
+        [
+          'fetch',
+          '--no-tags',
+          '--no-write-fetch-head',
+          '--no-recurse-submodules',
+          bundlePath,
+          'refs/heads/pinned',
+        ],
+        { local: true },
+      )
+      const type = await git(['cat-file', '-t', this.base])
+      if (type.exitCode !== 0 || type.stdout.trim() !== 'commit') {
+        throw new Error('pinned Git base is not a commit available in the controller bundle')
+      }
+    } finally {
+      rmSync(bundlePath, { force: true })
+    }
+    await this.checkoutPinned(git, ref)
   }
 
   private async withSnapshot<T>(

@@ -63,6 +63,10 @@ status:
 serve:
     if command -v nix >/dev/null 2>&1; then exec nix develop -c bun serve; else exec bun serve; fi
 
+# Start a node from the TypeScript source while developing
+node-start config:
+    bun run packages/cli/src/index.ts node start --config "{{config}}"
+
 # Build and run the isolated workflow lab (Linux with bubblewrap)
 workflow-lab:
     exec bun --no-env-file run packages/server/src/workflow-lab.ts

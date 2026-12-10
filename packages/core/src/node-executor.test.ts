@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import type { AgentOutcome } from './drivers/types.ts'
 import type { AgentEvent } from './events.ts'
 import { exec, execOk } from './exec.ts'
+import { createCommitBundle } from './node-checkout.ts'
 import type { NodeConfig } from './node-config.ts'
 import { makeNodeExecutor } from './node-executor.ts'
 import type { NodeLease } from './node-registry.ts'
@@ -214,7 +215,7 @@ test('exports a bounded, applicable delta including binary, renames, and deletio
     entries: [{ path: 'docs/note.txt', content: Buffer.from('attachment').toString('base64') }],
   })
   const replies = await run({ kind: 'replies.prepare', round: 1, schema: { type: 'array' } })
-  expect(replies).toEqual({ agentPath: '/workspace/.amagi-tmp/review-replies-1.json' })
+  expect(replies).toEqual({ agentPath: '.amagi-tmp/review-replies-1.json' })
   writeFileSync(join(cwd, '.amagi-tmp', 'review-replies-1.json'), '[]')
   await expect(run({ kind: 'replies.read', round: 1 })).resolves.toBe('[]')
   await expect(run({ kind: 'attachments' })).resolves.toEqual(['.amagi-attachments/docs/'])
@@ -396,28 +397,19 @@ test('a live agent can only consume its correlated typed response', async () => 
   await testExecutor.stop(lease)
 })
 
-test('Antigravity advertises its isolation limit without probing or launching a native runtime', async () => {
+test('advertises host harness readiness for agy, opencode, and omp profiles', async () => {
   config.profiles.trusted = { kind: 'agy' }
   const executor = makeNodeExecutor(config, {
     ...runtime,
-    harnessStatus: async () => {
-      throw new Error('an unsupported profile must not be probed')
-    },
-    startAgent: async () => {
-      throw new Error('an unsupported profile must not be launched')
-    },
+    harnessStatus: async (profile) => ({ ready: profile.kind === 'agy' }),
   })
   expect((await executor.hello()).workers).toEqual([
     {
       id: lease.workerId,
       kind: 'agy',
-      ready: false,
-      reason: expect.stringContaining('isolation has not been qualified'),
+      ready: true,
     },
   ])
-  testExecutor = executor
-  await expect(prepare()).rejects.toThrow('invalid node worker profile')
-  expect(calls).toEqual([])
 })
 
 test('reconciles owned attempt and seed paths but no sibling resources', async () => {
@@ -429,4 +421,82 @@ test('reconciles owned attempt and seed paths but no sibling resources', async (
   await testExecutor.reconcile()
   expect(stops).toEqual(['sandbox-reconcile', 'harness-reconcile'])
   expect(attemptEntries()).toEqual(['unowned'])
+})
+
+test('prepares a workspace from a controller Git bundle when no local mirror exists', async () => {
+  const mirror = config.repos.project
+  assert(mirror !== undefined)
+  const sourceRepo = join(root, 'repository')
+  writeFileSync(join(sourceRepo, 'untracked-secret.txt'), 'do not ship\n')
+  rmSync(mirror, { recursive: true, force: true })
+
+  const executor = makeNodeExecutor(config, {
+    ...runtime,
+    fetchBundle: async (_cfg, leaseId, signal) => {
+      expect(leaseId).toBe(lease.leaseId)
+      return createCommitBundle(sourceRepo, base, signal)
+    },
+  })
+
+  const hello = await executor.hello()
+  expect(hello.repos).toEqual(['project'])
+  expect(hello.repoBases).toBeUndefined()
+
+  await executor.run(
+    lease,
+    crypto.randomUUID(),
+    { kind: 'prepare', branch: 'amagi/T-bundle', setupCommand: 'approved setup' },
+    async (event) => {
+      emitted.push(event)
+    },
+    new AbortController().signal,
+  )
+  expect(readFileSync(join(cwd, 'pin.txt'), 'utf8')).toBe('pinned\n')
+  expect(existsSync(join(cwd, 'untracked-secret.txt'))).toBe(false)
+  await expect(
+    executor.run(
+      lease,
+      crypto.randomUUID(),
+      { kind: 'git', verb: 'merge-base' },
+      async () => {},
+      new AbortController().signal,
+    ),
+  ).resolves.toBe(base)
+  await executor.stop(lease)
+})
+
+test('runs a workflow terminal command inside the node sandbox with env', async () => {
+  const seen: Array<{ command: string; env?: Record<string, string> }> = []
+  const executor = makeNodeExecutor(config, {
+    ...runtime,
+    sandbox: async (_cfg, current, workspaceDir) => {
+      cwd = workspaceDir
+      return {
+        name: current.workspaceId,
+        label: current.workspaceId,
+        async run(command, opts) {
+          seen.push({ command, ...(opts?.env === undefined ? {} : { env: opts.env }) })
+          return { exitCode: 0, stdout: 'hello from node\n', stderr: '' }
+        },
+        async stop() {},
+      }
+    },
+  })
+  await executor.run(
+    lease,
+    crypto.randomUUID(),
+    { kind: 'prepare', branch: 'amagi/T-term', setupCommand: 'approved setup' },
+    async () => {},
+    new AbortController().signal,
+  )
+  const result = await executor.run(
+    lease,
+    crypto.randomUUID(),
+    { kind: 'terminal', command: 'echo "$TOPIC"', env: { TOPIC: 'demo' } },
+    async () => {},
+    new AbortController().signal,
+  )
+  expect(result).toEqual({ exitCode: 0, output: 'hello from node\n' })
+  expect(seen).toContainEqual({ command: 'echo "$TOPIC"', env: { TOPIC: 'demo' } })
+  await executor.stop(lease)
 })

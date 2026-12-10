@@ -301,6 +301,11 @@ export function createRemoteTaskWorkspace(
     snapshot: () => command<string>({ kind: 'snapshot' }),
     attachments: () => command<string[]>({ kind: 'attachments' }),
     check: (signal) => command<CheckResult[]>({ kind: 'check' }, signal),
+    terminal: (cmd, env, signal) =>
+      command<{ exitCode: number; output: string }>(
+        { kind: 'terminal', command: cmd, ...(env === undefined ? {} : { env }) },
+        signal,
+      ),
     reviewChanges: (previousSnapshot) =>
       command<{ diff: string; changedFiles: string[] }>({ kind: 'review', previousSnapshot }),
     async reviewReplies(round, schema) {
@@ -309,7 +314,8 @@ export function createRemoteTaskWorkspace(
         round,
         schema,
       })
-      if (agentPath !== `/workspace/${TASK_SCRATCH_DIR}/review-replies-${round}.json`) {
+      const relativePath = `${TASK_SCRATCH_DIR}/review-replies-${round}.json`
+      if (agentPath !== relativePath && agentPath !== `/workspace/${relativePath}`) {
         throw new Error('Node returned an invalid review replies path')
       }
       return {

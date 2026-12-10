@@ -211,6 +211,8 @@ function CommandPalette() {
     { to: '/inbox', label: 'Inbox' },
     { to: '/activity', label: 'Activity' },
     { to: '/sessions', label: 'Sessions' },
+    { to: '/worker-nodes', label: 'Worker nodes' },
+    { to: '/worker-profiles', label: 'Worker profiles' },
     { to: '/settings', label: 'Settings' },
   ].filter((p) => q === '' || p.label.toLowerCase().includes(q))
   const results: { key: string; to: string; label: string; hint: string; task: boolean }[] = [
@@ -483,6 +485,8 @@ const NAV_ITEMS: {
     | '/git'
     | '/sessions'
     | '/seats'
+    | '/worker-nodes'
+    | '/worker-profiles'
     | '/settings'
     | '/diagnostics'
     | '/manual'
@@ -498,6 +502,8 @@ const NAV_ITEMS: {
   { to: '/git', label: 'Git history', icon: 'activity' },
   { to: '/sessions', label: 'Sessions', icon: 'sessions' },
   { to: '/seats', label: 'Seats', icon: 'agent' },
+  { to: '/worker-nodes', label: 'Worker nodes', icon: 'gauge' },
+  { to: '/worker-profiles', label: 'Worker profiles', icon: 'agent' },
   { to: '/settings', label: 'Settings', icon: 'settings' },
   { to: '/diagnostics', label: 'Diagnostics', icon: 'gauge' },
   { to: '/manual', label: 'Manual', icon: 'book' },
@@ -698,9 +704,12 @@ export function RootLayout() {
   const warningScope = taskRepoFilter ?? selected
   const warningRepos = repos?.filter((repo) => !warningScope || repo.key === warningScope) ?? []
   const workflowEditor = pathname === '/workflows'
+  const workerShell = pathname === '/worker-nodes' || pathname === '/worker-profiles'
+  const edgeToEdge = workflowEditor || workerShell
   const fullBleed = pathname === '/chat'
   const wide = fullBleed || pathname === '/tasks' || pathname.startsWith('/tasks/')
-  const allowsNoRepos = pathname === '/settings' || workflowEditor
+  const allowsNoRepos =
+    pathname === '/settings' || pathname === '/worker-profiles' || workflowEditor
   const [idleNotice, setIdleNotice] = useState<{ title: string; body: string } | null>(null)
   const [desktopFailure, setDesktopFailure] = useState<{ title: string; body: string } | null>(null)
 
@@ -775,7 +784,9 @@ export function RootLayout() {
           bannerVisible={!warningScope || bannerVisible}
           setBannerVisible={updateBannerVisible}
         />
-        <div className={`workspace${workflowEditor ? ' h-dvh overflow-hidden' : ''}`}>
+        <div
+          className={`workspace${workflowEditor ? ' h-dvh overflow-hidden' : workerShell ? ' md:h-dvh md:overflow-hidden' : ''}`}
+        >
           <SidebarTrigger
             aria-label="Open navigation"
             title="Open navigation"
@@ -788,7 +799,7 @@ export function RootLayout() {
           />
           <main
             className={
-              workflowEditor
+              edgeToEdge
                 ? 'flex min-h-0 min-w-0 flex-1 flex-col'
                 : `mx-auto w-full flex-1 px-4 py-6 sm:px-6${fullBleed ? '' : ' pt-16 md:pt-6'}${wide ? '' : ' max-w-6xl'}`
             }

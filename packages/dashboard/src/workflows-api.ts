@@ -1,5 +1,5 @@
 import type { ExecResult } from '@amagi/core'
-import type { WorkflowLaunchOptions } from '@amagi/core/run-service'
+import type { NodeAssignment, WorkflowLaunchOptions } from '@amagi/core/run-service'
 import type { TaskWorkflow } from '@amagi/core/workflow'
 import { apiBase } from './api.ts'
 
@@ -54,7 +54,7 @@ export async function startWorkflowTask(
   repo: string,
   workflowId: string,
   inputs: Record<string, string>,
-  options: WorkflowLaunchOptions,
+  options: WorkflowLaunchOptions | { assignment: NodeAssignment },
   signal?: AbortSignal,
 ): Promise<{ id: string }> {
   const response = await fetch(`${apiBase}/api/repos/${encodeURIComponent(repo)}/tasks`, {

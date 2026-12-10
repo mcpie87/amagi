@@ -4,6 +4,7 @@ import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { z } from 'zod'
+import type { NodeReportedModels } from './models.ts'
 import {
   NODE_PROTOCOL_VERSION,
   type NodeLease,
@@ -53,6 +54,10 @@ type Assignment = z.infer<typeof nodeAssignment>
 type CancelReason = z.infer<typeof nodeCancelReason>
 type LeaseState = 'offered' | 'active' | 'quarantined' | 'stopped' | 'succeeded' | 'failed'
 type RepoCapabilities = Pick<Hello, 'repoBases' | 'repoSetup'>
+type CapabilityMetadata = RepoCapabilities & {
+  health?: NonNullable<Hello['health']> & { reportedAt: number }
+  models?: Hello['models']
+}
 type OfferConstraints = Pick<Assignment, 'workerKind' | 'setupDigest'>
 
 export type NodeLeaseStatus = NodeLease & {
@@ -73,8 +78,9 @@ export type NodeAssignmentSummary = {
   state: 'offered' | 'active' | 'quarantined'
 }
 
-export type NodeCapabilities = RepoCapabilities & {
+export type NodeCapabilities = CapabilityMetadata & {
   id: string
+  token: string | null
   allowedRepos: string[]
   allowedWorkers: string[]
   repos: Hello['repos']
@@ -90,6 +96,7 @@ export type NodeCapabilities = RepoCapabilities & {
 
 type NodeRow = {
   id: string
+  token: string | null
   allowed_repos: string
   allowed_workers: string
   repos: string
@@ -151,11 +158,12 @@ function pinnedLease(lease: LeaseRow, expiresAt = lease.expires_at): NodeLease {
 function nodeCapabilities(node: NodeRow, now: number): NodeCapabilities {
   return {
     id: node.id,
+    token: node.revoked ? null : node.token,
     allowedRepos: JSON.parse(node.allowed_repos) as string[],
     allowedWorkers: JSON.parse(node.allowed_workers) as string[],
     repos: JSON.parse(node.repos) as Hello['repos'],
     workers: JSON.parse(node.workers) as Hello['workers'],
-    ...(JSON.parse(node.capabilities) as RepoCapabilities),
+    ...(JSON.parse(node.capabilities) as CapabilityMetadata),
     slots: node.slots,
     draining: Boolean(node.draining),
     revoked: Boolean(node.revoked),
@@ -230,6 +238,7 @@ export class NodeRegistry {
         create table if not exists nodes (
           id text primary key not null,
           verifier blob not null,
+          token text,
           allowed_repos text not null,
           allowed_workers text not null,
           repos text not null default '[]',
@@ -317,6 +326,12 @@ export class NodeRegistry {
               .query('update nodes set last_seen_at = presence_until - ? where presence_until > 0')
               .run(NODE_HEARTBEAT_TTL_MS)
           }
+          if (!columns.some(({ name }) => name === 'token')) {
+            this.db.exec('alter table nodes add column token text')
+          }
+          if (!columns.some(({ name }) => name === 'protocol_version')) {
+            this.db.exec('alter table nodes add column protocol_version integer not null default 0')
+          }
         })
         .immediate()
     } catch (error) {
@@ -356,9 +371,9 @@ export class NodeRegistry {
         const verifier = createHash('sha256').update(token).digest()
         this.db
           .query(`
-        insert into nodes (id, verifier, allowed_repos, allowed_workers) values (?, ?, ?, ?)
+        insert into nodes (id, verifier, token, allowed_repos, allowed_workers) values (?, ?, ?, ?, ?)
       `)
-          .run(id, verifier, JSON.stringify(repos), JSON.stringify(workers))
+          .run(id, verifier, token, JSON.stringify(repos), JSON.stringify(workers))
         provision(token)
       })
       .immediate()
@@ -378,7 +393,7 @@ export class NodeRegistry {
     parse(nodeId, id)
     return this.update(() => {
       const { changes } = this.db
-        .query('update nodes set revoked = 1 where id = ? and revoked = 0')
+        .query('update nodes set revoked = 1, token = null where id = ? and revoked = 0')
         .run(id)
       if (changes === 0) return false
       this.db
@@ -387,6 +402,39 @@ export class NodeRegistry {
         where node_id = ? and ${cancellable}
       `)
         .run(id)
+      return true
+    })
+  }
+
+  remove(id: string): boolean {
+    parse(nodeId, id)
+    return this.update(() => {
+      const row = this.db
+        .query<{ revoked: 0 | 1 }, [string]>('select revoked from nodes where id = ?')
+        .get(id)
+      if (row === null) return false
+      if (!row.revoked) {
+        throw new NodeProtocolError(409, 'Execution node must be revoked before deleting')
+      }
+      if (
+        this.db
+          .query(`select 1 from node_leases where node_id = ? and ${holdsSeat} limit 1`)
+          .get(id) !== null
+      ) {
+        throw new NodeProtocolError(409, 'Execution node still has active or quarantined leases')
+      }
+      this.db
+        .query(
+          'delete from node_attempt_events where lease_id in (select id from node_leases where node_id = ?)',
+        )
+        .run(id)
+      this.db
+        .query(
+          'delete from node_commands where lease_id in (select id from node_leases where node_id = ?)',
+        )
+        .run(id)
+      this.db.query('delete from node_leases where node_id = ?').run(id)
+      this.db.query('delete from nodes where id = ?').run(id)
       return true
     })
   }
@@ -418,6 +466,8 @@ export class NodeRegistry {
           JSON.stringify({
             repoBases: filterRepos(capabilities.repoBases),
             repoSetup: filterRepos(capabilities.repoSetup),
+            health: capabilities.health,
+            models: capabilities.models,
           }),
           id,
         )
@@ -470,6 +520,27 @@ export class NodeRegistry {
       .map((node) => nodeCapabilities(node, now))
   }
 
+  /** Aggregates harness models reported by currently online nodes. */
+  reportedModels(): NodeReportedModels {
+    const merged = new Map<string, { models: Set<string>; nodeIds: string[] }>()
+    for (const node of this.listCapabilities()) {
+      if (!node.online || node.models === undefined) continue
+      for (const [kind, list] of Object.entries(node.models)) {
+        if (list === undefined || list.length === 0) continue
+        const entry = merged.get(kind) ?? { models: new Set<string>(), nodeIds: [] }
+        for (const model of list) entry.models.add(model)
+        if (!entry.nodeIds.includes(node.id)) entry.nodeIds.push(node.id)
+        merged.set(kind, entry)
+      }
+    }
+    return Object.fromEntries(
+      [...merged.entries()].map(([kind, entry]) => [
+        kind,
+        { models: [...entry.models], nodeIds: entry.nodeIds },
+      ]),
+    )
+  }
+
   listAssignments(): NodeAssignmentSummary[] {
     return this.update(() =>
       this.db
@@ -518,7 +589,11 @@ export class NodeRegistry {
         .run(
           JSON.stringify(repos),
           JSON.stringify(workers),
-          JSON.stringify(capabilities),
+          JSON.stringify({
+            ...capabilities,
+            health: hello.health === undefined ? undefined : { ...hello.health, reportedAt: now },
+            ...(hello.models === undefined ? {} : { models: hello.models }),
+          }),
           hello.slots,
           Number(draining),
           hello.version,
@@ -539,6 +614,7 @@ export class NodeRegistry {
         repos,
         workers,
         ...capabilities,
+        ...(hello.models === undefined ? {} : { models: hello.models }),
         slots: hello.slots,
         draining,
       }
@@ -575,11 +651,11 @@ export class NodeRegistry {
       if (this.occupancy(pin.nodeId, true) >= node.slots) {
         throw new NodeProtocolError(409, 'node slots are busy')
       }
-      const seatKey = (slotKeys ?? [pin.seat]).find((candidate) =>
-        this.seatState.availableAt(candidate, now),
-      )
-      if (seatKey === undefined) throw new NodeProtocolError(409, 'seat is busy')
       const leaseId = randomBytes(32).toString('base64url')
+      const baseSeat = slotKeys?.[0] ?? pin.seat
+      const seatKey = this.seatState.availableAt(baseSeat, now)
+        ? baseSeat
+        : `${baseSeat}-${pin.nodeId}-${leaseId.slice(0, 6)}`
       const expiresAt = now + NODE_LEASE_TTL_MS
       this.db
         .query(`
@@ -1032,6 +1108,16 @@ export class NodeRegistry {
     return node
   }
 
+  activeLease(id: string, leaseId: string): NodeLease {
+    parse(nodeId, id)
+    parse(nodeToken, leaseId)
+    return this.update(() => {
+      const lease = this.ownedLease(id, leaseId)
+      if (lease.state !== 'active') throw new NodeProtocolError(409, 'lease is not active')
+      return pinnedLease(lease)
+    })
+  }
+
   private lease(leaseId: string): LeaseRow | null {
     return this.db.query<LeaseRow, [string]>('select * from node_leases where id = ?').get(leaseId)
   }
@@ -1052,7 +1138,8 @@ export class NodeRegistry {
     return (
       (JSON.parse(node.repos) as Hello['repos']).includes(pin.repo) &&
       (repoBases === undefined ||
-        (Object.hasOwn(repoBases, pin.repo) && repoBases[pin.repo]?.includes(pin.base) === true)) &&
+        !Object.hasOwn(repoBases, pin.repo) ||
+        repoBases[pin.repo]?.includes(pin.base) === true) &&
       (pin.setupDigest === undefined || repoSetup?.[pin.repo] === pin.setupDigest) &&
       (JSON.parse(node.workers) as Hello['workers']).some(
         ({ id, ready, kind }) =>

@@ -1,5 +1,6 @@
 import { isIPv4 } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
+import { createCommitBundle } from '@amagi/core/node-checkout'
 import {
   NodeProtocolError,
   nodeEvents,
@@ -11,11 +12,10 @@ import {
 } from '@amagi/core/node-protocol'
 import type { NodeRegistry } from '@amagi/core/node-registry'
 import { type Context, Hono } from 'hono'
-import type { output, ZodType } from 'zod'
+import { type output, type ZodType, z } from 'zod'
 
 export type NodeRouteEnv = {
   Bindings: {
-    nodeSecureTransport?: boolean
     trustedProxyHttps?: boolean
     trustedProxyHost?: string
   }
@@ -33,7 +33,6 @@ export function loopbackNodeBindings(
   req: Request,
   listenerHost: string | undefined,
   peerAddress: string | undefined,
-  allowHttp: boolean,
   trustProxy: boolean,
   proxyHost?: string,
 ): NodeRouteEnv['Bindings'] {
@@ -42,7 +41,6 @@ export function loopbackNodeBindings(
   const trustedProxyHttps =
     loopback && trustProxy && req.headers.get('x-forwarded-proto') === 'https'
   const bindings: NodeRouteEnv['Bindings'] = {
-    nodeSecureTransport: trustedProxyHttps || (loopback && allowHttp),
     trustedProxyHttps,
   }
   if (trustedProxyHttps && proxyHost && req.headers.get('host')?.toLowerCase() === proxyHost) {
@@ -85,7 +83,12 @@ async function jsonBody(req: Request): Promise<unknown> {
 
 class BodyTooLarge extends Error {}
 
-export function createNodeRoutes(nodes: NodeRegistry | undefined) {
+const nodeBundleRequest = z.strictObject({ leaseId: nodeToken })
+
+export function createNodeRoutes(
+  nodes: NodeRegistry | undefined,
+  repoPathFor?: (repo: string) => string | undefined,
+) {
   type NodeContext = Context<NodeRouteEnv>
   const post =
     <S extends ZodType>(
@@ -100,9 +103,6 @@ export function createNodeRoutes(nodes: NodeRegistry | undefined) {
     async (c: NodeContext) => {
       c.header('Cache-Control', 'no-store')
       if (nodes === undefined) return c.json({ error: 'node API unavailable' }, 404)
-      if (!(c.env?.nodeSecureTransport ?? new URL(c.req.url).protocol === 'https:')) {
-        return c.json({ error: 'secure node transport required' }, 403)
-      }
       const id = nodeId.safeParse(c.req.param('node'))
       const token = nodeToken.safeParse(BEARER.exec(c.req.header('authorization') ?? '')?.[1])
       if (!id.success || !token.success || !nodes.authenticate(id.data, token.data)) {
@@ -156,9 +156,28 @@ export function createNodeRoutes(nodes: NodeRegistry | undefined) {
       '/v1/:node/complete',
       post(nodeStopCompletion, (registry, id, input, c) => c.json(registry.complete(id, input))),
     )
+    .post(
+      '/v1/:node/bundle',
+      post(nodeBundleRequest, async (registry, id, input, c) => {
+        const lease = registry.activeLease(id, input.leaseId)
+        const repoPath = repoPathFor?.(lease.repo)
+        if (repoPath === undefined) {
+          return c.json({ error: 'repository not available on controller' }, 404)
+        }
+        const bundle = await createCommitBundle(repoPath, lease.base, c.req.raw.signal)
+        return new Response(Buffer.from(bundle), {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'cache-control': 'no-store',
+          },
+        })
+      }),
+    )
     .all('*', (c) => c.json({ error: 'unknown node route' }, 404))
     .onError((err, c) => {
       if (err instanceof NodeProtocolError) return c.json({ error: err.message }, err.status)
+      console.error('node route error:', err)
       return c.json({ error: 'node request failed' }, 500)
     })
 }

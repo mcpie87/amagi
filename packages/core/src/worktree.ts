@@ -65,6 +65,11 @@ export function taskIdFromBranch(branch: string, knownIds: readonly string[]): s
   return best
 }
 
+/** The task id in an amagi-authored branch `amagi/<id>-<slug>`, or null when the branch is not amagi's. */
+export function taskIdFromAmagiBranch(branch: string): string | null {
+  return branch.match(/^amagi\/([a-z]+-[a-z0-9.]+)(?:-|$)/)?.[1] ?? null
+}
+
 export function worktreeDirName(repoName: string, taskId: string, title: string): string {
   return `${repoName}-${taskId}-${slugify(title)}`
 }

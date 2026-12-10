@@ -57,7 +57,7 @@ PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH=/absolute/path/to/pw_run.sh just test-e2e
 
 ### Dashboard
 
-The dashboard is the shared control room for the connected server. A persistent sidebar navigates between the pages; the header shows the live connection status (streaming, reconnecting, or connecting), the runner status indicator (how many capacity slots are busy), and a **Search** command palette (`Ctrl/Cmd+K`) that jumps to any page or task. On narrow screens the sidebar collapses behind a menu button, and the page content is inert while it is open. The repo selector and the button to register another repository live at the bottom of the sidebar. Six pages, plus a per-task detail:
+The dashboard is the shared control room for the connected server. A persistent sidebar navigates between pages; the header shows the live connection status (streaming, reconnecting, or connecting), the runner status indicator (how many capacity slots are busy), and a **Search** command palette (`Ctrl/Cmd+K`) that jumps to any page or task. On narrow screens the sidebar collapses behind a menu button, and the page content is inert while it is open. The repo selector and the button to register another repository live at the bottom of the sidebar.
 
 Choose **All repositories** in the bottom-left selector to see tasks, runs, inbox items, activity, sessions, seat usage, and Git history across the workspace. Rows and actions keep their own repository. Choose a repository to start a chat.
 
@@ -70,8 +70,10 @@ The **Chat** page's harness and model controls open with curated, configured and
 - **Activity** is a feed of everything that happened across runs - claims, state changes, checks, commits, PRs, questions, retries, and errors - newest first, linked to the task.
 - **Sessions** accounts for agent usage: total sessions, average duration, tokens used and cached, a breakdown by model and harness, and the recent sessions.
 - **Seats** shows the selected repository's seat activity alongside shared fleet capacity. Use **Show all repositories** to see who is using or waiting for seats across the fleet.
+- **Worker nodes** shows [execution node health and capacity](#execution-nodes) across all repositories.
+- **Worker profiles** (`/worker-profiles`) manages shared harness, model, and effort presets.
 - **Workflows** shares a workflow library across repositories.
-- **Settings** manages repository configuration, agent profiles, seats and watchers.
+- **Settings** manages repository configuration, seats and watchers.
 - **Task detail** shows the issue, worktree, live workflow steps, logs, review and PR. On wide screens, the **Run** tab places workflow steps, selected step output, and run details side by side. The step list shows each step's type, such as Agent, Human, or Terminal. Task state changes are recorded in **Activity**. Start a ready task with a saved workflow. Approve or reject the reviewed plan on the task page or in the Inbox.
 
 The dashboard streams events for a single repository and polls the board in **All repositories** mode. An open task detail still receives live events.
@@ -93,8 +95,6 @@ bun run packages/cli/src/index.ts <command>
 | `status` | Show the run queue and any open questions |
 | `ask` | Ask the human a question and block for the answer |
 | `answer <id> "<text>"` | Answer a waiting question shown by `status` |
-| `check-prs` | List GitHub PRs and dispatch an agent to resolve any conflicts against the base branch |
-| `respond-to-mentions` | Watch open PRs for @agent mentions; the LLM classifies each one and responds by fixing, explaining, logging a task, or asking for clarification |
 | `clean` | Remove worktrees and branches for terminal tasks (dry run by default) |
 | `config` | Print the resolved configuration and where it came from |
 | `repos` | List registered repositories and their readiness diagnostics |
@@ -187,11 +187,11 @@ run`) relies on the tracker's atomic claim to avoid double-claiming.
 
 ## Execution nodes
 
-The controller runs `amagi serve`, owns the tracker claim, workflow state, operator questions and GitLab credentials, and publishes merge requests. A Linux execution node runs the assigned workspace, project commands and native subscription agents. It makes outbound HTTPS requests to the controller and needs no inbound listener. Run the node under a dedicated unprivileged user with local rootless Podman and private state. Use the same Amagi version on both hosts.
+The controller runs `amagi serve`, owns the tracker claim, workflow state, operator questions and forge credentials, and publishes to GitHub, Forgejo or GitLab. A Linux execution node runs the assigned workspace, project commands and native subscription agents. It makes outbound HTTP or HTTPS requests to the controller and needs no inbound listener. Run the node under a dedicated unprivileged user with local rootless Podman and private state. Use the same Amagi version on both hosts.
 
 ### Enroll and start
 
-This example uses repository key `project`, Worker ID `codex-node` and node ID `linux-1`. On the controller, configure the GitLab token and set the repository's `.amagi/config.toml` to match its checked-out project:
+This example uses repository key `project`, Worker ID `codex-node`, node ID `linux-1`, and GitLab. On the controller, configure credentials for your forge and set the repository's `.amagi/config.toml` to match its checked-out project. Use `github`, `forgejo` or `gitlab` as the forge kind.
 
 ```toml
 [repo]
@@ -234,9 +234,13 @@ amagi node register linux-1 --repo project --worker codex-node \
 AMAGI_NODE_TRUST_LOOPBACK_PROXY=1 AMAGI_HTTPS_PROXY_HOST=amagi.example.org amagi serve
 ```
 
-Put a TLS reverse proxy on the controller host. Forward to `127.0.0.1:7777`, preserve the external `Host` exactly as configured in `AMAGI_HTTPS_PROXY_HOST`, and overwrite `X-Forwarded-Proto` with `https` on the TLS listener. Do not forward a client-supplied value for that header. Do not expose the backend listener or share its loopback trust with untrusted local processes. Allow the node's 25-second long polls through the proxy and do not buffer dashboard SSE. Open the controller's printed single-use login path on the HTTPS origin to establish the dashboard session. The node verifies the TLS certificate and rejects redirects. Do not enable HTTP in production. For local testing only, both `AMAGI_NODE_ALLOW_HTTP=1` on the controller and `allow_http = true` on the node are required, with literal loopback addresses.
+Put a TLS reverse proxy on the controller host. Forward to `127.0.0.1:7777`, preserve the external `Host` exactly as configured in `AMAGI_HTTPS_PROXY_HOST`, and overwrite `X-Forwarded-Proto` with `https` on the TLS listener. Do not forward a client-supplied value for that header. Do not expose the backend listener or share its loopback trust with untrusted local processes. Allow the node's 25-second long polls through the proxy and do not buffer dashboard SSE. Open the controller's printed single-use login path on the HTTPS origin to establish the dashboard session. The node verifies the TLS certificate and rejects redirects.
 
-Instead of CLI enrollment, start the controller first and use **Settings > Workers > Execution nodes** to enroll a node and download its one-time token. The panel shows allowed repositories and Workers, last heartbeat, capacity, readiness reasons and active assignments. Edit permissions or revoke there. The corresponding operator-session API is `GET` or `POST /api/fleet/nodes`, `PUT /api/fleet/nodes/:id/permissions`, and `DELETE /api/fleet/nodes/:id`.
+For plain HTTP, run `amagi serve` without the proxy settings and set `controller` in the node TOML to an `http://` origin, such as `http://127.0.0.1:7777`. For a direct connection from another host, bind the controller to a reachable address and use that address in the URL. No HTTP opt-in is required. HTTP sends the node's bearer token and workflow traffic in cleartext; use HTTPS on untrusted networks. Set `allow_http = false` in the node TOML to require HTTPS on that node.
+
+Instead of CLI enrollment, start the controller first and use **Worker nodes** in the sidebar to enroll a node and download its one-time token. The page shows allowed repositories and Workers, last heartbeat, capacity, readiness reasons, resource usage and active assignments, and lets you edit permissions or revoke nodes there. The corresponding operator-session API is `GET` or `POST /api/fleet/nodes`, `PUT /api/fleet/nodes/:id/permissions`, and `DELETE /api/fleet/nodes/:id`.
+
+Open **Worker nodes** in the sidebar for fleet-wide status, last heartbeat, advertised Worker readiness, and reserved versus total slots. Nodes report their hostname, non-loopback IP addresses, host CPU and memory, and usage of the filesystem that holds their state and attempt worktrees. Finite cgroup v2 CPU and memory limits and usage are listed separately, when readable. A limiting parent cgroup can include other processes. CPU utilization needs two samples. Resources are sampled with the node's capability refresh; offline and revoked nodes show their last sample, not live usage. Upgrade the controller before restarting upgraded nodes.
 
 On the node, create a private directory and provision a standalone Git mirror:
 
@@ -260,7 +264,7 @@ id = "linux-1"
 controller = "https://amagi.example.org"
 token_file = "linux-1.token"
 slots = 1
-state_dir = "state"
+state_dir = "state-linux-1"
 image = "localhost/amagi-project-tools:1"
 
 [repos]
@@ -284,7 +288,9 @@ memory_mib = 2048
 pids = 256
 ```
 
-Relative paths are relative to `node.toml`. The project image supplies `/bin/sh` and the commands needed for setup, checks and agent tools. Optional `[projects.project.services.<name>]` tables take `image`, `env` and optional `command` as an argument array. Use the service name as its DNS name inside the attempt network; no host ports are published. Bake in dependencies that cannot be fetched on the internal network. Setup must match controller `repo.setupCmd` exactly, including whether it is omitted. Checks and service definitions are local to the node.
+Relative paths are relative to `node.toml`. Each node on a machine needs its own `state_dir`. Existing configurations that omit it use `state`; keep that path for the existing node so it can recover its leases and resources. The project image supplies `/bin/sh` and the commands needed for setup, checks and agent tools. Optional `[projects.project.services.<name>]` tables take `image`, `env` and optional `command` as an argument array. Use the service name as its DNS name inside the attempt network; no host ports are published. Bake in dependencies that cannot be fetched on the internal network. Setup must match controller `repo.setupCmd` exactly, including whether it is omitted. Checks and service definitions are local to the node.
+
+`[limits]` applies to each container, not the whole node. For an aggregate cap, put the node process and its Podman containers in the same capped cgroup. `slots` limits concurrent assignments.
 
 Use the native CLI to sign in on the node outside the service. Put Codex's ChatGPT login file `auth.json` in `login_dir`. For `kind = "claude"`, use a Claude image and the native `.credentials.json` file from a personal Pro, Max or Ultra login. Managed and unidentified Claude plans are rejected. The login file must be private, owned by the service user, regular and not linked. The provider image needs the appropriate CLI, `/usr/bin/socat` and the shell utilities used by the offline probe. Claude Code must be version 2.1.285 or a later 2.1 release. Neither `OPENAI_API_KEY` nor an Anthropic API key substitutes for a native login.
 
@@ -292,7 +298,14 @@ Use the native CLI to sign in on the node outside the service. Put Codex's ChatG
 amagi node start --config "$HOME/.config/amagi-node/node.toml"
 ```
 
-The service reconciles owned resources at startup and checks local sandbox isolation. It never pulls container images for a run. Codex and Claude readiness probes run without networking and verify CLI and isolation requirements, the private tool socket, and native login status. A profile with `kind = "agy"` is valid TOML but always reports **Not ready** because Antigravity CLI tool isolation has not been qualified for native subscription credentials. The executor refuses it and the controller cannot assign it. There is no API-key or local fallback.
+When developing Amagi from its checkout, use the `just` recipe instead of an
+installed `amagi` executable:
+
+```bash
+just node-start "$NODE_DIR/crisp-quail.yaml"
+```
+
+Run it from the repository root.
 
 Google documents [streamed JSON and cached login](https://antigravity.google/docs/cli/headless/), but its [terminal sandbox](https://antigravity.google/docs/sandbox/) covers shell commands and `--sandbox` has no effect on unsupported hosts. The CLI also discovers [workspace MCP configuration, hooks and plugins](https://antigravity.google/docs/settings/?tab=cli). The inspected CLI (`agy` 1.5.6) did not expose a flag to restrict all model-facing tools to Amagi's private bridge. Amagi tests stream decoding offline without starting `agy` or reading a login cache.
 
@@ -308,7 +321,7 @@ Node requests use a node-scoped bearer token and a separate `/api/node/v1/:node/
 
 The provider container has its own private, task-scoped login state and only the tool bridge, not a mount of the project checkout. Project commands run in separate containers that do not receive the provider login, controller environment, operator cookie, node token or host runtime socket. Planning and review tools use a read-only workspace with networking disabled. Writable commands and optional services use a private internal network per attempt, and Git metadata stays read-only to the tools. Podman applies CPU, memory and PID limits, drops capabilities and disallows new privileges. The provider container has separate network access for the native CLI. Treat the node host, local images and provisioning account as trusted.
 
-The node returns a patch of at most 16 MiB against the pinned base, not its Git metadata. The controller applies it to a disposable publication worktree with hooks and filters disabled. It rejects protected paths and tooling changes, symlink or submodule changes and invalid or oversized patches. An empty change produces no merge request. The controller alone authors the publication commit, pushes without a force update and opens the GitLab merge request. It checks for an existing request within the same project and can reconcile an ambiguous response by matching the branch, base, head and `amagi` label. A failed check, rejected plan, unsafe patch or lost lease does not authorize publication.
+The node returns a patch of at most 16 MiB against the pinned base, not its Git metadata. The controller applies it to a disposable publication worktree with hooks and filters disabled. It rejects protected paths and tooling changes, symlink or submodule changes and invalid or oversized patches. An empty change produces no pull request. The controller alone authors the publication commit, pushes without a force update and opens the request. It can reconcile an ambiguous response by matching the branch, base and head in the same project and verifying Amagi ownership. A failed check, rejected plan, unsafe patch or lost lease does not authorize publication.
 
 ### Offline fixture and live qualification
 
@@ -316,9 +329,9 @@ The node returns a patch of at most 16 MiB against the pinned base, not its Git 
 nix develop -c bun test packages/server/src/node-workflow.test.ts
 ```
 
-This offline fixture runs a separate node process against an isolated loopback controller with temporary state and a local mirror. It substitutes the sandbox, provider, tracker and GitLab write, while exercising approval, lease and event handling, checks, patch import and the publication boundary. No subscription calls or GitLab writes occur.
+This offline fixture runs a separate node process against an isolated loopback controller with temporary state and a local mirror. It substitutes the sandbox, provider, tracker and forge writes while exercising approval, lease and event handling, checks, patch import and the publication boundary. No subscription calls or forge writes occur.
 
-Live qualification is an operator action. On a disposable GitLab project, follow the enrollment and assignment sequence above with an actual native subscription and trusted local Podman images. Confirm readiness in Fleet, approve the plan, answer an implementation question, and verify that the controller alone creates the commit and merge request. Then check that a stopped or disconnected attempt does not publish and that its seat is not offered again before cleanup. The offline fixture and the offline readiness probe do not qualify a live provider session, a live push, or Antigravity.
+Live qualification is an operator action. On a disposable project, follow the enrollment and assignment sequence above with an actual native subscription and trusted local Podman images. Confirm readiness in Fleet, approve the plan, answer an implementation question, and verify that the controller alone creates the commit and pull request. Then check that a stopped or disconnected attempt does not publish and that its seat is not offered again before cleanup. The offline fixture and the offline readiness probe do not qualify a live provider session, a live push, or Antigravity.
 
 ## The triage worker
 
@@ -345,33 +358,9 @@ completed`. The dashboard's Eligible epics panel remains available to preview
 and manually close epics. Set `watchers.epicClose.enabled = false` to restore
 operator-only closure for a repo.
 
-A per-repo **stall watcher** (`loop.stallWatchIntervalSec`, default 5 minutes)
-runs inside `amagi serve`. If a runner stops reporting liveness, the watcher releases its tracker claim after `loop.stallTimeoutSec` (default 1h). The user can start it again in the recorded worktree. `pr_open` tasks are not stalled runs.
-
 Server shutdown (`SIGINT` or `SIGTERM`, including development watch reloads)
 terminates child processes synchronously, so an agent cannot outlive its runner
 and keep a seat occupied. At startup, interrupted runs are reclaimed with their recorded worktree preserved for a manual restart. Restarting a workflow requires a new plan approval.
-
-A per-repo **PR conflict watcher** (`loop.prCheckIntervalSec`, default 5
-minutes) is the same idea as the mention watcher but for the `check-prs` flow:
-each interval it lists open PRs, and any that conflict with `repo.baseBranch`
-get a resolution agent dispatched on the same code path the `check-prs` CLI
-uses. Ticks are sequential, and a PR is only attempted once per head SHA (the
-attempted head is kept on disk), so an unresolvable conflict is not retried
-until its head changes. Both watchers appear in the dashboard Workers section
-with their own last-run stamp and counters.
-
-The stall watcher's inactivity signal only sees a dead worker, not a stuck
-one. A **doom-loop guard** (`loop.doomEnabled`, default on) runs on the same
-tick and scans the agent event stream of every task with a live worker for
-signs of busy-but-not-progressing work: repeated near-identical tool calls
-(same command or file within `loop.doomToolWindowSec`, e.g. re-running the
-same failing test forever) or a worktree diff that has not changed
-for `loop.doomDiffWindowSec` despite a live worker. When one trips, the guard
-releases the tracker claim (stopping the run) and parks the task in the
-terminal `needs_human` state with the reason, so a human looks instead of the
-next worker re-burning budget on the same loop. Set `doomEnabled = false` to
-turn it off.
 
 ## Configuration
 
@@ -426,11 +415,9 @@ contention does not park a task in `needs_human`, and stopping a queued launch
 still cancels it.
 
 Watcher settings use `[watchers.<kind>]` tables. Set defaults globally and
-override them in a repo's `.amagi/config.toml` when needed. The `mention`,
-`prConflict`, `stall`, and `epicClose` kinds default to enabled; the first two
-can override their harness kind, model, effort, and seat. The
-registered-repository registry separately controls whether the server starts
-watchers for each repo.
+override them in a repo's `.amagi/config.toml` when needed. The `epicClose`
+and `beadsGc` kinds default to enabled. The registered-repository registry
+separately controls whether the server starts watchers for each repo.
 
 Every key below is optional; the table
 below gives the schema and defaults.
@@ -449,19 +436,7 @@ below gives the schema and defaults.
 | `seats[]` | table array | `[]` | Named credential seats, configured with `[[seats]]`; existing string entries remain one-slot seats. |
 | `seats[].name` | string | required | Stable seat identifier referenced by `worker[].seat`. |
 | `seats[].count` | integer | `1` | Number of concurrent slots provided by the credential seat. |
-| `harness.maxProcesses` | integer | `5` | Global-only hard cap (1 to 64) on agent processes running at once on the host: workers, watchers and chats. Editable from the dashboard fleet page. |
-| `watchers.mention.enabled` | boolean | `true` | Enable the per-repository agent-mention watcher. |
-| `watchers.mention.allowedAuthors` | string[] | `[]` | Exact forge usernames whose mentions may trigger responses. Empty or omitted disables mention-triggered responses. |
-| `watchers.mention.kind` | harness kind | `harness.implement.kind` | Harness for mention responses. |
-| `watchers.mention.model` | string | `harness.implement.model` | Model for mention responses. |
-| `watchers.mention.effort` | string | `harness.implement.effort` | Reasoning effort for mention responses. |
-| `watchers.mention.seat` | string | `harness.implement.seat`, then kind | Seat used for mention responses. |
-| `watchers.prConflict.enabled` | boolean | `true` | Enable the per-repository PR conflict watcher. |
-| `watchers.prConflict.kind` | harness kind | `harness.implement.kind` | Harness for conflict resolution. |
-| `watchers.prConflict.model` | string | `harness.implement.model` | Model for conflict resolution. |
-| `watchers.prConflict.effort` | string | `harness.implement.effort` | Reasoning effort for conflict resolution. |
-| `watchers.prConflict.seat` | string | `harness.implement.seat`, then kind | Seat used for conflict resolution. |
-| `watchers.stall.enabled` | boolean | `true` | Enable the per-repository stall watcher. It does not spawn an agent and has no harness fields. |
+| `harness.maxProcesses` | integer | `5` | Global-only hard cap (1 to 64) on agent processes running at once on the host: workers and chats. Editable from Global settings. |
 | `watchers.epicClose.enabled` | boolean | `true` | Enable automatic closure of beads epics whose children are all complete while `amagi serve` runs. |
 | `repo.baseBranch` | string | `"main"` | Branch new worktrees and PRs are based on. |
 | `repo.worktreeRoot` | string | `~/.cache/amagi/worktrees` (`$XDG_CACHE_HOME/amagi/worktrees`) | Where per-task worktrees are created. `~` is expanded. |
@@ -470,7 +445,6 @@ below gives the schema and defaults.
 | `tracker.kind` | `"beads"` \| `"github"` \| `"forgejo"` | `"beads"` | Issue source. `github`/`forgejo` use the `gh`/`tea` CLIs and label an issue `amagi-claimed` in place of a real lease. |
 | `forge.kind` | `"github"` \| `"gitlab"` \| `"forgejo"` | `"github"` | Where pull requests are opened; exactly one per repo, also pickable in the dashboard's repository settings. `github` uses `gh`; `gitlab` uses `glab` (merge requests, `glab api` for state, notes and labels); `forgejo` uses `tea` to create pull requests and post comments, with API reads for PR state and metadata. All are token-only and never require an interactive login. |
 | `forge.remote` | string | `"origin"` | Git remote pushed before opening the PR. |
-| `forge.agentHandle` | string | `"chise-maru"` | Forge handle (without the `@`) the agent is pinged under on PRs; `respond-to-mentions` responds to mentions of it. |
 | `harness.implement.kind` | `"claude"` \| `"codex"` \| `"opencode"` \| `"omp"` | `"claude"` | Fallback harness configuration for runs not routed through a worker. |
 | `harness.implement.model` | string | *(harness default)* | Model name passed through to the harness, e.g. `"claude-opus-5"`. |
 | `harness.implement.effort` | string | *(harness default)* | Reasoning effort passed through (e.g. `low`/`medium`/`high`/`xhigh` for claude). |
@@ -481,14 +455,7 @@ below gives the schema and defaults.
 | `harness.triage.effort` | string | *(harness default)* | Same shape as `harness.implement.effort`. |
 | `harness.triage.permissions` | `"workspace-write"` \| `"bypass"` | `"workspace-write"` | Same shape as `harness.implement.permissions`. |
 | `harness.triage.extraArgs` | string[] | `[]` | Same shape as `harness.implement.extraArgs`. |
-| `loop.prCheckIntervalSec` | integer >= 1 | `300` | How often the PR conflict watcher scans open PRs and dispatches a resolution agent per one conflicting with `repo.baseBranch`. Each PR is only attempted once per head SHA, so the default 5 minutes stays inside GitHub REST rate limits. |
-| `loop.stallWatchIntervalSec` | integer >= 1 | `300` | How often the stall watcher scans in-progress tasks for a worker that stopped heartbeating. Only reads the local store, so the default 5 minutes is cheap. |
 | `loop.epicCloseIntervalSec` | integer >= 1 | `300` | How often `amagi serve` closes beads epics eligible under `bd epic close-eligible`. |
-| `loop.stallTimeoutSec` | integer >= 60 | `3600` | How long a task may sit in an in-progress state with no worker heartbeat before the stall watcher reclaims it: it releases the tracker claim so the issue is ready again and parks the task back to `claimed`, keeping the worktree for the next worker to resume. |
-| `loop.doomEnabled` | boolean | `true` | Doom-loop guard: the stall watcher also scans tasks with a live worker for busy-but-not-progressing agents and stops the run. Set false to disable. |
-| `loop.doomToolWindowSec` | integer >= 1 | `600` | Repeated near-identical tool calls (same command or file) within this many seconds trip the guard. |
-| `loop.doomToolRepeat` | integer >= 2 | `20` | How many near-identical tool calls within the window trip the guard. |
-| `loop.doomDiffWindowSec` | integer >= 60 | `1800` | A live worker whose worktree diff has not changed for this many seconds trips the guard. |
 | `loop.questionTimeoutSec` | integer >= 10 | `540` | How long `amagi ask` itself blocks for an answer before returning control to the agent. Kept under the 600s Bash timeout harnesses impose on tool calls. |
 | `loop.questionParkTimeoutSec` | integer >= 1 | `3600` | How long the runner waits, with the agent parked, for a human to answer via the dashboard or CLI before escalating to `needs_human`. |
 | `loop.contextWarnTokens` | integer >= 0 | `160000` | Input context (input + cached tokens) at which a run is flagged: the runner appends a `context.warn` event once the run's peak context reaches it. Kept under `loop.contextMaxTokens`. |
@@ -511,8 +478,8 @@ that needs it. See [Workflows](#workflows) for where to connect it.
 
 In the dashboard, choose **Add repository**, enter an existing server checkout,
 and follow Connection, Tracker, then Activation. Readiness errors link to the
-relevant settings. Repository settings share a single selection; Global,
-Credentials, Workers, and Profiles apply across repos.
+relevant settings. Repository settings share a single selection. The Global
+and Credentials tabs apply across repositories.
 
 **Warnings** below **Live** shows failed readiness checks for the current
 repository scope and links to repository settings. A missing Beads database
@@ -599,6 +566,8 @@ permissions = "bypass"
 ```
 
 `permissions = "bypass"` passes `--auto` to OpenCode. The agent runs in Amagi's dedicated worktree, but OpenCode's own permission checks are otherwise disabled.
+
+If OpenCode 1.x cannot read a session database upgraded by 2.x, Amagi retries model discovery with an in-memory database. This only restores model listing. Starting or resuming sessions still requires a compatible OpenCode version on the server's `PATH`.
 
 `bin` also takes an argv prefix, so a wrapper that would otherwise live in a shell alias needs no script: `bin = ["bwrap", "--ro-bind", "/", "/", "claude"]`. Amagi spawns it without a shell and appends the harness arguments.
 

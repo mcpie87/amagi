@@ -104,41 +104,31 @@ test('enforces the actual byte limit before decoding streamed JSON', async () =>
   expect((await app.fetch(declared)).status).toBe(413)
 })
 
-test('requires HTTPS or the verified loopback transport binding, after the host guard', async () => {
-  const req = deviceRequest(
-    'v1/edge/hello',
-    { headers: { authorization: `Bearer ${token}`, 'x-forwarded-proto': 'https' } },
-    'http://localhost',
+test('accepts authenticated node requests over HTTP without bypassing the host guard', async () => {
+  const origin = 'http://localhost'
+  expect((await app.fetch(deviceRequest('v1/edge/hello', {}, origin))).status).toBe(200)
+  expect((await app.fetch(deviceRequest('v1/edge/hello', { headers: {} }, origin))).status).toBe(
+    401,
   )
-  expect((await app.fetch(req)).status).toBe(403)
-  expect((await app.fetch(req, { nodeSecureTransport: true })).status).toBe(200)
-  expect(
-    (await app.fetch(deviceRequest('v1/edge/hello'), { nodeSecureTransport: false })).status,
-  ).toBe(403)
-  expect(
-    (await app.fetch(deviceRequest('v1/edge/hello', {}, 'https://other.invalid'))).status,
-  ).toBe(403)
+  expect((await app.fetch(deviceRequest('v1/edge/hello', {}, 'http://other.invalid'))).status).toBe(
+    403,
+  )
 })
 
 test('trusts loopback forwarding only with explicit opt-in, a loopback listener and loopback peer', () => {
   const req = new Request('http://localhost', { headers: { 'x-forwarded-proto': 'https' } })
-  const allowed = (
-    listener: string,
-    peer: string | undefined,
-    allowHttp: boolean,
-    trustProxy: boolean,
-  ) => loopbackNodeBindings(req, listener, peer, allowHttp, trustProxy).nodeSecureTransport
-  expect(allowed('127.0.0.1', '127.0.0.1', false, false)).toBe(false)
-  expect(allowed('127.0.0.1', undefined, false, true)).toBe(false)
-  expect(allowed('127.0.0.1', '192.0.2.1', false, true)).toBe(false)
-  expect(allowed('0.0.0.0', '127.0.0.1', false, true)).toBe(false)
-  expect(allowed('127.0.0.1', '127.0.0.1', false, true)).toBe(true)
+  const trusted = (listener: string, peer: string | undefined, trustProxy: boolean) =>
+    loopbackNodeBindings(req, listener, peer, trustProxy).trustedProxyHttps
+  expect(trusted('127.0.0.1', '127.0.0.1', false)).toBe(false)
+  expect(trusted('127.0.0.1', undefined, true)).toBe(false)
+  expect(trusted('127.0.0.1', '192.0.2.1', true)).toBe(false)
+  expect(trusted('0.0.0.0', '127.0.0.1', true)).toBe(false)
+  expect(trusted('127.0.0.1', '127.0.0.1', true)).toBe(true)
+  expect(trusted('::1', '::1', true)).toBe(true)
   req.headers.set('x-forwarded-proto', 'http, https')
-  expect(allowed('127.0.0.1', '127.0.0.1', false, true)).toBe(false)
+  expect(trusted('127.0.0.1', '127.0.0.1', true)).toBe(false)
   req.headers.delete('x-forwarded-proto')
-  expect(allowed('::1', '::1', true, false)).toBe(true)
-  expect(allowed('::1', '192.0.2.1', true, false)).toBe(false)
-  expect(allowed('::', '::1', true, false)).toBe(false)
+  expect(trusted('127.0.0.1', '127.0.0.1', true)).toBe(false)
 })
 
 test('operator credentials cannot enroll or authenticate a device, and a device cannot mutate operator state', async () => {
@@ -171,7 +161,7 @@ test('preserves same-origin operator writes and requires a session for reads beh
     })
   }
   const request = makeRequest('POST', `https://${host}`, true)
-  const bindings = loopbackNodeBindings(request, '127.0.0.1', '127.0.0.1', false, true, host)
+  const bindings = loopbackNodeBindings(request, '127.0.0.1', '127.0.0.1', true, host)
   expect((await app.fetch(request)).status).toBe(403)
   expect((await app.fetch(request, bindings)).status).toBe(400)
   const crossOrigin = makeRequest('POST', 'https://other.invalid', true)
@@ -211,4 +201,34 @@ test('caps poll waits and aborts a pending poll without another registry tick', 
   } finally {
     poll.mockRestore()
   }
+})
+
+test('enrolls a node with a randomized id and empty permissions when omitted', async () => {
+  const create = () =>
+    app.fetch(
+      new Request('http://127.0.0.1/api/fleet/nodes', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-amagi-secret': operatorSecret,
+          origin: 'http://127.0.0.1',
+        },
+        body: JSON.stringify({}),
+      }),
+    )
+  const first = await create()
+  expect(first.status).toBe(201)
+  const body1 = (await first.json()) as { id: string; token: string }
+  expect(body1.id).toMatch(/^[a-z0-9]+-[a-z0-9-]+$/)
+  expect(nodes.authenticate(body1.id, body1.token)).toBe(true)
+  expect(nodes.readCapabilities(body1.id)).toMatchObject({
+    id: body1.id,
+    allowedRepos: [],
+    allowedWorkers: [],
+  })
+
+  const second = await create()
+  expect(second.status).toBe(201)
+  const body2 = (await second.json()) as { id: string; token: string }
+  expect(body2.id).not.toBe(body1.id)
 })

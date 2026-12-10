@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { nodeHealth } from './node-health.ts'
 
 const assignment = z.object({ nodeId: z.string(), workerId: z.string() })
 export const nodeWorkerChoices = z.object({
@@ -13,6 +14,7 @@ export const nodeWorkerChoices = z.object({
 
 const nodeFleetEntry = z.object({
   id: z.string(),
+  token: z.string().nullable().default(null),
   status: z.enum([
     'Revoked',
     'Offline',
@@ -23,6 +25,7 @@ const nodeFleetEntry = z.object({
     'Not ready',
   ]),
   lastHeartbeat: z.number().nullable(),
+  health: nodeHealth.extend({ reportedAt: z.number().int().nonnegative() }).nullable(),
   slots: z.number().int().nonnegative(),
   allowedRepos: z.array(z.string()),
   allowedWorkers: z.array(z.string()),
@@ -53,6 +56,8 @@ export const nodeFleet = z.object({
       id: z.string(),
       name: z.string(),
       kind: z.string(),
+      model: z.string().optional(),
+      effort: z.string().optional(),
       seat: z.string(),
       repos: z.array(z.string()),
     }),

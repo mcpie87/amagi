@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -13,6 +13,7 @@ import {
   type TaskState,
   type Tracker,
   type TrackerTask,
+  writeGlobalConfig,
 } from '@amagi/core'
 import { NODE_LEASE_TTL_MS, NodeRegistry } from '@amagi/core/node-registry'
 import { TaskWorkflow, WORKFLOW_PLAN_QUESTION_PREFIX } from '@amagi/core/workflow'
@@ -60,18 +61,20 @@ async function waitFor<T>(
 }
 
 const cases = [
-  ['apply', 'pr_open'],
-  ['checks', 'needs_human'],
-  ['reject', 'needs_human'],
-  ['empty', 'no_pr'],
-  ['unsafe', 'needs_human'],
-  ['stop', 'cancelled'],
-  ['disconnect', 'needs_human'],
-] as const satisfies readonly (readonly [string, TaskState])[]
+  ['apply', 'pr_open', 'gitlab'],
+  ['apply', 'pr_open', 'github'],
+  ['apply', 'pr_open', 'forgejo'],
+  ['checks', 'needs_human', 'gitlab'],
+  ['reject', 'needs_human', 'gitlab'],
+  ['empty', 'no_pr', 'gitlab'],
+  ['unsafe', 'needs_human', 'gitlab'],
+  ['stop', 'cancelled', 'gitlab'],
+  ['disconnect', 'needs_human', 'gitlab'],
+] as const satisfies readonly (readonly [string, TaskState, Config['forge']['kind']])[]
 
 test.each(cases)(
-  'isolated node workflow: %s',
-  async (scenario, expected) => {
+  'isolated node workflow: %s (%s on %s)',
+  async (scenario, expected, kind) => {
     const root = mkdtempSync(join(tmpdir(), 'amagi-node-workflow-'))
     const outside = { ...process.env }
     Object.assign(process.env, {
@@ -127,7 +130,7 @@ test.each(cases)(
     const worktreeRoot = join(root, 'publish')
     const nodeRoot = join(root, 'node')
     const forge = {
-      ...makePrDriver('gitlab', 'origin', exec),
+      ...makePrDriver(kind, 'origin', exec),
       async listOpenPrs() {
         return []
       },
@@ -142,7 +145,7 @@ test.each(cases)(
         expect(readFileSync(join(opts.cwd, 'README.md'), 'utf8')).toBe('Updated on the node\n')
         expect(readFileSync(join(opts.cwd, 'binary.data'))).toEqual(Buffer.from([0, 0xff, 1, 0]))
         publications.push(opts)
-        return { number: 7, url: 'https://example.invalid/project/-/merge_requests/7' }
+        return { number: 7, url: 'https://example.invalid/project/publication/7' }
       },
     }
     const ws = testWorkspaces([repo], { trackerFor: () => tracker, forgeFor: () => forge })
@@ -153,16 +156,14 @@ test.each(cases)(
     const nodes = new NodeRegistry(join(root, 'controller', 'nodes.db'), () => Date.now() + offset)
     const config = Config.parse({
       repo: { baseBranch: 'main', worktreeRoot },
-      forge: { kind: 'gitlab' },
+      forge: { kind },
       review: { enabled: true },
-      worker: [
+      profiles: [
         {
-          id: workerId,
-          name: 'Fixture worker',
-          enabled: true,
-          kind: 'codex',
+          profile_name: workerId,
+          harness: 'codex',
           model: 'fixture-model',
-          seat: 'fixture-seat',
+          effort: 'medium',
         },
       ],
     })
@@ -182,9 +183,8 @@ test.each(cases)(
     })
     const app = createApp({ workspaces: ws.workspaces, runner, runnerRepo: repo, nodes, secret })
     let replayed = false
-    const binding = { nodeSecureTransport: true }
     const server = Bun.serve({
-      hostname: '127.0.0.1',
+      hostname: 'localhost',
       port: 0,
       idleTimeout: 0,
       async fetch(request) {
@@ -192,13 +192,13 @@ test.each(cases)(
           const body = await request.clone().text()
           if (body.includes('Fixture implementation progress')) {
             replayed = true
-            const first = await app.fetch(request.clone(), binding)
-            const retry = await app.fetch(request, binding)
+            const first = await app.fetch(request.clone())
+            const retry = await app.fetch(request)
             expect(await retry.json()).toEqual(await first.clone().json())
             return first
           }
         }
-        return app.fetch(request, binding)
+        return app.fetch(request)
       },
     })
     const base = server.url.origin
@@ -213,7 +213,7 @@ test.each(cases)(
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       })
     const post = (path: string, body?: unknown) => operator(path, 'POST', body)
-    const nodeConfig = join(root, 'node.toml')
+    const nodeConfig = join(root, 'node.yaml')
     const startNode = () =>
       Bun.spawn([process.execPath, '--no-env-file', fixtureFile, nodeConfig, scenario], {
         env: { HOME: root, PATH: process.env.PATH ?? '/usr/bin:/bin', XDG_STATE_HOME: nodeRoot },
@@ -236,45 +236,43 @@ test.each(cases)(
       const tokenFile = join(nodeRoot, 'token')
       const enrollment = { id: nodeId, repos: [repo], workers: [workerId] }
       if (scenario === 'apply') {
-        writeFileSync(
-          join(workspace.root, '.amagi', 'config.toml'),
-          `
-[[worker]]
-id = "${workerId}"
-name = "Fixture worker"
-kind = "codex"
-model = "fixture-model"
-seat = "fixture-seat"
-enabled = true
-`,
-        )
-        ws.workspaces.refreshConfig(new Set(['worker']), repo)
+        writeGlobalConfig({
+          profiles: [
+            {
+              profile_name: workerId,
+              harness: 'codex',
+              model: 'fixture-model',
+              effort: 'medium',
+            },
+          ],
+        })
+        ws.workspaces.refreshConfig(new Set(['profiles']), repo)
         expect((await post('/api/fleet/nodes', { ...enrollment, repos: ['unknown'] })).status).toBe(
           400,
         )
         const enrolled = await post('/api/fleet/nodes', enrollment)
         expect(enrolled.status).toBe(201)
         expect(enrolled.headers.get('cache-control')).toBe('no-store')
-        expect(enrolled.headers.get('content-disposition')).toContain('attachment')
-        const token = await enrolled.text()
-        expect(nodes.authenticate(nodeId, token.trim())).toBe(true)
+        expect(enrolled.headers.get('content-disposition')).toBeNull()
+        const { token } = (await enrolled.json()) as { id: string; token: string }
+        expect(nodes.authenticate(nodeId, token)).toBe(true)
         expect((await post('/api/fleet/nodes', enrollment)).status).toBe(409)
         expect(
           (
             await fetch(`${base}/api/fleet/nodes`, {
-              headers: { authorization: `Bearer ${token.trim()}` },
+              headers: { authorization: `Bearer ${token}` },
             })
           ).status,
         ).toBe(401)
         const fleet = await operator('/api/fleet/nodes', 'GET')
         expect(fleet.status).toBe(200)
-        const body = await fleet.text()
-        expect(body).not.toContain(token.trim())
-        expect(JSON.parse(body)).toMatchObject({
-          nodes: [{ id: nodeId, status: 'Offline', allowedRepos: [repo], lastHeartbeat: null }],
-          workers: [{ id: workerId, seat: 'fixture-seat', repos: [repo] }],
+        expect(await fleet.json()).toMatchObject({
+          nodes: [
+            { id: nodeId, token, status: 'Offline', allowedRepos: [repo], lastHeartbeat: null },
+          ],
+          workers: [{ id: workerId, seat: '', repos: [repo] }],
         })
-        writeFileSync(tokenFile, token, { flag: 'wx', mode: 0o600 })
+        writeFileSync(tokenFile, `${token}\n`, { flag: 'wx', mode: 0o600 })
       } else {
         nodes.register(enrollment, (token) => {
           writeFileSync(tokenFile, `${token}\n`, { flag: 'wx', mode: 0o600 })
@@ -282,27 +280,29 @@ enabled = true
       }
       writeFileSync(
         nodeConfig,
-        `id = "${nodeId}"
-controller = ${JSON.stringify(base)}
-allow_http = true
-token_file = ${JSON.stringify(tokenFile)}
-slots = 1
-state_dir = ${JSON.stringify(join(nodeRoot, 'state'))}
-image = "fixture-tools"
-[repos]
-${repo} = ${JSON.stringify(mirror)}
-[workers]
-${workerId} = "fixture-profile"
-[profiles.fixture-profile]
-kind = "codex"
-image = "fixture-codex"
-login_dir = ${JSON.stringify(join(nodeRoot, 'login'))}
-[projects.${repo}]
-checks = ["fixture-check"]
-[limits]
-cpu = 1
-memory_mib = 256
-pids = 64
+        `id: ${nodeId}
+controller: ${JSON.stringify(base)}
+token_file: ${JSON.stringify(tokenFile)}
+slots: 1
+state_dir: ${JSON.stringify(join(nodeRoot, 'state'))}
+image: fixture-tools
+repos:
+  ${repo}: ${JSON.stringify(mirror)}
+workers:
+  ${workerId}: fixture-profile
+profiles:
+  fixture-profile:
+    kind: codex
+    image: fixture-codex
+    login_dir: ${JSON.stringify(join(nodeRoot, 'login'))}
+projects:
+  ${repo}:
+    checks:
+      - fixture-check
+limits:
+  cpu: 1
+  memory_mib: 256
+  pids: 64
 `,
       )
       const workflowId = crypto.randomUUID()
@@ -323,9 +323,7 @@ pids = 64
         const response = await operator(path, 'GET')
         expect(response.status).toBe(200)
         expect(await response.json()).toEqual({
-          choices: [
-            { nodeId, workerId, name: 'Fixture worker', seat: 'fixture-seat', reason: null },
-          ],
+          choices: [{ nodeId, workerId, name: workerId, seat: null, reason: null }],
         })
       }
       const started = await post(`/api/repos/${repo}/runs`, {
@@ -344,7 +342,7 @@ pids = 64
       expect(store.task(task.id)?.executionNode).toMatchObject({
         nodeId,
         workerId,
-        seat: 'fixture-seat',
+        seat: 'codex',
       })
       expect(publications).toHaveLength(0)
       if (scenario === 'apply') {
@@ -356,7 +354,14 @@ pids = 64
               status: 'Busy',
               slots: 1,
               lastHeartbeat: expect.any(Number),
-              assignments: [{ repo, taskId: task.id, workerId, seat: 'fixture-seat' }],
+              health: {
+                hostname: hostname(),
+                reportedAt: expect.any(Number),
+                cpu: { cores: expect.any(Number) },
+                memory: { totalBytes: expect.any(Number), usedBytes: expect.any(Number) },
+                storage: { totalBytes: expect.any(Number), usedBytes: expect.any(Number) },
+              },
+              assignments: [{ repo, taskId: task.id, workerId, seat: 'codex' }],
             },
           ],
         })

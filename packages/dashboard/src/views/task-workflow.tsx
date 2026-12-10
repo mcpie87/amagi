@@ -189,14 +189,13 @@ export function TaskWorkflowForm({
                         disabled={choice.reason !== null}
                       >
                         {choice.name} on {choice.nodeId}
-                        {choice.seat === null ? '' : ` (${choice.seat})`}
                       </option>
                     ))}
                   </select>
                 </label>
                 {choices.some((choice) => choice.reason !== null) && (
                   <details className="text-sm text-fg-muted">
-                    <summary className="cursor-pointer">Unavailable node Workers</summary>
+                    <summary className="cursor-pointer">Unavailable node profiles</summary>
                     <ul>
                       {choices
                         .filter((choice) => choice.reason !== null)
