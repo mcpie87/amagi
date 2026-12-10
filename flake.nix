@@ -29,13 +29,15 @@
       # and report what is missing instead of failing evaluation.
       # claude-code is left out on purpose: the locked nixpkgs lags its
       # releases, and a devshell copy shadows the user's claude, which new
-      # models refuse when it is too old.
+      # models refuse when it is too old. opencode is left out for the same
+      # reason, and the shadow there is fatal: the devshell copy cannot open
+      # the user's newer session schema, so every listing and run from
+      # `just serve` dies with "Database is not empty and has no session table".
       optionalNames = [
         "gh"
         "tea"
         "beads"
         "codex"
-        "opencode"
         "libnotify"
         "fzf"
       ];

@@ -1072,6 +1072,130 @@ describe('Runner.runOnce', () => {
     expect(store.task(TASK.id)).toBeNull()
   })
 
+  test('runs a standalone workflow with terminal and agent steps on a node workspace', async () => {
+    const agentStep = customStep('Summarize')
+    const termStep: WorkflowCustomStep = {
+      id: crypto.randomUUID(),
+      kind: 'terminal',
+      title: 'Check repo',
+      prompt: '',
+      command: 'echo "$TOPIC"',
+      position: { x: 0, y: 0 },
+      next: agentStep.id,
+    }
+    const selected = TaskWorkflow.parse({
+      ...workflow,
+      inputs: ['TOPIC'],
+      graph: {
+        ...workflow.graph,
+        customOnly: true,
+        routes: { start: termStep.id },
+        steps: [termStep, agentStep],
+      },
+    })
+    const terminalCalls: Array<{ command: string; env?: Record<string, string> }> = []
+    const agentPrompts: string[] = []
+    let released = 0
+    const executionNode = {
+      nodeId: 'test-node',
+      workspaceId: 'ws-standalone',
+      workerId: 'codex-1',
+      seat: 'codex',
+    }
+    const executor: NodeTaskWorkspace = {
+      kind: 'node',
+      id: executionNode.workspaceId,
+      async attach() {},
+      async status() {
+        return ''
+      },
+      async snapshot() {
+        return 'a'.repeat(40)
+      },
+      async reviewChanges() {
+        return { diff: '', changedFiles: [] }
+      },
+      async reviewReplies() {
+        throw new Error('unexpected review replies')
+      },
+      attachments: () => [],
+      check: async () => [],
+      async terminal(command, env) {
+        terminalCalls.push({ command, ...(env === undefined ? {} : { env }) })
+        return { exitCode: 0, output: 'node-ok\n' }
+      },
+      async run(request) {
+        agentPrompts.push(request.prompt)
+        return {
+          model: 'gpt-5',
+          effort: null,
+          async *events() {
+            yield { kind: 'text', text: 'Node summary' }
+          },
+          done: Promise.resolve({
+            exitCode: 0,
+            ok: true,
+            sessionId: null,
+            summary: 'Node summary',
+            usage: null,
+            stderr: '',
+          }),
+          async kill() {},
+        }
+      },
+      async resume() {
+        throw new Error('unexpected resume')
+      },
+      async exportDelta() {
+        throw new Error('unexpected delta')
+      },
+      async release() {
+        released++
+      },
+    }
+    const runner = new Runner({
+      store,
+      tracker: new FakeTracker([]),
+      harness: new FakeHarness([]),
+      config: reviewConfig(),
+      repoRoot: repo,
+      repoName: 'demo',
+      workflow: selected,
+      workflowName: 'Standalone Node',
+      nodeWorkspace: {
+        nodeId: executionNode.nodeId,
+        baseCommit: 'a'.repeat(40),
+        executionNode,
+        backend: {
+          async prepare() {
+            return executor
+          },
+        },
+        materializeForPublish: async () => {
+          throw new Error('unexpected publication')
+        },
+      },
+    })
+    const result = await runner.runWorkflowTask({
+      id: 'task-standalone-node',
+      title: 'Hello node',
+      inputs: { TOPIC: 'Hello node' },
+      steps: [
+        { id: termStep.id, title: termStep.title, kind: 'terminal' },
+        { id: agentStep.id, title: agentStep.title, kind: 'agent' },
+      ],
+    })
+    expect(result?.state).toBe('done')
+    const created = store
+      .events({ taskId: 'task-standalone-node', limit: 20 })
+      .find((event) => event.type === 'task.created')
+    expect(created).toMatchObject({ type: 'task.created', executionNode })
+    expect(terminalCalls).toEqual([{ command: 'echo "$TOPIC"', env: { TOPIC: 'Hello node' } }])
+    expect(agentPrompts).toHaveLength(1)
+    expect(agentPrompts[0]).toContain('node-ok')
+    expect(released).toBe(1)
+  })
+
   test.each([true, false])('takes a direct Agent wire when the agent succeeds: %s', async (ok) => {
     const next = customStep('Next Agent')
     const first = { ...customStep('Hello Agent', next.id), continueOnFailure: true }
@@ -2102,6 +2226,72 @@ exit ${ok ? 0 : 1}
     expect(readFileSync(join(cwd, 'existing.txt'), 'utf8')).toBe('preserved\n')
     expect(forge.calls).toHaveLength(0)
     expect(result?.state).toBe('needs_human')
+  })
+
+  test('runs role phases on their group profile and roleless phases on the repository harness', async () => {
+    const said = [{ kind: 'text' as const, text: 'ok' }]
+    const harness = new FakeHarness([
+      { outcome: { summary: 'The plan' }, events: said },
+      { events: said },
+      writesAFile,
+    ])
+    const models: (string | undefined)[] = []
+    const runner = new Runner({
+      store,
+      tracker: new FakeTracker([TASK]),
+      harness,
+      config: config({
+        profiles: [
+          { profile_name: 'Builder', harness: 'codex', model: 'build-model', effort: 'low' },
+          { profile_name: 'Thinker', harness: 'claude', model: 'think-model', effort: 'high' },
+        ],
+        profile_groups: [
+          { group_name: 'mixed', roles: { Planner: 'Thinker', Implementer: 'Builder' } },
+        ],
+      }),
+      repoRoot: repo,
+      repoName: 'demo',
+      forge: new FakePr(),
+      workflow: {
+        ...workflow,
+        profileGroup: 'mixed',
+        roles: { plan: 'Planner', implement: 'Implementer' },
+      },
+      profileHarness: (cfg) => ({
+        kind: cfg.kind,
+        start: (opts) => {
+          models.push(opts.model)
+          return harness.start(opts)
+        },
+        resume: (sessionId, opts) => {
+          models.push(opts.model)
+          return harness.resume(sessionId, opts)
+        },
+        listModels: async () => [],
+        listEfforts: async () => [],
+      }),
+    })
+    const pending = runner.runOnce(TASK.id)
+    await approveWorkflow()
+    await pending
+
+    expect(models.slice(0, 2)).toEqual(['think-model', 'build-model'])
+    const profiles = store
+      .events({ taskId: TASK.id, limit: 999 })
+      .flatMap((event) => (event.type === 'agent.started' ? [event.profile] : []))
+    expect(profiles.slice(0, 3)).toEqual(['Thinker', undefined, 'Builder'])
+  })
+
+  test('fails a profile group run whose group is missing', async () => {
+    const harness = new FakeHarness([])
+    const result = await makeWorkflowRunner(harness, new FakePr(), {
+      ...workflow,
+      profileGroup: 'gone',
+    }).runOnce(TASK.id)
+
+    expect(result?.state).toBe('needs_human')
+    expect(stateReason(TASK.id)).toContain('unknown profile group gone')
+    expect(harness.calls).toHaveLength(0)
   })
 
   test('does not ask for approval when planning returns no summary', async () => {

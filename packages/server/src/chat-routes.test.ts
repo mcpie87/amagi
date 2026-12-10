@@ -81,12 +81,14 @@ describe('chat model discovery', () => {
         { kind: 'codex' },
         { kind: 'opencode' },
         { kind: 'omp', model: 'provider/custom', effort: 'high' },
+        { kind: 'agy' },
       ],
       models: {
         claude: HARDCODED_MODELS.claude,
         codex: HARDCODED_MODELS.codex,
         opencode: [],
         omp: ['provider/cached', 'provider/custom'],
+        agy: [],
       },
       defaultHarness: { kind: 'omp', model: 'provider/custom', effort: 'high' },
     })

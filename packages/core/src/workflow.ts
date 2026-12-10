@@ -28,6 +28,18 @@ const WorkflowNode = z.enum([
 ])
 export type WorkflowNode = z.infer<typeof WorkflowNode>
 
+/** Built-in agent nodes that can carry a role. */
+export const WORKFLOW_ROLE_NODES = [
+  'plan',
+  'planReview',
+  'implement',
+  'review',
+  'fix',
+  'demo',
+  'pullRequest',
+] as const
+export type WorkflowRoleNode = (typeof WORKFLOW_ROLE_NODES)[number]
+
 export const workflowNodeKinds = {
   start: 'entry',
   plan: 'agent',
@@ -70,6 +82,8 @@ const WorkflowStepFields = z
   .strictObject({
     id: z.uuid(),
     kind: WorkflowCustomStepKind.default('agent'),
+    profile: prompt.optional(),
+    role: prompt.optional(),
     discussion: z.enum(['read-only', 'workspace-write']).optional(),
     title: prompt,
     prompt: stepPrompt,
@@ -91,6 +105,14 @@ const WorkflowStepFields = z
   .refine((step) => step.kind !== 'terminal' || step.command !== undefined, {
     path: ['command'],
     message: 'A terminal step needs a command',
+  })
+  .refine((step) => step.profile === undefined || step.kind === 'agent', {
+    path: ['profile'],
+    message: 'Only Agent steps can select a profile',
+  })
+  .refine((step) => step.role === undefined || step.kind === 'agent', {
+    path: ['role'],
+    message: 'Only Agent steps can select a role',
   })
   .refine((step) => step.discussion === undefined || step.kind === 'agent', {
     path: ['discussion'],
@@ -455,6 +477,9 @@ const workflowFields = z.strictObject({
   implement: prompt,
   review: prompt,
   maxReviewRounds: z.number().int().min(1).max(MAX_WORKFLOW_REVIEW_ROUNDS),
+  /** Global profile group every agent in a local run resolves its profile from. */
+  profileGroup: prompt.optional(),
+  roles: z.partialRecord(z.enum(WORKFLOW_ROLE_NODES), prompt).optional(),
   demo: prompt,
   pullRequest: prompt,
   inputs: z

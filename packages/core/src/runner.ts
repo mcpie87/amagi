@@ -3,7 +3,14 @@ import { join } from 'node:path'
 import * as z from 'zod'
 import { snapshotDeclaredAttachments } from './attachments.ts'
 import { stageAndCommit } from './commit.ts'
-import { activeReviewerConfig, type Config, reviewerHarnessConfig } from './config.ts'
+import {
+  activeReviewerConfig,
+  type Config,
+  type ProfileConfig,
+  resolveGroupProfile,
+  resolveProfileHarness,
+  reviewerHarnessConfig,
+} from './config.ts'
 import { type ClaimWorker, claimEligible } from './difficulty.ts'
 import { isForgeAuthError } from './drivers/forge-api.ts'
 import { sandboxProjectCommand } from './drivers/harness/sandbox.ts'
@@ -121,6 +128,7 @@ import {
   type WorkflowCustomStep,
   type WorkflowIntervention,
   type WorkflowNode,
+  type WorkflowRoleNode,
   type WorkflowRoute,
   workflowNodeKinds,
   workflowRouteDefault,
@@ -149,6 +157,8 @@ export type RunnerDeps = {
   forge?: PrDriver | undefined
   /** Override the configured reviewer harness in tests. */
   reviewerHarness?: Harness | undefined
+  /** Builds the harness for a workflow profile; overridable so tests need no harness binaries. */
+  profileHarness?: ((cfg: Config['harness']['implement']) => Harness) | undefined
   /** Resolved reviewer worker profile, when the fleet assigns one. */
   reviewerConfig?: Config['harness']['implement'] | undefined
   /** Lease heartbeat cadence override for tests; defaults to a third of the tracker TTL. */
@@ -231,9 +241,44 @@ type RunnerAgentOptions = Omit<AgentStartOptions, 'cwd' | 'env' | 'outputSchema'
   outputSchema?: object
   customStep?: true
   oneShotSandbox?: true
+  /** Execution profile the agent runs on, recorded on agent.started. */
+  profile?: string
 }
 
 type RunningAgent = Omit<AgentProcess, 'pid'> & { readonly pid?: number }
+
+/** Built-in phase names mapped to the workflow node whose role picks their profile; unmapped phases keep the repository harness. */
+const PHASE_ROLE_NODES: Record<string, WorkflowRoleNode> = {
+  plan: 'plan',
+  'plan review': 'planReview',
+  verify: 'implement',
+  implement: 'implement',
+  'implement retry': 'implement',
+  'commit message': 'implement',
+  'why no changes': 'implement',
+  review: 'review',
+  'fix review': 'fix',
+  demo: 'demo',
+  'pull request preparation': 'pullRequest',
+}
+
+/** Start options for a profile's harness; implement's extra args and tool list belong to its own kind. */
+function profileStartOpts(
+  opts: RunnerAgentOptions,
+  cfg: Config['harness']['implement'],
+  profile: string,
+): RunnerAgentOptions {
+  const { allowedTools: _, ...rest } = opts
+  return {
+    ...rest,
+    profile,
+    model: cfg.model,
+    effort: cfg.effort,
+    seat: cfg.seat ?? cfg.kind,
+    extraArgs: cfg.extraArgs,
+    ...(cfg.allowedTools === undefined ? {} : { allowedTools: cfg.allowedTools }),
+  }
+}
 
 type ActiveWorkflowAgent = {
   id: string
@@ -563,6 +608,9 @@ export class Runner {
   private readonly checksAbort = new AbortController()
   private currentProcess: RunningAgent | null = null
   private workflowAgent: ActiveWorkflowAgent | null = null
+  /** Profile each agent session started on, so a resume never crosses harnesses. */
+  /** Profile each group-run session started on; null means the repository harness. */
+  private readonly sessionProfiles = new Map<string, ProfileConfig | null>()
   private discussion: ActiveDiscussion | null = null
   private workflowLease: Lease | null = null
   private workflowRunSeq: number | null = null
@@ -905,7 +953,11 @@ export class Runner {
     const claimEvent = store.append(
       task.id,
       standalone
-        ? { type: 'task.created', title: task.title }
+        ? {
+            type: 'task.created',
+            title: task.title,
+            ...(executionNode === undefined ? {} : { executionNode }),
+          }
         : {
             type: 'task.claimed',
             title: task.title,
@@ -1383,8 +1435,7 @@ export class Runner {
   private assertWorkspaceSupported(standalone: boolean): void {
     const { nodeWorkspace, workflow, config } = this.deps
     if (nodeWorkspace === undefined) return
-    if (standalone) throw new Error('Node execution requires a tracker-backed coding workflow')
-    const reason = nodeWorkflowRejection(workflow, config.harness.implement)
+    const reason = nodeWorkflowRejection(workflow, config.harness.implement, standalone)
     if (reason !== null) throw new Error(reason)
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(nodeWorkspace.baseCommit)) {
       throw new Error('Node execution requires a pinned base commit')
@@ -1415,12 +1466,14 @@ export class Runner {
       prior.costSeen,
     )
 
+    if (this.deps.nodeWorkspace !== undefined) {
+      return standalone
+        ? this.driveNodeWorkflowTask(task, budget)
+        : this.driveNodeWorkspace(task, budget)
+    }
     if (standalone && !graph?.createWorktree) {
       this.finishWorkflowStep(task.id, 'Started')
       return this.driveWorkflowTask(task, this.deps.repoRoot, budget, managed)
-    }
-    if (!standalone && this.deps.nodeWorkspace !== undefined) {
-      return this.driveNodeWorkspace(task, budget)
     }
 
     let prepared: PreparedLocalTaskWorkspace
@@ -1469,6 +1522,69 @@ export class Runner {
     return this.withTrackerLease(task.id, (lease) =>
       this.implementAndReview(task, workspace, branch, lease, budget, resumed),
     )
+  }
+
+  private async driveNodeWorkflowTask(task: WorkflowTask, budget: TaskBudget): Promise<void> {
+    const { config, nodeWorkspace, store, repoName } = this.deps
+    if (nodeWorkspace === undefined) throw new Error('No node workspace is bound to this run')
+    const branch = branchName(task.id, this.deps.workflowName ?? task.title)
+    const signal = this.checksAbort.signal
+    this.throwIfCancelled(task.id)
+    const lease = new Lease(null, store, task.id)
+    this.workflowLease = lease
+    lease.start()
+    try {
+      this.assertWorkflowClaim(task.id)
+      const workspace = await nodeWorkspace.backend
+        .prepare({
+          repo: nodeWorkspace.repoKey ?? repoName,
+          taskId: task.id,
+          branch,
+          baseCommit: nodeWorkspace.baseCommit,
+          setupCommand: config.repo.setupCmd ?? null,
+          signal,
+          onSetupStarted: (command) => store.append(task.id, { type: 'setup.started', command }),
+          onSetupFinished: (report) => store.append(task.id, { type: 'setup.finished', ...report }),
+        })
+        .catch((error: unknown) => {
+          this.throwIfCancelled(task.id)
+          throw error
+        })
+      try {
+        this.assertWorkflowClaim(task.id)
+        this.transition(task.id, 'worktree_ready')
+        this.finishWorkflowStep(task.id, 'Ready')
+        this.transition(task.id, 'implementing')
+        const context = Object.keys(task.inputs).length
+          ? `Workflow inputs:\n${JSON.stringify(task.inputs, null, 2)}`
+          : ''
+        await this.runCustomWorkflowSteps(
+          task.id,
+          workspace,
+          'start',
+          context,
+          budget,
+          undefined,
+          task.inputs,
+        )
+        this.workflowCompleted = true
+        this.transition(task.id, 'done')
+      } catch (error) {
+        this.throwIfCancelled(task.id)
+        throw error
+      } finally {
+        await workspace.release().catch((error: unknown) => {
+          store.append(task.id, {
+            type: 'error',
+            message: `Node workspace cleanup: ${errMsg(error)}`,
+            fatal: false,
+          })
+        })
+      }
+    } finally {
+      lease.stop()
+      this.workflowLease = null
+    }
   }
 
   private async driveNodeWorkspace(task: TrackerTask, budget: TaskBudget): Promise<void> {
@@ -1651,9 +1767,6 @@ export class Runner {
     let target = workflowRouteTarget(graph, route)
     if (this.parkWorkflow(taskId, target, reason)) return null
     if (target === to) return ''
-    if (workspace.kind !== 'local')
-      throw new Error('Custom workflow steps require a local workspace')
-    const { cwd } = workspace
     await using sandbox = new WorkflowSandbox(this.exec)
     let notes = ''
     let managedFailure: string | undefined
@@ -1763,8 +1876,10 @@ export class Runner {
           this.deps.store.append(taskId, { type: 'checks.output', text })
         if (!step.command) throw new Error(`${step.title} needs a terminal command`)
         log(`$ ${step.command}\n`)
-        const [unsafe] = await workspace.check()
-        if (unsafe) throw new Error(unsafe.output)
+        if (workspace.kind === 'local') {
+          const [unsafe] = await workspace.check()
+          if (unsafe) throw new Error(unsafe.output)
+        }
         this.throwIfCancelled(taskId)
         this.assertWorkflowClaim(taskId)
         const leaseAbort = new AbortController()
@@ -1776,44 +1891,58 @@ export class Runner {
         let streamed = false
         let logged = 0
         try {
-          const environment =
-            step.sandboxImage === undefined
-              ? await sandboxProjectCommand(step.command, cwd)
-              : { image: step.sandboxImage }
-          const servicesLog = 'servicesLog' in environment ? environment.servicesLog : ''
-          if (servicesLog) log(servicesLog)
-          const timeoutMs = budget.remainingMs()
-          const options = {
-            cwd,
-            ...(timeoutMs === undefined ? {} : { timeoutMs }),
-            signal: AbortSignal.any([this.checksAbort.signal, leaseAbort.signal]),
-            onOutput: (text: string) => {
-              const remaining = 64 * 1024 - logged
-              logged += text.length
-              streamed = true
-              if (remaining < 0) return
-              if (remaining > 0) log(text.slice(0, remaining))
-              if (text.length > remaining) log('\n[Step output truncated]\n')
-            },
+          if (workspace.kind === 'node') {
+            if (workspace.terminal === undefined)
+              throw new Error('Node workspace does not support terminal steps')
+            const result = await workspace.terminal(
+              step.command,
+              standaloneInputs,
+              AbortSignal.any([this.checksAbort.signal, leaseAbort.signal]),
+            )
+            if (result.output) log(result.output.slice(-8000))
+            output = result.output.trim()
+            exitCode = result.exitCode
+          } else {
+            const { cwd } = workspace
+            const environment =
+              step.sandboxImage === undefined
+                ? await sandboxProjectCommand(step.command, cwd)
+                : { image: step.sandboxImage }
+            const servicesLog = 'servicesLog' in environment ? environment.servicesLog : ''
+            if (servicesLog) log(servicesLog)
+            const timeoutMs = budget.remainingMs()
+            const options = {
+              cwd,
+              ...(timeoutMs === undefined ? {} : { timeoutMs }),
+              signal: AbortSignal.any([this.checksAbort.signal, leaseAbort.signal]),
+              onOutput: (text: string) => {
+                const remaining = 64 * 1024 - logged
+                logged += text.length
+                streamed = true
+                if (remaining < 0) return
+                if (remaining > 0) log(text.slice(0, remaining))
+                if (text.length > remaining) log('\n[Step output truncated]\n')
+              },
+            }
+            const result =
+              'image' in environment
+                ? await sandbox.run(environment.image, step.command, {
+                    ...options,
+                    ...(standaloneInputs && { env: standaloneInputs }),
+                  })
+                : await this.exec(environment.command, {
+                    ...options,
+                    env:
+                      standaloneInputs === undefined
+                        ? environment.env
+                        : { ...environment.env, ...standaloneInputs },
+                  })
+            if (!streamed && (result.stdout || result.stderr)) {
+              log(`${result.stdout}${result.stderr}`.slice(-8000))
+            }
+            output = `${servicesLog}${result.stdout}${result.stderr}`.trim()
+            exitCode = result.exitCode
           }
-          const result =
-            'image' in environment
-              ? await sandbox.run(environment.image, step.command, {
-                  ...options,
-                  ...(standaloneInputs && { env: standaloneInputs }),
-                })
-              : await this.exec(environment.command, {
-                  ...options,
-                  env:
-                    standaloneInputs === undefined
-                      ? environment.env
-                      : { ...environment.env, ...standaloneInputs },
-                })
-          if (!streamed && (result.stdout || result.stderr)) {
-            log(`${result.stdout}${result.stderr}`.slice(-8000))
-          }
-          output = `${servicesLog}${result.stdout}${result.stderr}`.trim()
-          exitCode = result.exitCode
         } finally {
           clearInterval(leaseCheck)
         }
@@ -1842,7 +1971,7 @@ export class Runner {
         step.discussion === undefined
           ? route !== 'implemented' && route !== 'fixed'
           : step.discussion === 'read-only'
-      const opts: RunnerAgentOptions = {
+      let opts: RunnerAgentOptions = {
         workspace: managed === undefined ? workspace : this.localWorkspace(managed.cwd()),
         prompt:
           standaloneInputs === undefined
@@ -1865,6 +1994,28 @@ export class Runner {
         customStep: true,
         ...(managed !== undefined && { oneShotSandbox: true }),
       }
+      const group = this.deps.workflow?.profileGroup
+      let stepHarness: Config['harness']['implement'] | undefined
+      let stepProfile = step.profile
+      try {
+        if (stepProfile === undefined && group !== undefined && workspace.kind === 'local')
+          stepProfile = resolveGroupProfile(this.deps.config, group, step.role)?.profile_name
+        stepHarness =
+          stepProfile === undefined
+            ? undefined
+            : resolveProfileHarness(this.deps.config, stepProfile)
+        if (stepProfile !== undefined && stepHarness === undefined)
+          throw new Error(`unknown profile ${stepProfile}`)
+      } catch (error) {
+        if (fail(`${step.title} failed: ${errMsg(error)}`)) return null
+        continue
+      }
+      const stepHarnessDriver =
+        stepHarness === undefined
+          ? undefined
+          : (this.deps.profileHarness ?? makeHarness)(stepHarness)
+      if (stepHarness !== undefined && stepProfile !== undefined)
+        opts = profileStartOpts(opts, stepHarness, stepProfile)
       const run =
         step.discussion === undefined
           ? await this.runAgent(
@@ -1874,9 +2025,9 @@ export class Runner {
               step.title,
               budget,
               readOnly ? 'verify' : 'implement',
-              managed?.harness(),
+              managed?.harness() ?? stepHarnessDriver,
             )
-          : await this.runDiscussion(taskId, opts, step.title, budget)
+          : await this.runDiscussion(taskId, opts, step.title, budget, stepHarnessDriver)
       this.throwIfCancelled(taskId)
       this.throwIfBudgetExhausted(taskId, budget)
       if (!run.ok || run.contextExceeded) {
@@ -1897,10 +2048,11 @@ export class Runner {
     opts: RunnerAgentOptions,
     phase: string,
     budget: TaskBudget,
+    harnessOverride?: Harness,
   ) {
     const { store, channel, holdDiscussionSeat } = this.deps
     const stepSeq = this.workflowStepSeq
-    if (!channel || stepSeq === null)
+    if ((!channel && this.deps.nodeWorkspace === undefined) || stepSeq === null)
       throw new Error('Discussion requires a dashboard workflow run')
     const discussion: ActiveDiscussion = {
       id: crypto.randomUUID(),
@@ -1958,6 +2110,7 @@ export class Runner {
           phase,
           budget,
           'verify',
+          harnessOverride,
         )
         this.throwIfBudgetExhausted(taskId, budget)
         if (!run.ok || run.contextExceeded) return run
@@ -3187,6 +3340,8 @@ export class Runner {
   ) {
     const { store, workflow } = this.deps
     let guided = false
+    let profile: ProfileConfig | null | undefined
+    ;({ resumeFrom, opts, harness, profile } = this.groupProfile(phase, resumeFrom, opts, harness))
     try {
       for (;;) {
         const run = await this.runAgentProcess(
@@ -3198,6 +3353,8 @@ export class Runner {
           role,
           harness,
         )
+        if (profile !== undefined && run.sessionId !== null)
+          this.sessionProfiles.set(run.sessionId, profile)
         if (workflow !== undefined) this.assertWorkflowClaim(taskId)
         const step = this.workflowAgent
         if (step === null || !step.pauseRequested || run.ok || run.contextExceeded) {
@@ -3234,6 +3391,51 @@ export class Runner {
     }
   }
 
+  /**
+   * Moves a built-in phase onto the profile its role maps to in the workflow's
+   * profile group. A resumed session stays on the profile that started it, except
+   * a fix pass mapped elsewhere, which starts fresh. Node runs keep their Worker.
+   */
+  private groupProfile(
+    phase: string,
+    resumeFrom: string | null,
+    opts: RunnerAgentOptions,
+    harness: Harness,
+  ): {
+    resumeFrom: string | null
+    opts: RunnerAgentOptions
+    harness: Harness
+    /** Unset when no group applies; null when the phase has no role and keeps the repository harness. */
+    profile?: ProfileConfig | null
+  } {
+    const { config, workflow } = this.deps
+    const group = workflow?.profileGroup
+    if (group === undefined || opts.customStep || opts.workspace.kind !== 'local')
+      return { resumeFrom, opts, harness }
+    const node = PHASE_ROLE_NODES[phase]
+    let profile =
+      resolveGroupProfile(
+        config,
+        group,
+        node === undefined ? undefined : workflow?.roles?.[node],
+      ) ?? null
+    // shortcut: session owners live in memory, so a resume after a server restart uses the phase's profile.
+    const owner = resumeFrom === null ? undefined : this.sessionProfiles.get(resumeFrom)
+    if (owner !== undefined && owner?.profile_name !== profile?.profile_name) {
+      if (phase === 'fix review') resumeFrom = null
+      else profile = owner
+    }
+    if (profile === null) return { resumeFrom, opts, harness, profile }
+    const cfg = resolveProfileHarness(config, profile)
+    if (cfg === undefined) throw new Error(`unknown profile ${profile.profile_name}`)
+    return {
+      resumeFrom,
+      opts: profileStartOpts(opts, cfg, profile.profile_name),
+      harness: (this.deps.profileHarness ?? makeHarness)(cfg),
+      profile,
+    }
+  }
+
   private async runAgentProcess(
     taskId: string,
     resumeFrom: string | null,
@@ -3254,7 +3456,7 @@ export class Runner {
     const { store, config, workflow } = this.deps
     const implement = config.harness.implement
     const workflowReadOnly = workflow !== undefined && opts.permissions === 'read-only'
-    const { workspace, customStep, oneShotSandbox, ...startOpts } = opts
+    const { workspace, customStep, oneShotSandbox, profile, ...startOpts } = opts
     const local = workspace.kind === 'local' ? workspace : null
     const before =
       local !== null && customStep && workflowReadOnly && !oneShotSandbox
@@ -3262,7 +3464,12 @@ export class Runner {
         : null
     const spawn = {
       ...startOpts,
-      ...(workflow === undefined ? {} : { model: implement.model, effort: implement.effort }),
+      ...(workflow === undefined
+        ? {}
+        : {
+            model: startOpts.model ?? implement.model,
+            effort: startOpts.effort ?? implement.effort,
+          }),
       ...(workflowReadOnly ? { extraArgs: [] } : {}),
       ...(opts.seat !== undefined
         ? {}
@@ -3271,7 +3478,7 @@ export class Runner {
           : { seat: implement.seat }),
     }
     const reflogBefore = oneShotSandbox || local === null ? null : await local.reflog()
-    if (customStep && !oneShotSandbox && reflogBefore === null) {
+    if (local !== null && customStep && !oneShotSandbox && reflogBefore === null) {
       throw new Error(`${phase} cannot verify the worktree HEAD before starting`)
     }
     this.throwIfCancelled(taskId)
@@ -3399,6 +3606,7 @@ export class Runner {
             model,
             effort,
             ...(this.deps.workerName === undefined ? {} : { worker: this.deps.workerName }),
+            ...(profile === undefined ? {} : { profile }),
             ...location,
             resumed: resumeFrom !== null,
             ...(pid > 0 ? { pid } : {}),
@@ -3632,6 +3840,7 @@ export class Runner {
     harness: Harness = this.deps.harness,
   ): Promise<AgentRun & { stopped: boolean }> {
     const { store, config } = this.deps
+    ;({ resumeFrom, opts, harness } = this.groupProfile(phase, resumeFrom, opts, harness))
     let sessionId = resumeFrom
     let summary: string | null = null
     let model: string | null = null

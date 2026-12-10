@@ -3,8 +3,18 @@
     "claude": ["claude-fable-5-1", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"],
     "codex": ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]
   },
+  "fallbackModels": {
+    "agy": [
+      "gemini-4-neon",
+      "gemini-4-hydrogen",
+      "gemini-4-carbon",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5"
+    ]
+  },
   "efforts": {
     "claude": ["low", "medium", "high", "xhigh", "max"],
-    "codex": ["minimal", "low", "medium", "high", "xhigh"]
+    "codex": ["minimal", "low", "medium", "high", "xhigh"],
+    "agy": ["low", "medium", "high", "xhigh", "max"]
   }
 }

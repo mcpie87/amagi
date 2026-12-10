@@ -1,11 +1,4 @@
-import {
-  Config,
-  ForgeKind,
-  HarnessKind,
-  MAX_HARNESS_PROCESSES,
-  TaskState,
-  WorkerRole,
-} from '@amagi/core'
+import { Config, ForgeKind, HarnessKind, MAX_HARNESS_PROCESSES, TaskState } from '@amagi/core'
 import { nodeAssignment } from '@amagi/core/node-protocol'
 import { TaskWorkflow } from '@amagi/core/workflow'
 import * as z from 'zod'
@@ -274,7 +267,6 @@ export type ChatConversationBody = z.infer<typeof ChatConversationBody>
 
 export const SettingsBody = z
   .strictObject({
-    autoRebase: z.boolean().optional(),
     epicCloseEnabled: z.boolean().optional(),
     ntfyTopic: z.string().trim().optional(),
     ntfyServer: z.string().trim().min(1).optional(),
@@ -324,81 +316,16 @@ export const ForgeCredentialUpdateBody = z
   })
   .refine(nonEmpty, { message: 'provide a name, token or url' })
 
-export const WorkerCreateBody = z.object({
-  name: z.string().trim().min(1),
-  kind: HarnessKind,
-  model: z.string().trim().min(1).optional(),
-  effort: z.string().trim().min(1).optional(),
-  seat: z.string().trim().min(1).optional(),
-  roles: z.array(WorkerRole).default(['implement']),
-  count: z.number().int().min(1).max(16).default(1),
-  seatCount: z.number().int().min(1).max(16).default(1),
-  enabled: z.boolean().default(false),
-  difficulties: z.array(z.string().trim().min(1)).optional(),
-})
-export type WorkerCreateBody = z.infer<typeof WorkerCreateBody>
-
-/** A null clears an optional field back to the harness default. */
-export const WorkerUpdateBody = z
-  .object({
-    name: z.string().trim().min(1).optional(),
-    kind: HarnessKind.optional(),
-    model: z.string().trim().min(1).nullable().optional(),
-    effort: z.string().trim().min(1).nullable().optional(),
-    seat: z.string().trim().min(1).nullable().optional(),
-    roles: z.array(WorkerRole).optional(),
-    count: z.number().int().min(1).max(16).optional(),
-    seatCount: z.number().int().min(1).max(16).optional(),
-    enabled: z.boolean().optional(),
-    difficulties: z.array(z.string().trim().min(1)).nullable().optional(),
-  })
-  .refine(nonEmpty, { message: 'provide at least one field' })
-export type WorkerUpdateBody = z.infer<typeof WorkerUpdateBody>
-
-export const WatcherParam = z.object({ kind: z.enum(['mention', 'prConflict', 'stall']) })
-export const WatcherHistoryParam = z.object({ repo: z.string().min(1), name: z.string().min(1) })
-export const WatcherHistoryQuery = z.object({
-  limit: z.coerce.number().int().min(1).max(200).default(50),
-  beforeSeq: z.coerce.number().int().min(1).optional(),
-})
-
-export const WatcherUpdateBody = z
-  .object({
-    enabled: z.boolean().optional(),
-    kind: HarnessKind.nullable().optional(),
-    model: z.string().trim().min(1).nullable().optional(),
-    effort: z.string().trim().min(1).nullable().optional(),
-    seat: z.string().trim().min(1).nullable().optional(),
-  })
-  .refine(nonEmpty, { message: 'provide at least one field' })
-export type WatcherUpdateBody = z.infer<typeof WatcherUpdateBody>
-
-export const SeatNamesUpdateBody = z
-  .object({
-    seats: z.array(
-      z.union([
-        z
-          .string()
-          .trim()
-          .min(1)
-          .transform((name) => ({ name, count: 1 })),
-        z.object({ name: z.string().trim().min(1), count: z.number().int().min(1).max(16) }),
-      ]),
-    ),
-    renames: z
-      .array(z.object({ from: z.string().min(1), to: z.string().trim().min(1) }))
-      .default([]),
-  })
-  .refine(({ seats }) => new Set(seats.map(({ name }) => name)).size === seats.length, {
-    message: 'seat names must be unique',
-  })
-export type SeatNamesUpdateBody = z.infer<typeof SeatNamesUpdateBody>
-
 export const ProcessCapUpdateBody = z.object({
   maxProcesses: z.number().int().min(1).max(MAX_HARNESS_PROCESSES),
 })
 
 export const ProfilesUpdateBody = z.object({ profiles: Config.shape.profiles.unwrap() })
+
+export const ProfileGroupsUpdateBody = z.object({
+  roles: Config.shape.roles.unwrap(),
+  profileGroups: Config.shape.profile_groups.unwrap(),
+})
 
 export const ParticipationBody = z
   .object({ workers: z.boolean().optional(), watchers: z.boolean().optional() })

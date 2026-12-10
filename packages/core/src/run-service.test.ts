@@ -549,47 +549,6 @@ describe('RunService', () => {
     await service.stop(TASK.id)
   })
 
-  test('uses counted credential seats without assigning fleet workers', async () => {
-    const harness = new BlockingHarness()
-    const service = makeService(
-      new FakeTracker([TASK, TASK2, TASK3]),
-      harness,
-      config({
-        harness: { implement: { kind: 'claude', seat: 'subscription' } },
-        seats: [{ name: 'subscription', count: 2 }],
-        worker: [{ id: 'legacy', name: 'Legacy', kind: 'claude', seat: 'subscription', count: 2 }],
-      }),
-    )
-
-    expect((await service.status()).fleet?.map(({ id, seat }) => [id, seat])).toEqual([
-      ['legacy-1', 'subscription-1'],
-      ['legacy-2', 'subscription-2'],
-    ])
-    expect((await service.start(TASK.id, OPTIONS)).ok).toBe(true)
-    expect((await service.start(TASK2.id, OPTIONS)).ok).toBe(true)
-    expect(await service.start(TASK3.id, OPTIONS)).toEqual({
-      ok: false,
-      status: 409,
-      error: 'seat subscription is busy',
-    })
-    await waitFor(() => harness.starts === 2)
-    expect(await service.status()).toMatchObject({
-      capacity: 3,
-      busySeats: 2,
-      totalSeats: 5,
-      tasks: {
-        [TASK.id]: { seat: 'subscription-1' },
-        [TASK2.id]: { seat: 'subscription-2' },
-      },
-    })
-    expect((await service.status()).fleet?.map(({ busy, taskId }) => [busy, taskId])).toEqual([
-      [true, null],
-      [true, null],
-    ])
-    await service.stop(TASK.id)
-    await service.stop(TASK2.id)
-  })
-
   test('holds seats across tracker awaits and shares them across repositories', async () => {
     const seats = new Map<string, string>()
     const readReady = Promise.withResolvers<TrackerTask[]>()

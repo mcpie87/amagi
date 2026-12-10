@@ -1,4 +1,5 @@
 import type { Config } from './config.ts'
+import { AgyHarness } from './drivers/harness/agy.ts'
 import { ClaudeHarness } from './drivers/harness/claude.ts'
 import { CodexHarness } from './drivers/harness/codex.ts'
 import { OmpHarness } from './drivers/harness/omp.ts'
@@ -46,6 +47,11 @@ export function makeHarness(config: Config['harness']['implement']): Harness {
       })
     case 'codex':
       return new CodexHarness({
+        bin: config.bin,
+        ...(config.seat === undefined ? {} : { seat: config.seat }),
+      })
+    case 'agy':
+      return new AgyHarness({
         bin: config.bin,
         ...(config.seat === undefined ? {} : { seat: config.seat }),
       })

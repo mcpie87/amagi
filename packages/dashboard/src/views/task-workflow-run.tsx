@@ -158,7 +158,7 @@ function logText(event: StoredEvent, streamedChecks: boolean): string {
     case 'agent.started':
       return event.role === 'chat'
         ? ''
-        : `${event.role}: ${event.harness}${event.model ? ` (${event.model})` : ''}`
+        : `${event.role}: ${event.profile ? `${event.profile}, ` : ''}${event.harness}${event.model ? ` (${event.model})` : ''}`
     case 'agent.stream': {
       if (event.role === 'chat') return ''
       const prefix = event.event.kind === 'error' ? 'Error: ' : ''

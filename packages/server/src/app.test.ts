@@ -13,7 +13,6 @@ import type {
   CreateTrackerTask,
   EpicCloseEligible,
   EpicCloseResult,
-  FleetWorkerStatus,
   GateRef,
   Harness,
   PrComment,
@@ -41,13 +40,9 @@ import {
   HarnessKind,
   killTree,
   loadConfig,
-  loadGlobalConfig,
   prForgeRouter,
-  RunService,
   repoConfigPath,
   saveRegistry,
-  WorkerConfig,
-  writeGlobalConfig,
 } from '@amagi/core'
 import { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from '@amagi/core/drivers/tracker/beads'
 import { execOk, exec as runCommand } from '@amagi/core/exec'
@@ -243,95 +238,6 @@ describe('GET /api/repos/:repo/tasks', () => {
   test('404s for an unknown repo', async () => {
     expect((await app.request('/api/repos/nope/tasks')).status).toBe(404)
   })
-
-  test('queueing conflict resolution updates the task state', async () => {
-    claim('bd-1')
-    for (const to of [
-      'worktree_ready',
-      'implementing',
-      'checks',
-      'committed',
-      'pr_open',
-    ] as const) {
-      store.append('bd-1', { type: 'task.state', from: null, to })
-    }
-    store.append('bd-1', {
-      type: 'pr.created',
-      url: 'https://example.com/demo/pull/7',
-      number: 7,
-    })
-    store.append('bd-1', { type: 'pr.status', mergeStatus: 'conflicted' })
-    store.append('bd-1', { type: 'task.state', from: 'pr_open', to: 'pr_merge_conflict' })
-    app = operatorApp({ workspaces: ws.workspaces, queueConflictResolution: () => 'queued' })
-
-    const response = await app.request('/api/repos/repo1/tasks/bd-1/resolve-conflicts', {
-      method: 'POST',
-    })
-
-    expect(response.status).toBe(200)
-    expect(store.task('bd-1')?.state).toBe('pr_conflict_fixing')
-  })
-
-  test('queueing conflict resolution on a forge without a token is refused', async () => {
-    const savedState = process.env.XDG_STATE_HOME
-    const savedTokens = {
-      GITLAB_TOKEN: process.env.GITLAB_TOKEN,
-      GITLAB_ACCESS_TOKEN: process.env.GITLAB_ACCESS_TOKEN,
-    }
-    process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), 'amagi-state-'))
-    delete process.env.GITLAB_TOKEN
-    delete process.env.GITLAB_ACCESS_TOKEN
-    try {
-      claim('bd-1')
-      for (const to of [
-        'worktree_ready',
-        'implementing',
-        'checks',
-        'committed',
-        'pr_open',
-      ] as const) {
-        store.append('bd-1', { type: 'task.state', from: null, to })
-      }
-      store.append('bd-1', {
-        type: 'pr.created',
-        url: 'https://gitlab.com/owner/repo/-/merge_requests/7',
-        number: 7,
-      })
-      store.append('bd-1', { type: 'pr.status', mergeStatus: 'conflicted' })
-      store.append('bd-1', { type: 'task.state', from: 'pr_open', to: 'pr_merge_conflict' })
-      const workspace = ws.workspaces.get('repo1')
-      if (workspace === null) throw new Error('workspace missing')
-      const driver = new FakeMergePrDriver()
-      const gitlabConfig = {
-        ...workspace.config,
-        forge: { ...workspace.config.forge, kind: 'gitlab' as const, remote: 'gitlab' },
-      }
-      workspace.prForge = () => ({ key: 'gitlab:gitlab', config: gitlabConfig, driver })
-      let queued = 0
-      app = operatorApp({
-        workspaces: ws.workspaces,
-        queueConflictResolution: () => {
-          queued++
-          return 'queued'
-        },
-      })
-
-      const response = await app.request('/api/repos/repo1/tasks/bd-1/resolve-conflicts', {
-        method: 'POST',
-      })
-
-      expect(response.status).toBe(409)
-      expect(queued).toBe(0)
-      expect(store.task('bd-1')?.state).toBe('pr_merge_conflict')
-    } finally {
-      if (savedState === undefined) delete process.env.XDG_STATE_HOME
-      else process.env.XDG_STATE_HOME = savedState
-      for (const [name, value] of Object.entries(savedTokens)) {
-        if (value === undefined) delete process.env[name]
-        else process.env[name] = value
-      }
-    }
-  })
 })
 
 class FakeMergePrDriver implements PrDriver {
@@ -370,141 +276,6 @@ class FakeMergePrDriver implements PrDriver {
   async removeLabel(_cwd: string, _number: number, _label: string): Promise<void> {}
   async deleteBranch(): Promise<void> {}
 }
-
-describe('POST /api/repos/:repo/resolve-conflicts', () => {
-  let forge: FakeMergePrDriver
-  let queued: { repo: string; number: number }[]
-
-  const openPr = (number: number): PrInfo => ({
-    number,
-    title: `PR ${number}`,
-    body: '',
-    url: `https://github.com/owner/repo/pull/${number}`,
-    headRefName: `amagi/bd-${number}`,
-    baseRefName: 'main',
-    mergeable: 'MERGEABLE',
-    mergeStateStatus: 'CLEAN',
-    headRefOid: null,
-    createdAt: '',
-    updatedAt: '',
-    labels: [],
-  })
-
-  const prTask = (
-    target: Store,
-    id: string,
-    number: number | null,
-    extra: readonly ('pr_merge_conflict' | 'pr_conflict_fixing')[] = [],
-  ) => {
-    target.append(id, { type: 'task.claimed', title: id, tracker: 'beads' })
-    for (const to of [
-      'worktree_ready',
-      'implementing',
-      'checks',
-      'committed',
-      'pr_open',
-      ...extra,
-    ] as const) {
-      target.append(id, { type: 'task.state', from: null, to })
-    }
-    if (number !== null) {
-      target.append(id, {
-        type: 'pr.created',
-        url: `https://github.com/owner/repo/pull/${number}`,
-        number,
-      })
-    }
-  }
-
-  beforeEach(() => {
-    forge = new FakeMergePrDriver()
-    queued = []
-    ws = testWorkspaces(['repo1', 'repo2'], { forgeFor: () => forge })
-    store = ws.store('repo1')
-    app = operatorApp({
-      workspaces: ws.workspaces,
-      queueConflictResolution: (repo, number) => {
-        if (queued.some((q) => q.repo === repo && q.number === number)) return 'pending'
-        queued.push({ repo, number })
-        return 'queued'
-      },
-    })
-  })
-
-  test('queues every open PR of the repository once, including unflagged ones', async () => {
-    forge.open = [openPr(7), openPr(8), openPr(10)]
-    prTask(store, 'bd-7', 7)
-    prTask(store, 'bd-8', 8, ['pr_merge_conflict'])
-    prTask(store, 'bd-9', 9)
-    prTask(store, 'bd-10', 10, ['pr_merge_conflict', 'pr_conflict_fixing'])
-    prTask(store, 'bd-no-pr', null)
-    const other = ws.store('repo2')
-    prTask(other, 'bd-7', 7)
-
-    const first = await app.request('/api/repos/repo1/resolve-conflicts', { method: 'POST' })
-    expect(first.status).toBe(200)
-    expect(await first.json()).toEqual({ queued: 2, skipped: 3, failures: [] })
-    expect(queued.map((q) => q.number).sort()).toEqual([7, 8])
-    expect(queued.every((q) => q.repo === 'repo1')).toBe(true)
-    expect(store.task('bd-7')?.state).toBe('pr_conflict_fixing')
-    expect(store.task('bd-8')?.state).toBe('pr_conflict_fixing')
-    expect(store.task('bd-9')?.state).toBe('pr_open')
-    expect(other.task('bd-7')?.state).toBe('pr_open')
-
-    const repeat = await app.request('/api/repos/repo1/resolve-conflicts', { method: 'POST' })
-    expect(await repeat.json()).toEqual({ queued: 0, skipped: 5, failures: [] })
-    expect(queued).toHaveLength(2)
-  })
-
-  test('a PR still pending on the watcher is skipped after its task fell back to pr_open', async () => {
-    forge.open = [openPr(7)]
-    prTask(store, 'bd-7', 7)
-    await app.request('/api/repos/repo1/resolve-conflicts', { method: 'POST' })
-    store.append('bd-7', { type: 'task.state', from: 'pr_conflict_fixing', to: 'pr_open' })
-
-    const again = await app.request('/api/repos/repo1/resolve-conflicts', { method: 'POST' })
-    expect(await again.json()).toEqual({ queued: 0, skipped: 1, failures: [] })
-    expect(store.task('bd-7')?.state).toBe('pr_open')
-    expect(queued).toHaveLength(1)
-  })
-
-  test('skips flagged PRs and tasks an operator chat is working on', async () => {
-    forge.open = [openPr(7), openPr(8)]
-    prTask(store, 'bd-7', 7)
-    store.append('bd-7', { type: 'task.state', from: 'pr_open', to: 'pr_flagged' })
-    prTask(store, 'bd-8', 8)
-    store.append('bd-8', {
-      type: 'agent.started',
-      role: 'chat',
-      harness: 'claude',
-      seat: 'claude',
-      model: null,
-      effort: null,
-      cwd: '/wt',
-      resumed: false,
-    })
-
-    const res = await app.request('/api/repos/repo1/resolve-conflicts', { method: 'POST' })
-    expect(await res.json()).toEqual({ queued: 0, skipped: 2, failures: [] })
-    expect(queued).toEqual([])
-  })
-
-  test('reports a forge that cannot list its PRs instead of queueing blind', async () => {
-    forge.listOpenPrs = async () => {
-      throw new Error('forge down')
-    }
-    prTask(store, 'bd-7', 7)
-
-    const res = await app.request('/api/repos/repo1/resolve-conflicts', { method: 'POST' })
-    expect(await res.json()).toEqual({
-      queued: 0,
-      skipped: 0,
-      failures: ['bd-7: could not list open PRs: forge down'],
-    })
-    expect(queued).toEqual([])
-    expect(store.task('bd-7')?.state).toBe('pr_open')
-  })
-})
 
 describe('GET /api/repos/:repo/mergeable-prs', () => {
   let forge: FakeMergePrDriver
@@ -2602,56 +2373,6 @@ describe('runner endpoints', () => {
     })
   })
 
-  test('GET /api/runner merges background worker activity when present', async () => {
-    app = operatorApp({
-      workspaces: ws.workspaces,
-      runner: stubRunner(),
-      workers: () => [
-        {
-          repo: 'repo1',
-          name: 'mention-watcher',
-          lastRunAt: 1720000000000,
-          ok: true,
-          error: null,
-          counters: [
-            { label: 'scanned', value: 2 },
-            { label: 'responded', value: 1 },
-          ],
-          detail: 'scanned 2 PRs, responded to 1 mention(s)',
-          runs: 1,
-          successes: 1,
-          failures: 0,
-          nextRunAt: 1720000300000,
-          intervalMs: 300000,
-          status: 'active',
-        },
-      ],
-    })
-    const res = await app.request('/api/repos/repo1/runner')
-    expect(res.status).toBe(200)
-    const body = (await res.json()) as { workers?: unknown }
-    expect(body.workers).toEqual([
-      {
-        repo: 'repo1',
-        name: 'mention-watcher',
-        lastRunAt: 1720000000000,
-        ok: true,
-        error: null,
-        counters: [
-          { label: 'scanned', value: 2 },
-          { label: 'responded', value: 1 },
-        ],
-        detail: 'scanned 2 PRs, responded to 1 mention(s)',
-        runs: 1,
-        successes: 1,
-        failures: 0,
-        nextRunAt: 1720000300000,
-        intervalMs: 300000,
-        status: 'active',
-      },
-    ])
-  })
-
   test('GET /api/runner merges a live foreground worker into the slots', async () => {
     const proc = Bun.spawn(['sleep', '30'], { stdout: 'ignore' })
     try {
@@ -3053,7 +2774,6 @@ describe('repo settings endpoints', () => {
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({
       autoQueue: false,
-      autoRebase: false,
       epicCloseEnabled: true,
       epicCloseAvailable: true,
       ntfyTopic: null,
@@ -3087,30 +2807,17 @@ describe('repo settings endpoints', () => {
     })
   })
 
-  test('PATCH persists automatic rebasing', async () => {
-    expect((await patch('repo1', '{"autoRebase":true}')).status).toBe(200)
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('repo1 missing')
-    expect(workspace.config.loop.autoRebase).toBe(true)
-    expect(loadConfig(workspace.root).config.loop.autoRebase).toBe(true)
-    expect((await patch('repo1', '{"autoRebase":false}')).status).toBe(200)
-    expect(loadConfig(workspace.root).config.loop.autoRebase).toBe(false)
-    expect(await (await app.request('/api/repos/repo1/settings')).json()).toMatchObject({
-      autoRebase: false,
-    })
-  })
-
   test('PATCH cannot enable auto-queue or persist accompanying settings', async () => {
     const workspace = ws.workspaces.get('repo1')
     if (workspace === null) throw new Error('repo1 missing')
     const configPath = repoConfigPath(workspace.root)
     const before = readFileSync(configPath, 'utf8')
-    const res = await patch('repo1', '{"autoQueue":true,"autoRebase":true}')
+    const res = await patch('repo1', '{"autoQueue":true,"epicCloseEnabled":false}')
     expect(res.status).toBe(400)
     expect(readFileSync(configPath, 'utf8')).toBe(before)
     expect(await (await app.request('/api/repos/repo1/settings')).json()).toMatchObject({
       autoQueue: false,
-      autoRebase: false,
+      epicCloseEnabled: true,
     })
   })
 
@@ -3168,7 +2875,6 @@ describe('repo settings endpoints', () => {
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({
       autoQueue: false,
-      autoRebase: false,
       epicCloseEnabled: true,
       epicCloseAvailable: true,
       ntfyTopic: 'queue-alerts',
@@ -3189,7 +2895,7 @@ describe('repo settings endpoints', () => {
       ntfyTopic: 'queue-alerts',
       ntfyServer: 'https://ntfy.example',
     })
-    expect((await patch('repo1', '{"autoRebase":true}')).status).toBe(200)
+    expect((await patch('repo1', '{"epicCloseEnabled":false}')).status).toBe(200)
     expect(loadConfig(workspace.root).config.notify).toMatchObject({
       ntfyTopic: 'queue-alerts',
       ntfyServer: 'https://ntfy.example',
@@ -3199,7 +2905,7 @@ describe('repo settings endpoints', () => {
       ntfyTopic: '',
       ntfyServer: 'https://ntfy.example',
     })
-    expect(loadConfig(workspace.root).config.loop.autoRebase).toBe(true)
+    expect(loadConfig(workspace.root).config.watchers.epicClose.enabled).toBe(false)
     expect((await patch('repo1', '{"ntfyServer":""}')).status).toBe(400)
   })
 
@@ -3407,7 +3113,6 @@ describe('repo settings endpoints', () => {
 describe('fleet endpoints', () => {
   const savedXdg = process.env.XDG_CONFIG_HOME
   let home: string
-  let fleet: FleetWorkerStatus[]
 
   const send = (method: string, path: string, body?: unknown) =>
     app.request(path, {
@@ -3415,15 +3120,12 @@ describe('fleet endpoints', () => {
       headers: { 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
-  const create = async (body: unknown) =>
-    (await (await send('POST', '/api/workers', body)).json()) as { id: string }
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'amagi-fleet-home-'))
     process.env.XDG_CONFIG_HOME = home
     ws = testWorkspaces(['repo1', 'repo2'])
     store = ws.store('repo1')
-    fleet = []
     app = operatorApp({
       workspaces: ws.workspaces,
       runner: {
@@ -3438,7 +3140,7 @@ describe('fleet endpoints', () => {
           resources: {},
           tasks: {},
           autoQueue: false,
-          fleet,
+          fleet: [],
         }),
         start: async () => ({ ok: true, taskId: 'bd-1' }),
         stop: async () => ({ ok: true, taskId: 'bd-1' }),
@@ -3452,310 +3154,6 @@ describe('fleet endpoints', () => {
     rmSync(home, { recursive: true, force: true })
     if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME
     else process.env.XDG_CONFIG_HOME = savedXdg
-  })
-
-  test('repository workers use profiles and stay isolated when profiles change', async () => {
-    const profile = { profile_name: 'Careful', harness: 'codex', model: 'first', effort: 'high' }
-    expect((await send('PUT', '/api/profiles', { profiles: [profile] })).status).toBe(200)
-    const worker = {
-      id: 'local',
-      name: 'Local',
-      kind: 'claude',
-      profile: 'Careful',
-      seat: 'shared',
-      enabled: true,
-    }
-    expect((await send('PUT', '/api/repos/repo1/workers', { workers: [worker] })).status).toBe(200)
-    expect(ws.workspaces.get('repo1')?.config.worker[0]).toMatchObject({
-      kind: 'codex',
-      model: 'first',
-      seat: 'shared',
-    })
-    expect(ws.workspaces.get('repo2')?.config.worker).toEqual([])
-    expect(
-      (await send('PUT', '/api/profiles', { profiles: [{ ...profile, model: 'second' }] })).status,
-    ).toBe(200)
-    expect(ws.workspaces.get('repo1')?.config.worker[0]?.model).toBe('second')
-    expect((await send('PUT', '/api/profiles', { profiles: [] })).status).toBe(400)
-    expect(
-      (
-        await send('PUT', '/api/repos/repo1/workers', {
-          workers: [{ ...worker, profile: 'missing' }],
-        })
-      ).status,
-    ).toBe(400)
-  })
-
-  test('a created worker persists globally and starts disabled', async () => {
-    const res = await send('POST', '/api/workers', { name: 'Codex 1', kind: 'codex' })
-    expect(res.status).toBe(201)
-    const worker = (await res.json()) as { id: string }
-    expect(worker).toMatchObject({ name: 'Codex 1', kind: 'codex', enabled: false })
-    expect(loadGlobalConfig().worker.map((w) => w.id)).toEqual([worker.id])
-    expect(ws.workspaces.get('repo1')?.config.worker.map((w) => w.id)).toEqual([worker.id])
-    const list = (await (await app.request('/api/workers')).json()) as {
-      workers: { id: string; enabled: boolean; taskId: string | null }[]
-    }
-    expect(list.workers).toEqual([
-      expect.objectContaining({ id: worker.id, enabled: false, taskId: null }),
-    ])
-  })
-
-  test('worker count fields persist, lowering count clamps seats, and invalid capacity is rejected', async () => {
-    const res = await send('POST', '/api/workers', {
-      name: 'Claude',
-      kind: 'claude',
-      count: 3,
-      seatCount: 3,
-    })
-    expect(res.status).toBe(201)
-    const { id } = (await res.json()) as { id: string }
-    expect(loadGlobalConfig().worker[0]).toMatchObject({ count: 3, seatCount: 3 })
-
-    const lowered = await send('PATCH', `/api/workers/${id}`, { count: 2 })
-    expect(lowered.status).toBe(200)
-    expect(loadGlobalConfig().worker[0]).toMatchObject({ count: 2, seatCount: 2 })
-
-    const invalid = await send('PATCH', `/api/workers/${id}`, { count: 1, seatCount: 2 })
-    expect(invalid.status).toBe(400)
-    expect(loadGlobalConfig().worker[0]).toMatchObject({ count: 2, seatCount: 2 })
-  })
-
-  test('worker role assignments persist and reject roles outside the fleet', async () => {
-    const created = await send('POST', '/api/workers', {
-      name: 'Reviewer',
-      kind: 'codex',
-      roles: ['review'],
-    })
-    expect(created.status).toBe(201)
-    const { id } = (await created.json()) as { id: string }
-    expect(loadGlobalConfig().worker[0]?.roles).toEqual(['review'])
-
-    const updated = await send('PATCH', `/api/workers/${id}`, { roles: ['implement', 'review'] })
-    expect(updated.status).toBe(200)
-    expect(loadGlobalConfig().worker[0]?.roles).toEqual(['implement', 'review'])
-    expect((await send('PATCH', `/api/workers/${id}`, { roles: ['triage'] })).status).toBe(400)
-  })
-
-  test('worker difficulty levels persist, a null takes every level again', async () => {
-    const { id } = await create({ name: 'Haiku', kind: 'claude', difficulties: ['low'] })
-    expect(loadGlobalConfig().worker[0]?.difficulties).toEqual(['low'])
-    const list = (await (await app.request('/api/workers')).json()) as {
-      difficultyLevels: string[]
-    }
-    expect(list.difficultyLevels).toEqual(['low', 'medium', 'high'])
-    expect((await send('PATCH', `/api/workers/${id}`, { difficulties: null })).status).toBe(200)
-    expect(loadGlobalConfig().worker[0]?.difficulties).toBeUndefined()
-  })
-
-  test('an edit persists, a null clears a field, and a live run is left alone', async () => {
-    const { id } = await create({ name: 'One', kind: 'claude', model: 'opus', seat: 'mine' })
-    fleet = [
-      {
-        id,
-        name: 'One',
-        roles: ['implement'],
-        kind: 'claude',
-        model: null,
-        effort: null,
-        seat: 'claude',
-        displaySlot: 1,
-        enabled: true,
-        busy: true,
-        taskId: 'bd-9',
-      },
-    ]
-    const res = await send('PATCH', `/api/workers/${id}`, { name: 'Renamed', model: null })
-    expect(res.status).toBe(200)
-    expect(await res.json()).toMatchObject({ id, name: 'Renamed', taskId: 'bd-9' })
-    const saved = loadGlobalConfig().worker[0]
-    expect(saved).toMatchObject({ id, name: 'Renamed', seat: 'mine' })
-    expect(saved?.model).toBeUndefined()
-  })
-
-  test('enabled persists and is the only worker on/off setting', async () => {
-    const { id } = await create({ name: 'One', kind: 'claude' })
-    expect((await send('PATCH', `/api/workers/${id}`, { enabled: true })).status).toBe(200)
-    expect(loadGlobalConfig().worker[0]?.enabled).toBe(true)
-    expect(ws.workspaces.get('repo1')?.config.worker[0]?.enabled).toBe(true)
-    expect((await send('PATCH', `/api/workers/${id}`, { on: false })).status).toBe(400)
-    expect(loadGlobalConfig().worker[0]?.enabled).toBe(true)
-  })
-
-  test('deleting a worker mid-run is refused with the running task', async () => {
-    const { id } = await create({ name: 'One', kind: 'claude' })
-    fleet = [
-      {
-        id,
-        name: 'One',
-        roles: ['implement'],
-        kind: 'claude',
-        model: null,
-        effort: null,
-        seat: 'claude',
-        displaySlot: 1,
-        enabled: true,
-        busy: true,
-        taskId: 'bd-9',
-      },
-    ]
-    const refused = await send('DELETE', `/api/workers/${id}`)
-    expect(refused.status).toBe(409)
-    expect(((await refused.json()) as { error: string }).error).toContain('bd-9')
-    fleet = []
-    expect((await send('DELETE', `/api/workers/${id}`)).status).toBe(200)
-    expect(loadGlobalConfig().worker).toEqual([])
-    expect(ws.workspaces.get('repo1')?.config.worker).toEqual([])
-  })
-
-  test('validation failures use the error shape and unknown workers 404', async () => {
-    const bad = await send('POST', '/api/workers', { name: 'x', kind: 'gpt' })
-    expect(bad.status).toBe(400)
-    expect(typeof ((await bad.json()) as { error: string }).error).toBe('string')
-    const { id } = await create({ name: 'One', kind: 'claude' })
-    expect((await send('PATCH', `/api/workers/${id}`, {})).status).toBe(400)
-    expect((await send('PATCH', '/api/workers/w-nope', { name: 'x' })).status).toBe(404)
-    expect((await send('DELETE', '/api/workers/w-nope')).status).toBe(404)
-  })
-
-  test('watchers are updated in the global config and the stall watcher takes only enabled', async () => {
-    const res = await send('PATCH', '/api/watchers/mention', { kind: 'codex', model: 'gpt-x' })
-    expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({
-      enabled: true,
-      allowedAuthors: [],
-      kind: 'codex',
-      model: 'gpt-x',
-    })
-    await send('PATCH', '/api/watchers/mention', { model: null, enabled: false })
-    expect(loadGlobalConfig().watchers.mention).toEqual({
-      enabled: false,
-      allowedAuthors: [],
-      kind: 'codex',
-    })
-    expect((await send('PATCH', '/api/watchers/stall', { model: 'x' })).status).toBe(400)
-    expect((await send('PATCH', '/api/watchers/stall', { enabled: false })).status).toBe(200)
-    expect(loadGlobalConfig().watchers.stall.enabled).toBe(false)
-    expect((await send('PATCH', '/api/watchers/review', { enabled: false })).status).toBe(400)
-  })
-
-  test('seat names include legacy references and rename or remove references atomically', async () => {
-    const { id } = await create({ name: 'One', kind: 'claude', seat: 'old-seat' })
-    await send('PATCH', '/api/watchers/mention', { seat: 'old-seat' })
-    writeGlobalConfig({
-      harness: {
-        implement: { kind: 'claude', seat: 'old-seat' },
-        definitions: { named: { kind: 'codex', seat: 'old-seat' } },
-      },
-      review: { harness: { kind: 'codex', seat: 'old-seat' } },
-    })
-
-    expect(await (await app.request('/api/seat-names')).json()).toEqual({
-      seats: [{ name: 'old-seat', count: 1 }],
-    })
-    const renamed = await send('PUT', '/api/seat-names', {
-      seats: [{ name: 'new-seat', count: 2 }],
-      renames: [{ from: 'old-seat', to: 'new-seat' }],
-    })
-    expect(renamed.status).toBe(200)
-    expect(loadGlobalConfig()).toMatchObject({
-      seats: [{ name: 'new-seat', count: 2 }],
-      worker: [{ id, seat: 'new-seat' }],
-      watchers: { mention: { seat: 'new-seat' } },
-      harness: {
-        implement: { seat: 'new-seat' },
-        definitions: { named: { seat: 'new-seat' } },
-      },
-      review: { harness: { seat: 'new-seat' } },
-    })
-    for (const entry of ws.workspaces.list()) {
-      expect(ws.workspaces.get(entry.key)?.config).toMatchObject({
-        seats: [{ name: 'new-seat', count: 2 }],
-        worker: [{ id, seat: 'new-seat' }],
-        watchers: { mention: { seat: 'new-seat' } },
-        harness: {
-          implement: { seat: 'new-seat' },
-          definitions: { named: { seat: 'new-seat' } },
-        },
-        review: { harness: { seat: 'new-seat' } },
-      })
-    }
-    const occupancy = (await (await app.request('/api/seats')).json()) as {
-      seats: { seat: string }[]
-    }
-    expect(occupancy.seats.map(({ seat }) => seat)).toContain('new-seat-1')
-
-    const removed = await send('PUT', '/api/seat-names', { seats: [] })
-    expect(removed.status).toBe(200)
-    const config = loadGlobalConfig()
-    expect(config.seats).toEqual([])
-    expect(config.worker[0]?.seat).toBeUndefined()
-    expect(config.watchers.mention.seat).toBeUndefined()
-    expect(config.harness.implement.seat).toBeUndefined()
-    expect(config.harness.definitions.named?.seat).toBeUndefined()
-    expect(config.review.harness?.seat).toBeUndefined()
-
-    await send('PUT', '/api/seat-names', { seats: ['unused-seat'] })
-    expect(await (await app.request('/api/seat-names')).json()).toEqual({
-      seats: [{ name: 'unused-seat', count: 1 }],
-    })
-    const withUnused = (await (await app.request('/api/seats')).json()) as {
-      seats: { seat: string }[]
-    }
-    expect(withUnused.seats.map(({ seat }) => seat)).toContain('unused-seat')
-  })
-
-  test('saving seats skips a repo whose config cannot load', async () => {
-    const entry = ws.workspaces.list().find((repo) => repo.key === 'repo1')
-    if (entry === undefined) throw new Error('repo1 missing')
-    writeFileSync(join(entry.path, '.amagi', 'config.toml'), '[repo]\nbaseBranch = "custom"\n')
-    ws.workspaces.close()
-    const saved = await send('PUT', '/api/seat-names', { seats: [{ name: 'codex', count: 2 }] })
-    expect(saved.status).toBe(200)
-    expect(loadGlobalConfig().seats).toEqual([{ name: 'codex', count: 2 }])
-    expect(ws.workspaces.get('repo2')?.config.seats).toEqual([{ name: 'codex', count: 2 }])
-  })
-
-  test('increasing seat capacity does not start a run', async () => {
-    await send('PUT', '/api/seat-names', { seats: [{ name: 'codex', count: 1 }] })
-    await create({ name: 'Codex', kind: 'codex', seat: 'codex', count: 2, enabled: true })
-    const seats = new Map([['codex', 'existing/task']])
-    const services = new Map<string, RunService>()
-    let claimCalls = 0
-    for (const entry of ws.workspaces.list()) {
-      const workspace = ws.workspaces.get(entry.key)
-      if (workspace === null) throw new Error('workspace missing')
-      const tracker = new FakeGateTracker()
-      tracker.claim = async () => {
-        claimCalls++
-        return null
-      }
-      workspace.tracker = tracker
-      services.set(
-        entry.key,
-        new RunService({
-          store: workspace.store,
-          tracker,
-          config: workspace.config,
-          repoRoot: workspace.root,
-          repoName: entry.key,
-          seats,
-        }),
-      )
-    }
-    app = operatorApp({ workspaces: ws.workspaces, runnerForRepo: (repo) => services.get(repo) })
-    const saved = await send('PUT', '/api/seat-names', { seats: [{ name: 'codex', count: 2 }] })
-    expect(saved.status).toBe(200)
-    for (const service of services.values()) {
-      const status = await service.status()
-      expect(status.running).toEqual([])
-      expect(status.fleet?.map(({ seat }) => seat)).toEqual(['codex-1', 'codex-2'])
-    }
-    expect(claimCalls).toBe(0)
-    const occupancy = (await (await app.request('/api/seats')).json()) as {
-      seats: { seat: string }[]
-    }
-    expect(occupancy.seats.map(({ seat }) => seat)).toEqual(['claude', 'codex-1', 'codex-2'])
   })
 
   test('participation flags persist and show on the repo list', async () => {
@@ -3898,9 +3296,6 @@ describe('GET /api/seats', () => {
   test('seat status does not discover or queue ready tracker issues', async () => {
     const workspace = ws.workspaces.get('repo-b')
     if (workspace === null) throw new Error('repo-b workspace missing')
-    workspace.config.worker = [
-      WorkerConfig.parse({ id: 'w', name: 'w', kind: 'claude', enabled: true }),
-    ]
     let queries = 0
     workspace.tracker.ready = async () => {
       queries++
@@ -3943,23 +3338,6 @@ describe('GET /api/seats', () => {
     )
     const res = await app.request('/api/usage-rates')
     expect(res.status).toBe(200)
-  })
-
-  test('a run on the original seat stays visible after adding replicas', async () => {
-    writeGlobalConfig({ seats: [{ name: 'claude', count: 2 }] })
-    const occupancy = (await (await app.request('/api/seats')).json()) as {
-      seats: { seat: string; state: string; waiters: { taskId: string }[] }[]
-    }
-    expect(occupancy.seats.map(({ seat }) => seat)).toEqual([
-      'claude',
-      'claude-1',
-      'claude-2',
-      'free-seat',
-    ])
-    expect(occupancy.seats[0]).toMatchObject({
-      state: 'held',
-      waiters: [{ taskId: 'task-b' }],
-    })
   })
 })
 
@@ -4096,50 +3474,6 @@ describe('GET /api/repos/:repo/events', () => {
     const res = await app.request('/api/repos/repo1/events?taskId=bd-2')
     const body = (await res.json()) as { taskId: string | null }[]
     expect(body.every((e) => e.taskId === 'bd-2')).toBe(true)
-  })
-})
-
-describe('GET /api/repos/:repo/watchers/:name/runs', () => {
-  beforeEach(() => {
-    ws = testWorkspaces(['repo1'])
-    store = ws.store('repo1')
-    app = operatorApp({ workspaces: ws.workspaces })
-  })
-
-  test('returns a window of complete runs, newest first', async () => {
-    for (const runId of ['old', 'new']) {
-      store.append(null, {
-        type: 'watcher.run.started',
-        repo: 'repo1',
-        name: 'stall-watcher',
-        runId,
-      })
-      store.append(null, {
-        type: 'watcher.action',
-        repo: 'repo1',
-        name: 'stall-watcher',
-        runId,
-        targetType: 'task',
-        targetId: `am-${runId}`,
-        result: 'recovered',
-        level: 'info',
-      })
-      store.append(null, {
-        type: 'watcher.run.finished',
-        repo: 'repo1',
-        name: 'stall-watcher',
-        runId,
-        ok: true,
-      })
-    }
-    const res = await app.request('/api/repos/repo1/watchers/stall-watcher/runs?limit=1')
-    expect(res.status).toBe(200)
-    const body = (await res.json()) as {
-      runs: { runId: string; actions: { targetId: string }[] }[]
-    }
-    expect(body.runs).toHaveLength(1)
-    expect(body.runs[0]?.runId).toBe('new')
-    expect(body.runs[0]?.actions[0]?.targetId).toBe('am-new')
   })
 })
 

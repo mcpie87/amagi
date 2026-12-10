@@ -42,6 +42,14 @@ _Avoid_: asset, fixture
 A named combination of harness, model and reasoning effort, shortened to profile. A profile describes how an agent runs, independently of its credential seat.
 _Avoid_: worker, seat, harness definition
 
+**Role**:
+A name an agent step carries, such as Implementer or Reviewer, so a workflow says what an agent is for without naming a harness. A step without a role runs on the repository harness.
+_Avoid_: agent type, persona
+
+**Profile group**:
+A named mapping from roles to profiles, one profile per mapped role. A workflow selects one group for its local runs. A role the group does not map stops the run, and a busy profile is waited on: neither falls back to another profile.
+_Avoid_: team, lineup, pool
+
 **Worker**:
 A named fleet definition carrying one harness, model, effort and seat. A local manual launch does not select a Worker. A node assignment names one explicitly.
 _Avoid_: slot, runner, thread
@@ -74,7 +82,7 @@ _Avoid_: git command, agent commit
 Amagi's own process, as distinct from the agents it spawns. Sole holder of forge credentials and sole author of every forge write.
 
 **Controller**:
-The Amagi server that owns tracker claims, workflow state, operator questions and forge credentials. For a node run, only the controller can import a patch and publish it to GitLab.
+The Amagi server that owns tracker claims, workflow state, operator questions and forge credentials. For a node run, only the controller can import a patch and publish it to the forge.
 
 **Execution node**:
 An enrolled Linux host that polls the controller and runs an assigned workspace and native subscription agents. Repository commands and provider credentials live in separate containers. The node holds no controller forge credentials.
@@ -105,26 +113,11 @@ Marking a pull request as a candidate for closure by labelling it and writing th
 _Avoid_: taking down, auto-closing, killing
 
 **Verdict**:
-A structured recommendation about a pull request, emitted by whichever agent was asked to judge it: a runner assessing its own work, or a mention-driven agent judging an existing pull request. A recommendation, never an action.
+A structured recommendation about a pull request, emitted by a runner assessing its own work. A recommendation, never an action.
 
 **Superseded pull request**:
 An open pull request whose intent has already been achieved on the base branch, so its diff still applies but no longer buys anything. Unlike a pointless pull request this needs judgement, not a diff check, and it is orthogonal to staleness.
 _Avoid_: obsolete PR, redundant PR
-
-### Conflict checker
-
-**Iteration**:
-One conflict-resolution agent dispatch by the conflict checker against a single pull request. Counted per PR; a PR that keeps re-conflicting accumulates iterations and sinks in the dispatch order.
-_Avoid_: attempt, pass
-
-### Mentions
-
-**Mention**:
-A comment on a pull request naming the agent handle, written by anyone but the agent itself. The unit of work the mention watcher sweeps for.
-
-**Mention kind**:
-One response path a mention is routed to, drawn from a closed vocabulary that is the same list the classifier is shown and the same list the responder can act on. A mention gets every kind that applies, each handled in vocabulary order; `flag` and `ambiguous` always stand alone. A mention the vocabulary cannot name is not routed at all, so the vocabulary is the limit of what a human can ask for on a pull request.
-_Avoid_: intent, category, mention type
 
 ### Worktree execution
 

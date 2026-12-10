@@ -51,7 +51,7 @@ function planDraft(reply: string): z.infer<typeof IssueDraft> | null {
 }
 
 type ChatHarnessConfig = Parameters<typeof makeHarness>[0]
-const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp'] as const
+const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp', 'agy'] as const
 
 export type ChatRouteDeps = {
   workspaces: Workspaces

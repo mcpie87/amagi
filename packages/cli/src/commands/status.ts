@@ -85,7 +85,7 @@ export const statusCommand = defineCommand({
       dim(
         `\ntracker=${config.tracker.kind} forge=${config.forge.kind} ` +
           `implement=${config.harness.implement.kind} ` +
-          `workers=${config.worker.length}`,
+          `profiles=${config.profiles.length}`,
       ),
     )
     store.close()

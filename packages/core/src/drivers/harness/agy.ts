@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import type { AgentEvent } from '../../events.ts'
-import type { AgentUsage } from '../types.ts'
-import { renderToolResult } from './spawn.ts'
+import { CommandError, exec } from '../../exec.ts'
+import { parseModelLines } from '../../models.ts'
+import type { AgentProcess, AgentStartOptions, AgentUsage, Harness } from '../types.ts'
+import { renderToolResult, spawnAgent } from './spawn.ts'
 
 const tokenCount = z.number().int().nonnegative()
 const streamEvent = z.discriminatedUnion('event', [
@@ -109,5 +111,73 @@ export class AgyTranslator {
         return events
       }
     }
+  }
+}
+
+export type AgyHarnessOptions = {
+  bin?: string | string[] | undefined
+  seat?: string
+}
+
+const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
+export class AgyHarness implements Harness {
+  readonly kind = 'agy'
+  readonly replacesSystemPromptOnResume = false
+  private readonly bin: string[]
+  private readonly seat: string | undefined
+
+  constructor(opts: AgyHarnessOptions = {}) {
+    this.bin = [opts.bin ?? 'agy'].flat()
+    this.seat = opts.seat
+  }
+
+  start(opts: AgentStartOptions): AgentProcess {
+    return this.spawn(this.argv(opts, null), opts)
+  }
+
+  resume(sessionId: string, opts: AgentStartOptions): AgentProcess {
+    return this.spawn(this.argv(opts, sessionId), opts)
+  }
+
+  async listModels(): Promise<string[]> {
+    const cmd = [...this.bin, 'models']
+    const result = await exec(cmd)
+    if (result.exitCode !== 0) throw new CommandError(cmd, result)
+    return parseModelLines(result.stdout)
+  }
+
+  async listEfforts(): Promise<string[]> {
+    return [...AGY_EFFORTS]
+  }
+
+  argv(opts: AgentStartOptions, sessionId: string | null): string[] {
+    const argv = [...this.bin, '-p', '--output-format', 'stream-json']
+    if (sessionId !== null) argv.push('--resume', sessionId)
+    if (opts.model) argv.push('--model', opts.model)
+    if (opts.effort) argv.push('--effort', opts.effort)
+    argv.push('--disable-slash-commands')
+    if (opts.permissions === 'bypass') argv.push('--dangerously-skip-permissions')
+    else if (opts.permissions === 'read-only') argv.push('--mode', 'plan')
+    else if (opts.permissions === 'workspace-write') argv.push('--mode', 'accept-edits')
+    if (opts.outputSchema) argv.push('--json-schema', opts.outputSchema)
+    argv.push(...(opts.extraArgs ?? []))
+    return argv
+  }
+
+  private static message(opts: AgentStartOptions): string {
+    return opts.systemPrompt ? `${opts.systemPrompt}\n\n${opts.prompt}` : opts.prompt
+  }
+
+  private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
+    const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
+    opts = { ...opts, seat }
+    const translator = new AgyTranslator()
+    return spawnAgent(argv, opts, translator, {
+      seat,
+      model: () => opts.model ?? null,
+      effort: opts.effort ?? null,
+      stdin: AgyHarness.message(opts),
+    })
   }
 }

@@ -216,6 +216,30 @@ describe('OpencodeHarness argv', () => {
   })
 })
 
+test('lists models when OpenCode v1 cannot open the session database', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opencode-models-'))
+  try {
+    const bin = join(dir, 'opencode')
+    writeFileSync(
+      bin,
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 1.18.31
+elif [ "$OPENCODE_DB" = ":memory:" ]; then
+  echo local/coder
+else
+  echo "Database is not empty and has no session table" >&2
+  exit 1
+fi
+`,
+      { mode: 0o755 },
+    )
+    expect(await new OpencodeHarness({ bin }).listModels()).toEqual(['local/coder'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 describe('OpencodeHarness process', () => {
   test('a run that produces no json still resolves with the exit code', async () => {
     const harness = new OpencodeHarness({ bin: 'false' })

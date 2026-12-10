@@ -5,6 +5,7 @@ import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { SquarePen } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
+import agyHarnessIcon from '../assets/harness-icons/agy.svg'
 import claudeHarnessIcon from '../assets/harness-icons/claude.svg'
 import codexHarnessIcon from '../assets/harness-icons/codex.svg'
 import ompHarnessIcon from '../assets/harness-icons/omp.svg'
@@ -118,6 +119,7 @@ function harnessLabel(kind: string): string {
   if (kind === 'codex') return 'Codex'
   if (kind === 'opencode') return 'OpenCode'
   if (kind === 'omp') return 'Oh My Pi'
+  if (kind === 'agy') return 'Antigravity'
   return kind
 }
 
@@ -131,7 +133,9 @@ function HarnessMark({ kind }: { kind: string }) {
           ? opencodeHarnessIcon
           : kind === 'omp'
             ? ompHarnessIcon
-            : null
+            : kind === 'agy'
+              ? agyHarnessIcon
+              : null
   if (icon === null) return null
   if (kind === 'claude' || kind === 'omp') {
     return <img src={icon} alt="" aria-hidden="true" className="size-4 shrink-0" />
@@ -210,7 +214,7 @@ function fuzzyScore(candidate: string, query: string): number | null {
 }
 
 const pickerItemClass =
-  'flex min-h-9 w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-sm text-fg hover:bg-surface-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-ink'
+  'flex min-h-9 w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-sm text-fg hover:bg-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-ink'
 
 function ChatOptionsBar({
   thread,
@@ -476,7 +480,7 @@ function ChatOptionsBar({
                 aria-expanded={effortOpen}
                 aria-controls={`${id}-efforts`}
                 onClick={() => setEffortOpen(!effortOpen)}
-                className={`${pickerItemClass} ${effortOpen ? 'bg-surface-muted' : ''}`}
+                className={`${pickerItemClass} ${effortOpen ? 'bg-raised' : ''}`}
               >
                 <span>Effort</span>
                 <span className="flex items-center gap-2 text-fg-muted">

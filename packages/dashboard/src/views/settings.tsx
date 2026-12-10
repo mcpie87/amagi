@@ -25,15 +25,14 @@ import {
   THEME_COLOR_ROLES,
 } from '../theme-colors.ts'
 import { ConfigSettings } from './config-settings.tsx'
-import { FleetWorkersSettings, RepositoryWorkersSettings } from './fleet.tsx'
-import { ProfilesSettings } from './profiles-settings.tsx'
 import {
   AddRepository,
   ForgeCredentials,
   RepositorySettingsCard,
   useForgeCredentials,
 } from './repository-settings.tsx'
-import { send, Toggle } from './settings-ui.tsx'
+import { ProcessCapSettings } from './seats-settings.tsx'
+import { send } from './settings-ui.tsx'
 
 const THEME_OPTIONS: { value: ThemePref; label: string }[] = [
   { value: 'system', label: 'System' },
@@ -342,13 +341,9 @@ export function SettingsView() {
     )
       selectRepo(linkedRepo)
   }, [linkedRepo, dashboardSelected, repos, selectRepo])
-  const [repositoryTab, setRepositoryTab] = useState<'settings' | 'workers'>('settings')
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [settingsVersion, setSettingsVersion] = useState(0)
-  const [autoRebase, setAutoRebase] = useState(false)
-  const [rebaseBusy, setRebaseBusy] = useState(false)
-  const [rebaseResult, setRebaseResult] = useState<string | null>(null)
   const [staleMaxParallel, setStaleMaxParallel] = useState(false)
   const [ntfyTopic, setNtfyTopic] = useState('')
   const [ntfyServer, setNtfyServer] = useState('https://ntfy.sh')
@@ -374,7 +369,6 @@ export function SettingsView() {
     setLoadError(null)
     setNtfyError(null)
     setNtfySaved(false)
-    setRebaseResult(null)
     setDesktopResult(null)
     setNtfyTestResult(null)
     fetch(`${apiBase}/api/repos/${selected}/settings?version=${settingsVersion}`)
@@ -384,7 +378,6 @@ export function SettingsView() {
           throw new Error(body?.error ?? `HTTP ${res.status}`)
         }
         return res.json() as Promise<{
-          autoRebase: boolean
           staleMaxParallel: boolean
           ntfyTopic: string | null
           ntfyServer: string
@@ -393,7 +386,6 @@ export function SettingsView() {
       })
       .then((body) => {
         if (!active) return
-        setAutoRebase(body.autoRebase)
         setLoaded(true)
         setStaleMaxParallel(body.staleMaxParallel)
         setNtfyTopic(body.ntfyTopic ?? '')
@@ -500,8 +492,6 @@ export function SettingsView() {
             ['configuration', 'Global'],
             ['credentials', 'Credentials'],
             ['appearance', 'Appearance'],
-            ['profiles', 'Profiles'],
-            ['workers', 'Workers'],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -530,7 +520,12 @@ export function SettingsView() {
         aria-labelledby="settings-tab-configuration"
         hidden={activeTab !== 'configuration'}
       >
-        {activeTab === 'configuration' && <ConfigSettings scope="global" />}
+        {activeTab === 'configuration' && (
+          <>
+            <ProcessCapSettings />
+            <ConfigSettings scope="global" />
+          </>
+        )}
       </div>
       <div
         id="settings-panel-appearance"
@@ -539,22 +534,6 @@ export function SettingsView() {
         hidden={activeTab !== 'appearance'}
       >
         <Appearance />
-      </div>
-      <div
-        id="settings-panel-profiles"
-        role="tabpanel"
-        aria-labelledby="settings-tab-profiles"
-        hidden={activeTab !== 'profiles'}
-      >
-        <ProfilesSettings />
-      </div>
-      <div
-        id="settings-panel-workers"
-        role="tabpanel"
-        aria-labelledby="settings-tab-workers"
-        hidden={activeTab !== 'workers'}
-      >
-        <FleetWorkersSettings />
       </div>
       <div
         id="settings-panel-repositories"
@@ -635,43 +614,7 @@ export function SettingsView() {
           </div>
         )}
         {repo !== undefined && (
-          <div
-            role="tablist"
-            aria-label="Repository settings"
-            className="mt-6 flex gap-4 border-b border-line"
-          >
-            {(['settings', 'workers'] as const).map((section) => (
-              <button
-                key={section}
-                id={`repository-tab-${section}`}
-                type="button"
-                role="tab"
-                aria-selected={repositoryTab === section}
-                aria-controls={`repository-panel-${section}`}
-                onClick={() => setRepositoryTab(section)}
-                className={`border-b-2 px-3 py-2 text-sm ${repositoryTab === section ? 'border-accent text-fg-strong' : 'border-transparent text-fg-muted'}`}
-              >
-                {section === 'settings' ? 'Settings' : 'Workers'}
-              </button>
-            ))}
-          </div>
-        )}
-        {repo !== undefined && repositoryTab === 'workers' && (
-          <div
-            id="repository-panel-workers"
-            role="tabpanel"
-            aria-labelledby="repository-tab-workers"
-            className="mt-6"
-          >
-            <RepositoryWorkersSettings key={repo.key} repo={repo.key} onChanged={refreshRepos} />
-          </div>
-        )}
-        {repo !== undefined && repositoryTab === 'settings' && (
-          <div
-            id="repository-panel-settings"
-            role="tabpanel"
-            aria-labelledby="repository-tab-settings"
-          >
+          <div>
             <RepositorySettingsCard
               key={repo.key}
               repo={repo}
@@ -686,40 +629,6 @@ export function SettingsView() {
                 <p role="alert" className="mt-6 text-sm text-red-ink">
                   Could not load settings for {selected}: {loadError}
                 </p>
-              )}
-              {selected !== null && loaded && (
-                <div className="mt-6 rounded-lg border border-line bg-surface p-4">
-                  <h2 className="mb-1 text-sm text-fg-muted">Automatic rebasing</h2>
-                  <p className="mb-3 text-sm text-fg-faint">
-                    Rebase idle Amagi PR branches onto the latest base for {selected}, across all
-                    forges. Conflicts, failed setup, or changes to check tooling stop the rebase.
-                    Requires repository watchers to be enabled.
-                  </p>
-                  <Toggle
-                    on={autoRebase}
-                    label="Automatically rebase PR branches"
-                    title="Persisted for this repository, disabled by default."
-                    disabled={rebaseBusy}
-                    onClick={() => {
-                      const enabled = !autoRebase
-                      setRebaseBusy(true)
-                      setRebaseResult(null)
-                      void send('PATCH', `/api/repos/${selected}/settings`, {
-                        autoRebase: enabled,
-                      })
-                        .then((error) => {
-                          if (error === null) setAutoRebase(enabled)
-                          setRebaseResult(error ?? 'Saved')
-                        })
-                        .finally(() => setRebaseBusy(false))
-                    }}
-                  />
-                  {rebaseResult !== null && (
-                    <p role="status" className="mt-2 text-sm text-fg-faint">
-                      {rebaseResult}
-                    </p>
-                  )}
-                </div>
               )}
               {selected !== null && loaded && (
                 <div className="mt-6 rounded-lg border border-line bg-surface p-4">
@@ -831,8 +740,7 @@ export function SettingsView() {
                 loaded &&
                 staleMaxParallel && (
                   <p className="mt-6 text-sm text-amber-ink">
-                    Notice: loop.maxParallel is ignored; configure workers in the repository Workers
-                    tab.
+                    Notice: loop.maxParallel is ignored.
                   </p>
                 )
               )}

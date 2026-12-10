@@ -1,6 +1,5 @@
 import {
   addForgeCredential,
-  Config,
   errMsg,
   ForgeKind,
   forgeTokenStates,
@@ -10,20 +9,14 @@ import {
   LibnotifyNotifier,
   listForgeCredentials,
   loadConfig,
-  loadGlobalConfig,
   NtfyNotifier,
-  newWorkerId,
   pickForgeCredential,
-  type RunServiceApi,
   removeForgeCredential,
   updateForgeCredential,
-  WorkerConfig,
   type Workspaces,
   writeConfig,
-  writeGlobalConfig,
 } from '@amagi/core'
 import { Hono } from 'hono'
-import * as z from 'zod'
 import { resolveSetup, resolveWorkspace, valid } from './route-utils.ts'
 import {
   ForgeCredentialCreateBody,
@@ -33,11 +26,6 @@ import {
   ParticipationBody,
   RepoParam,
   SettingsBody,
-  TaskIdParam,
-  WatcherParam,
-  WatcherUpdateBody,
-  WorkerCreateBody,
-  WorkerUpdateBody,
 } from './schemas.ts'
 
 function gitRemotes(root: string): string[] {
@@ -51,26 +39,16 @@ function gitRemotes(root: string): string[] {
 
 export type FleetRouteDeps = {
   workspaces: Workspaces
-  runnerFor: (repo: string) => RunServiceApi | undefined
-  saveFleet: (fleet: WorkerConfig[]) => void
-  fleetView: () => Promise<(WorkerConfig & { taskId: string | null })[]>
   validateGitIdentity: (identity: GitIdentity | null) => GitIdentity | null
 }
 
-export function createFleetRoutes({
-  workspaces,
-  runnerFor,
-  saveFleet,
-  fleetView,
-  validateGitIdentity,
-}: FleetRouteDeps) {
+export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRouteDeps) {
   return new Hono()
     .get('/api/repos/:repo/settings', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
       const ws = resolveSetup(workspaces, repo)
       return c.json({
         autoQueue: false,
-        autoRebase: ws.config.loop.autoRebase,
         epicCloseEnabled: ws.config.watchers.epicClose.enabled,
         epicCloseAvailable: ws.config.tracker.kind === 'beads',
         ntfyTopic: ws.config.notify.ntfyTopic,
@@ -95,7 +73,6 @@ export function createFleetRoutes({
         const { repo } = c.req.valid('param')
         const ws = resolveSetup(workspaces, repo)
         const {
-          autoRebase,
           epicCloseEnabled,
           ntfyTopic,
           ntfyServer,
@@ -133,7 +110,6 @@ export function createFleetRoutes({
                   remote: forgeRemote ?? null,
                 },
               }),
-          ...(autoRebase === undefined ? {} : { loop: { autoRebase } }),
           ...(ntfyTopic === undefined &&
           ntfyServer === undefined &&
           desktopFailureAlerts === undefined
@@ -155,7 +131,6 @@ export function createFleetRoutes({
               }),
         })
         if (epicCloseEnabled !== undefined) ws.config.watchers.epicClose.enabled = epicCloseEnabled
-        if (autoRebase !== undefined) ws.config.loop.autoRebase = autoRebase
         if (ntfyTopic !== undefined) ws.config.notify.ntfyTopic = ntfyTopic
         if (ntfyServer !== undefined) ws.config.notify.ntfyServer = ntfyServer
         if (desktopFailureAlerts !== undefined) {
@@ -174,7 +149,6 @@ export function createFleetRoutes({
         }
         return c.json({
           autoQueue: false,
-          autoRebase: ws.config.loop.autoRebase,
           epicCloseEnabled: ws.config.watchers.epicClose.enabled,
           epicCloseAvailable: ws.config.tracker.kind === 'beads',
           ntfyTopic: ws.config.notify.ntfyTopic,
@@ -300,149 +274,6 @@ export function createFleetRoutes({
           return c.json({ error: `unknown repository ${repo}` }, 404)
         }
         return c.json({ gitIdentity })
-      },
-    )
-
-    .get('/api/repos/:repo/workers', valid('param', RepoParam), async (c) => {
-      const { repo } = c.req.valid('param')
-      const ws = resolveSetup(workspaces, repo)
-      const live = (await runnerFor(repo)?.status())?.fleet ?? []
-      return c.json({
-        workers: ws.config.worker.map((worker) => ({
-          ...worker,
-          taskId:
-            live.find(
-              (entry) =>
-                (entry.id === worker.id || entry.id.startsWith(`${worker.id}-`)) &&
-                entry.taskId !== null,
-            )?.taskId ?? null,
-        })),
-        difficultyLevels: ws.config.difficulty.levels,
-        profiles: loadGlobalConfig().profiles,
-      })
-    })
-    .put(
-      '/api/repos/:repo/workers',
-      valid('param', RepoParam),
-      valid('json', z.object({ workers: Config.shape.worker })),
-      async (c) => {
-        const { repo } = c.req.valid('param')
-        const ws = resolveSetup(workspaces, repo)
-        const { workers } = c.req.valid('json')
-        const profiles = loadGlobalConfig().profiles
-        for (const worker of workers) {
-          if (
-            worker.profile !== undefined &&
-            !profiles.some((profile) => profile.profile_name === worker.profile)
-          ) {
-            return c.json({ error: `unknown worker profile "${worker.profile}"` }, 400)
-          }
-        }
-        const live = (await runnerFor(repo)?.status())?.fleet ?? []
-        for (const worker of ws.config.worker) {
-          if (
-            !workers.some((entry) => entry.id === worker.id) &&
-            live.some(
-              (entry) =>
-                (entry.id === worker.id || entry.id.startsWith(`${worker.id}-`)) &&
-                entry.taskId !== null,
-            )
-          ) {
-            return c.json(
-              { error: `worker ${worker.id} is running; stop that run before deleting the worker` },
-              409,
-            )
-          }
-        }
-        writeConfig(ws.root, { worker: workers })
-        ws.config.worker = loadConfig(ws.root).config.worker
-        return c.json({ workers: ws.config.worker })
-      },
-    )
-
-    .get('/api/workers', async (c) =>
-      c.json({
-        workers: await fleetView(),
-        difficultyLevels: loadGlobalConfig().difficulty.levels,
-      }),
-    )
-
-    .post('/api/workers', valid('json', WorkerCreateBody), async (c) => {
-      const fleet = loadGlobalConfig().worker
-      const parsed = WorkerConfig.safeParse({
-        id: newWorkerId(fleet.map((w) => w.id)),
-        ...c.req.valid('json'),
-      })
-      if (!parsed.success) return c.json({ error: z.prettifyError(parsed.error) }, 400)
-      const next = Config.shape.worker.safeParse([...fleet, parsed.data])
-      if (!next.success) return c.json({ error: z.prettifyError(next.error) }, 400)
-      saveFleet(next.data)
-      return c.json({ ...parsed.data, taskId: null }, 201)
-    })
-
-    .patch(
-      '/api/workers/:id',
-      valid('param', TaskIdParam),
-      valid('json', WorkerUpdateBody),
-      async (c) => {
-        const { id } = c.req.valid('param')
-        const fields = c.req.valid('json')
-        const fleet = loadGlobalConfig().worker
-        const current = fleet.find((w) => w.id === id)
-        if (current === undefined) return c.json({ error: `unknown worker ${id}` }, 404)
-        const merged: Record<string, unknown> = { ...current }
-        for (const [key, value] of Object.entries(fields)) {
-          if (value === null) delete merged[key]
-          else if (value !== undefined) merged[key] = value
-        }
-        // Lowering count alone must not trip the seatCount <= count rule the GUI cannot otherwise satisfy.
-        if (fields.count !== undefined && fields.seatCount === undefined) {
-          merged.seatCount = Math.min(current.seatCount, fields.count)
-        }
-        const parsed = WorkerConfig.safeParse(merged)
-        if (!parsed.success) return c.json({ error: z.prettifyError(parsed.error) }, 400)
-        const worker = parsed.data
-        const next = Config.shape.worker.safeParse(fleet.map((w) => (w.id === id ? worker : w)))
-        if (!next.success) return c.json({ error: z.prettifyError(next.error) }, 400)
-        saveFleet(next.data)
-        return c.json((await fleetView()).find((w) => w.id === id))
-      },
-    )
-
-    .delete('/api/workers/:id', valid('param', TaskIdParam), async (c) => {
-      const { id } = c.req.valid('param')
-      const fleet = loadGlobalConfig().worker
-      if (!fleet.some((w) => w.id === id)) return c.json({ error: `unknown worker ${id}` }, 404)
-      const running = (await fleetView()).find((w) => w.id === id)?.taskId ?? null
-      if (running !== null) {
-        return c.json(
-          { error: `worker ${id} is running ${running}; stop that run before deleting the worker` },
-          409,
-        )
-      }
-      saveFleet(fleet.filter((w) => w.id !== id))
-      return c.json({ id })
-    })
-
-    .get('/api/watchers', (c) => c.json(loadGlobalConfig().watchers))
-
-    .patch(
-      '/api/watchers/:kind',
-      valid('param', WatcherParam),
-      valid('json', WatcherUpdateBody),
-      (c) => {
-        const { kind } = c.req.valid('param')
-        const patch = c.req.valid('json')
-        if (kind === 'stall' && Object.keys(patch).some((key) => key !== 'enabled')) {
-          return c.json(
-            { error: 'the stall watcher spawns no agent; only enabled can be set' },
-            400,
-          )
-        }
-        // No live mutation here: the serve supervisor re-reads watcher config
-        // from disk on every tick and starts or stops watchers to match.
-        writeGlobalConfig({ watchers: { [kind]: patch } })
-        return c.json(loadGlobalConfig().watchers[kind])
       },
     )
 }

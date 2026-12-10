@@ -160,7 +160,18 @@ export class OpencodeHarness implements Harness {
 
   async listModels(): Promise<string[]> {
     const cmd = [...this.bin, 'models']
-    const result = await exec(cmd)
+    const env = { NO_COLOR: '1' }
+    let result = await exec(cmd, { env })
+    if (
+      result.exitCode !== 0 &&
+      result.stderr.includes('Database is not empty and has no session table')
+    ) {
+      const version = await exec([...this.bin, '--version'], { env })
+      // v1 cannot open a v2 database. Don't pass this override to v2's shared daemon.
+      if (version.exitCode === 0 && /^1\./.test(version.stdout.trim())) {
+        result = await exec(cmd, { env: { ...env, OPENCODE_DB: ':memory:' } })
+      }
+    }
     if (result.exitCode !== 0) throw new CommandError(cmd, result)
     return parseModelLines(result.stdout)
   }

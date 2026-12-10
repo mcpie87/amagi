@@ -1,3 +1,4 @@
+import type { ProfileConfig, ProfileGroupConfig } from '@amagi/core/config'
 import {
   DEFAULT_WORKFLOW_NODE_WIDTH,
   issueWorkflowSteps,
@@ -9,6 +10,7 @@ import {
   supportsCustomSteps,
   TaskWorkflow,
   usesIssueWorkflowFeatures,
+  WORKFLOW_ROLE_NODES,
   type WorkflowCustomStep,
   type WorkflowGraph,
   type WorkflowNode,
@@ -23,14 +25,26 @@ import {
   workflowStepChoices,
 } from '@amagi/core/workflow'
 import { Pencil } from 'lucide-react'
-import { type CSSProperties, type ReactNode, useId, useMemo, useRef, useState } from 'react'
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { apiBase } from '../api.ts'
 import type { SavedWorkflow } from '../workflows-api.ts'
 import { input, secondary } from './settings-ui.tsx'
 import { copyWorkflowSteps } from './workflow-copy.ts'
 import { atomCatalog, newTaskWorkflow, stepId } from './workflow-templates.ts'
 import { WorkflowViewport } from './workflow-viewport.tsx'
 
-type PromptKey = Exclude<keyof TaskWorkflow, 'graph' | 'inputs' | 'maxReviewRounds'>
+type PromptKey = Exclude<
+  keyof TaskWorkflow,
+  'graph' | 'inputs' | 'maxReviewRounds' | 'profileGroup' | 'roles'
+>
 export type WorkflowDraft = TaskWorkflow & {
   disconnectedRoutes?: readonly WorkflowRoute[] | undefined
 }
@@ -222,6 +236,10 @@ const isEditableStepKind = (kind: string): kind is EditableStepKind =>
   Object.hasOwn(kindLabel, kind)
 
 function normalizeDiscussion(step: WorkflowCustomStep, graph: WorkflowGraph) {
+  if (step.kind !== 'agent') {
+    delete step.profile
+    delete step.role
+  }
   if (step.kind !== 'agent' || step.discussion === undefined) delete step.discussion
   else if (step.discussion === 'workspace-write' && !graph.customOnly) step.discussion = 'read-only'
   return step
@@ -337,6 +355,31 @@ export function WorkflowGraphEditor({
   const past = history?.current === workflow ? history.past : []
   const previous = past.at(-1)
   const [insertError, setInsertError] = useState('')
+  const [profiles, setProfiles] = useState<ProfileConfig[]>([])
+  const [roles, setRoles] = useState<string[]>([])
+  const [groups, setGroups] = useState<ProfileGroupConfig[]>([])
+  useEffect(() => {
+    let active = true
+    fetch(`${apiBase}/api/profiles`)
+      .then(async (res) => {
+        if (!res.ok) return null
+        return (await res.json()) as {
+          profiles?: ProfileConfig[]
+          roles?: string[]
+          profileGroups?: ProfileGroupConfig[]
+        }
+      })
+      .then((body) => {
+        if (!active) return
+        if (Array.isArray(body?.profiles)) setProfiles(body.profiles)
+        if (Array.isArray(body?.roles)) setRoles(body.roles)
+        if (Array.isArray(body?.profileGroups)) setGroups(body.profileGroups)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
   const editor = useRef<HTMLElement>(null)
   const [inspectorWidth, setInspectorWidth] = useState(32)
   const inspectorDrag = useRef<{ x: number; width: number }>(null)
@@ -400,6 +443,44 @@ export function WorkflowGraphEditor({
   }
   const selectedKind = custom?.kind ?? workflowNodeKinds[builtIn]
   const prompt = custom ? undefined : node.prompt
+  const roleNode = WORKFLOW_ROLE_NODES.find((id) => !custom && id === builtIn)
+  const group = groups.find(({ group_name }) => group_name === workflow.profileGroup)
+  const roleField = (role: string | undefined, change: (role: string | undefined) => void) => (
+    <div className="text-sm">
+      <label htmlFor={`${marker}-role`}>Role</label>
+      <select
+        id={`${marker}-role`}
+        className={input}
+        value={role ?? ''}
+        onChange={(event) => change(event.target.value || undefined)}
+      >
+        <option value="">None (repository harness)</option>
+        {role !== undefined && !roles.includes(role) && (
+          <option value={role}>{role} (missing)</option>
+        )}
+        {roles.map((name) => (
+          <option key={name} value={name}>
+            {name}
+          </option>
+        ))}
+      </select>
+      <p
+        className={
+          group !== undefined && role !== undefined && group.roles[role] === undefined
+            ? 'text-red-ink'
+            : 'text-fg-muted'
+        }
+      >
+        {group === undefined
+          ? 'Roles apply once Start selects a profile group.'
+          : role === undefined
+            ? 'Runs on the repository harness.'
+            : group.roles[role] === undefined
+              ? `${group.group_name} has no profile for ${role}; the run will stop here.`
+              : `Runs on ${group.roles[role]} in ${group.group_name}. Node runs use their Worker.`}
+      </p>
+    </div>
+  )
   const titleFor = (id: WorkflowNode) => titles?.[id]?.trim() || nodes[id].title
   const editWorkflow = (next: WorkflowDraft) => {
     setHistory({ current: next, past: [...past.slice(-49), { workflow, selection }] })
@@ -1366,6 +1447,31 @@ export function WorkflowGraphEditor({
           {selectedId === 'start' && (
             <p className="text-sm text-fg-muted">Add steps to build your workflow.</p>
           )}
+          {selectedId === 'start' && (
+            <label className="mt-2 block text-sm">
+              Profile group
+              <select
+                className={input}
+                value={workflow.profileGroup ?? ''}
+                onChange={(event) =>
+                  editWorkflow({ ...workflow, profileGroup: event.target.value || undefined })
+                }
+              >
+                <option value="">None (repository harness)</option>
+                {workflow.profileGroup !== undefined && group === undefined && (
+                  <option value={workflow.profileGroup}>{workflow.profileGroup} (missing)</option>
+                )}
+                {groups.map(({ group_name }) => (
+                  <option key={group_name} value={group_name}>
+                    {group_name}
+                  </option>
+                ))}
+              </select>
+              <span className="text-fg-muted">
+                Agent steps run on the profile their role maps to in this group.
+              </span>
+            </label>
+          )}
           {standaloneLaunch && graph.customOnly && selectedId === 'start' && (
             <label className="mt-2 flex items-start gap-2 text-sm">
               <input
@@ -1509,6 +1615,8 @@ export function WorkflowGraphEditor({
                 const automaticTitle = keepAutomaticTitle(custom)
                 updateStep(custom.id, {
                   kind,
+                  profile: kind === 'agent' ? custom.profile : undefined,
+                  role: kind === 'agent' ? custom.role : undefined,
                   block: undefined,
                   sandboxImage: undefined,
                   continueOnFailure: undefined,
@@ -1598,6 +1706,39 @@ export function WorkflowGraphEditor({
                 The agent waits for an opening message in the task's Run tab.
               </p>
             )}
+          </div>
+        )}
+        {custom?.kind === 'agent' &&
+          roleField(custom.role, (role) => updateStep(custom.id, { role }))}
+        {roleNode !== undefined &&
+          roleField(workflow.roles?.[roleNode], (role) =>
+            editWorkflow({ ...workflow, roles: { ...workflow.roles, [roleNode]: role } }),
+          )}
+        {custom?.kind === 'agent' && (
+          <div className="text-sm">
+            <label htmlFor={`${marker}-profile`}>Profile</label>
+            <select
+              id={`${marker}-profile`}
+              className={input}
+              value={custom.profile ?? ''}
+              onChange={(event) => {
+                const next = event.target.value
+                updateStep(custom.id, { profile: next === '' ? undefined : next })
+              }}
+            >
+              <option value="">
+                {group === undefined ? 'Default (repository harness)' : 'From role'}
+              </option>
+              {custom.profile !== undefined &&
+                !profiles.some(({ profile_name }) => profile_name === custom.profile) && (
+                  <option value={custom.profile}>{custom.profile} (missing)</option>
+                )}
+              {profiles.map((profile) => (
+                <option key={profile.profile_name} value={profile.profile_name}>
+                  {profile.profile_name} ({profile.harness}, {profile.model})
+                </option>
+              ))}
+            </select>
           </div>
         )}
         <label className="block text-sm">

@@ -1,5 +1,5 @@
-import { expect, test } from 'bun:test'
-import { AgyTranslator } from './agy.ts'
+import { describe, expect, test } from 'bun:test'
+import { AgyHarness, AgyTranslator } from './agy.ts'
 
 const conversation = 'c3b66b04-872b-4fbe-a3a4-058a026ef20a'
 
@@ -101,4 +101,44 @@ test('a cancelled stream retains its session but does not succeed', () => {
   expect(stream.sessionId).toBe(conversation)
   expect(stream.ok).toBe(false)
   expect(stream.usage).toBeNull()
+})
+
+describe('AgyHarness', () => {
+  test('builds stream-json print argv with model, effort, permissions, and resume', () => {
+    const harness = new AgyHarness({ bin: 'agy-test' })
+    const opts = {
+      cwd: '/work/tree',
+      prompt: 'do it',
+      model: 'gemini-4-hydrogen',
+      effort: 'high',
+      permissions: 'read-only' as const,
+    }
+    expect(harness.argv(opts, null)).toEqual([
+      'agy-test',
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--model',
+      'gemini-4-hydrogen',
+      '--effort',
+      'high',
+      '--disable-slash-commands',
+      '--mode',
+      'plan',
+    ])
+    expect(harness.argv(opts, 'conv-1')).toEqual(
+      expect.arrayContaining(['--resume', 'conv-1', '--mode', 'plan']),
+    )
+    expect(harness.argv({ ...opts, permissions: 'workspace-write' }, null)).toEqual(
+      expect.arrayContaining(['--mode', 'accept-edits']),
+    )
+    expect(harness.argv({ ...opts, permissions: 'bypass' }, null)).toEqual(
+      expect.arrayContaining(['--dangerously-skip-permissions']),
+    )
+  })
+
+  test('exposes documented reasoning effort levels', async () => {
+    const harness = new AgyHarness()
+    expect(await harness.listEfforts()).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  })
 })

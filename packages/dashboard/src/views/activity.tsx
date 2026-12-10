@@ -105,7 +105,7 @@ function activityItems(state: DashboardState): ActivityItem[] {
           key: `a${event.seq}`,
           ts: event.ts,
           taskId: event.taskId,
-          text: `agent started (${event.harness}${event.model ? `, ${event.model}` : ''}, ${event.role})`,
+          text: `agent started (${event.profile ? `${event.profile}, ` : ''}${event.harness}${event.model ? `, ${event.model}` : ''}, ${event.role})`,
           icon: 'agent',
           tone: 'normal',
         })

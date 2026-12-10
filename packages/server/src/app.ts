@@ -11,19 +11,15 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import {
   ChatService,
-  type Config,
   compactReplayEvent,
   errMsg,
   expandTilde,
-  expandWorkers,
   type GitIdentity,
   HARDCODED_EFFORTS,
-  HARDCODED_MODELS,
   InteractionTimings,
   type LiveRun,
   loadConfig,
   loadGlobalConfig,
-  loadWatcherSeats,
   makeHarness,
   type Notifier,
   PR_TASK_STATES,
@@ -35,17 +31,15 @@ import {
   type RegistryEntry,
   RequestTimings,
   type RunServiceApi,
+  refreshLocalCliModels,
+  refreshModelsDev,
   requestSource,
+  resolveModelCatalog,
   type Store,
   setHarnessProcessCap,
   type Tracker,
-  type WorkerActivity,
-  type WorkerConfig,
   type Workspace,
   type Workspaces,
-  watcherHarnessConfig,
-  workerSeat,
-  writeConfig,
   writeGlobalConfig,
 } from '@amagi/core'
 import { isMissingBeadsDatabase } from '@amagi/core/drivers/tracker/beads'
@@ -71,19 +65,18 @@ import { createFleetRoutes } from './fleet-routes.ts'
 import { createIssueRoutes } from './issues-routes.ts'
 import { createNodeOperatorRoutes } from './node-operator-routes.ts'
 import { createNodeRoutes, type NodeRouteEnv } from './node-routes.ts'
-import type { ConflictQueueResult } from './pr-conflict-watcher.ts'
 import { RepoError, resolveWorkspace, valid } from './route-utils.ts'
 import {
   EventQuery,
   InteractionBatch,
   InteractionQuery,
   ProcessCapUpdateBody,
+  ProfileGroupsUpdateBody,
   ProfilesUpdateBody,
   QuestionQuery,
   RepoCommitParam,
   RepoParam,
   RepoRegisterBody,
-  SeatNamesUpdateBody,
   StreamQuery,
   TimingQuery,
 } from './schemas.ts'
@@ -103,14 +96,6 @@ export type ServerDeps = {
   runnerForRepo?: (repo: string) => RunServiceApi | undefined
   /** Synchronizes runner instances after registry changes. */
   syncRunners?: () => void
-  /** Background worker activity (e.g. mention watchers), merged into repo runner status. */
-  workers?: () => WorkerActivity[]
-  /** Queues one PR on the existing conflict watcher. */
-  queueConflictResolution?: (
-    repo: string,
-    prNumber: number,
-    prUrl: string | null,
-  ) => ConflictQueueResult
   /** Foreground CLI workers (`just run`) outside the server runner. */
   liveRuns?: () => LiveRun[]
   /** Overridable so tests stub the harness a workspace's chat uses. */
@@ -127,6 +112,10 @@ export type ServerDeps = {
   interactions?: InteractionTimings
   workflowAutomation?: WorkflowAutomation
   nodes?: NodeRegistry | undefined
+  /** Overridable fetch for refreshing the public models.dev catalog in tests. */
+  modelsFetch?: typeof fetch
+  /** Overridable local CLI model lister for `/api/profiles/models/refresh` in tests. */
+  listLocalModels?: (kind: 'opencode' | 'omp' | 'agy') => Promise<string[]>
 }
 
 const SLOW_REQUEST_MS = 1000
@@ -252,8 +241,6 @@ export function createApp({
   runnerRepo,
   runnerForRepo,
   syncRunners,
-  workers,
-  queueConflictResolution,
   liveRuns,
   chatHarnessFor,
   timings = new RequestTimings(),
@@ -264,6 +251,8 @@ export function createApp({
   interactions = new InteractionTimings(),
   workflowAutomation,
   nodes,
+  modelsFetch,
+  listLocalModels,
 }: ServerDeps) {
   const authorized = (c: Context, store: Store, id: string): boolean =>
     operatorSession(c, secret) || c.req.header('X-Amagi-Token') === store.token(id)
@@ -286,55 +275,6 @@ export function createApp({
     if (runnerRepo !== undefined) return runnerRepo === repo ? runner : undefined
     return workspaces.list().length === 1 ? runner : undefined
   }
-  const servedRunners = (): { repo: string; service: RunServiceApi }[] =>
-    workspaces.list().flatMap((entry) => {
-      const service = runnerFor(entry.key)
-      return service === undefined ? [] : [{ repo: entry.key, service }]
-    })
-  // The global config on disk is the fleet's truth; each served runner reads its
-  // own workspace's copy, so a save has to replace those copies too to live-apply.
-  const saveFleet = (fleet: WorkerConfig[]): void => {
-    writeGlobalConfig({ worker: fleet })
-    for (const { repo } of servedRunners()) {
-      const lookup = workspaces.lookup(repo)
-      if (lookup.status !== 'ready') continue
-      lookup.workspace.config.worker = loadConfig(lookup.workspace.root).config.worker
-    }
-  }
-  const fleetView = async () => {
-    const statuses = await Promise.all(servedRunners().map(({ service }) => service.status()))
-    const live = statuses.flatMap((status) => status.fleet ?? [])
-    return loadGlobalConfig().worker.map((worker) => {
-      const state = live.find((w) => w.id === worker.id && w.taskId !== null)
-      return { ...worker, taskId: state?.taskId ?? null }
-    })
-  }
-  const seatReferences = () => {
-    const global = loadGlobalConfig()
-    const seats = new Map(global.seats.map(({ name, count }) => [name, count]))
-    for (const worker of global.worker) {
-      if (worker.seat !== undefined && !seats.has(worker.seat)) seats.set(worker.seat, 1)
-    }
-    for (const entry of workspaces.list()) {
-      const lookup = workspaces.lookup(entry.key)
-      if (lookup.status !== 'ready') continue
-      for (const worker of lookup.workspace.config.worker) {
-        if (worker.seat !== undefined && !seats.has(worker.seat)) seats.set(worker.seat, 1)
-      }
-    }
-    for (const watcher of [global.watchers.mention, global.watchers.prConflict]) {
-      if (watcher.seat !== undefined && !seats.has(watcher.seat)) seats.set(watcher.seat, 1)
-    }
-    for (const harness of [
-      global.harness.implement,
-      global.harness.triage,
-      ...(global.review.harness ? [global.review.harness] : []),
-      ...Object.values(global.harness.definitions),
-    ]) {
-      if (harness.seat !== undefined && !seats.has(harness.seat)) seats.set(harness.seat, 1)
-    }
-    return { global, seats }
-  }
   return new Hono<NodeRouteEnv>()
     .use('*', async (c, next) => {
       const requestHost = c.req.header('host')
@@ -347,7 +287,13 @@ export function createApp({
       }
       await next()
     })
-    .route('/api/node', createNodeRoutes(nodes))
+    .route(
+      '/api/node',
+      createNodeRoutes(
+        nodes,
+        (repo) => workspaces.list().find((entry) => entry.key === repo)?.path,
+      ),
+    )
     .use('/api/*', async (c, next) => {
       const start = performance.now()
       await next()
@@ -474,16 +420,62 @@ export function createApp({
       return c.json({ windowSeconds: 60, rates: [...groups.values()] })
     })
 
-    .get('/api/profiles', (c) =>
-      c.json({
-        profiles: loadGlobalConfig().profiles,
-        models: HARDCODED_MODELS,
+    .get('/api/profiles', (c) => {
+      const { models, sources } = resolveModelCatalog({ nodeModels: nodes?.reportedModels() })
+      const { profiles, roles, profile_groups } = loadGlobalConfig()
+      return c.json({
+        profiles,
+        roles,
+        profileGroups: profile_groups,
+        models,
         efforts: HARDCODED_EFFORTS,
-      }),
-    )
+        modelSources: sources,
+      })
+    })
+
+    .post('/api/profiles/models/refresh', async (c) => {
+      const cliKinds = ['opencode', 'omp', 'agy'] as const
+      const listLocal = (kind: (typeof cliKinds)[number]) => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const promise = (
+          listLocalModels ??
+          ((k: (typeof cliKinds)[number]) =>
+            makeHarness({ kind: k, permissions: 'workspace-write', extraArgs: [] }).listModels())
+        )(kind)
+        return Promise.race([
+          promise,
+          new Promise<string[]>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${kind} models listing timed out`)), 5_000)
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer)
+        })
+      }
+      const [, modelsDev] = await Promise.all([
+        Promise.all(cliKinds.map((kind) => refreshLocalCliModels(kind, () => listLocal(kind)))),
+        refreshModelsDev({
+          force: true,
+          ...(modelsFetch === undefined ? {} : { fetch: modelsFetch }),
+        }),
+      ])
+      const { models, sources } = resolveModelCatalog({
+        nodeModels: nodes?.reportedModels(),
+        modelsDev,
+      })
+      return c.json({
+        models,
+        efforts: HARDCODED_EFFORTS,
+        modelSources: sources,
+      })
+    })
 
     .put('/api/profiles', valid('json', ProfilesUpdateBody), (c) => {
       const { profiles } = c.req.valid('json')
+      try {
+        loadGlobalConfig({ profiles })
+      } catch (err) {
+        return c.json({ error: errMsg(err) }, 400)
+      }
       for (const entry of workspaces.list()) {
         try {
           loadConfig(entry.path, { globalPatch: { profiles } })
@@ -496,9 +488,27 @@ export function createApp({
         const lookup = workspaces.lookup(entry.key)
         if (lookup.status !== 'ready') continue
         lookup.workspace.config.profiles = profiles
-        lookup.workspace.config.worker = loadConfig(entry.path).config.worker
       }
       return c.json({ profiles })
+    })
+
+    .put('/api/profile-groups', valid('json', ProfileGroupsUpdateBody), (c) => {
+      const { roles, profileGroups } = c.req.valid('json')
+      const patch = { roles, profile_groups: profileGroups }
+      try {
+        loadGlobalConfig(patch)
+        for (const entry of workspaces.list()) loadConfig(entry.path, { globalPatch: patch })
+      } catch (err) {
+        return c.json({ error: errMsg(err) }, 400)
+      }
+      writeGlobalConfig(patch)
+      for (const entry of workspaces.list()) {
+        const lookup = workspaces.lookup(entry.key)
+        if (lookup.status !== 'ready') continue
+        lookup.workspace.config.roles = roles
+        lookup.workspace.config.profile_groups = profileGroups
+      }
+      return c.json({ roles, profileGroups })
     })
 
     .get('/api/harness-process-cap', (c) =>
@@ -510,105 +520,6 @@ export function createApp({
       writeGlobalConfig({ harness: { maxProcesses } })
       setHarnessProcessCap(maxProcesses)
       return c.json({ maxProcesses })
-    })
-
-    .get('/api/seat-names', (c) => {
-      const { seats } = seatReferences()
-      return c.json({
-        seats: [...seats]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([name, count]) => ({ name, count })),
-      })
-    })
-
-    .put('/api/seat-names', valid('json', SeatNamesUpdateBody), (c) => {
-      const { seats: seatEntries, renames } = c.req.valid('json')
-      const seats = seatEntries.map(({ name }) => name)
-      const { global, seats: referencedSeats } = seatReferences()
-      const current = new Set(referencedSeats.keys())
-
-      const renameMap = new Map<string, string>()
-      for (const { from, to } of renames) {
-        if (!current.has(from)) return c.json({ error: `unknown seat ${from}` }, 400)
-        if (!seats.includes(to)) return c.json({ error: `renamed seat ${to} is not defined` }, 400)
-        if (from === to || renameMap.has(from)) {
-          return c.json({ error: `invalid rename for seat ${from}` }, 400)
-        }
-        renameMap.set(from, to)
-      }
-
-      const rewrite = (seat: string | undefined): string | undefined => {
-        if (seat === undefined) return undefined
-        const next = renameMap.get(seat) ?? seat
-        return seats.includes(next) ? next : undefined
-      }
-      const worker = global.worker.map((entry) => {
-        const seat = rewrite(entry.seat)
-        if (seat === entry.seat) return entry
-        const rest = { ...entry }
-        delete rest.seat
-        return seat === undefined ? rest : { ...rest, seat }
-      })
-      const watchers: Record<string, unknown> = {}
-      for (const kind of ['mention', 'prConflict'] as const) {
-        const original = global.watchers[kind]
-        const seat = rewrite(original.seat)
-        if (seat !== original.seat) watchers[kind] = { seat: seat ?? null }
-      }
-      const harness: Record<string, unknown> = {}
-      for (const name of ['implement', 'triage'] as const) {
-        const original = global.harness[name]
-        const seat = rewrite(original.seat)
-        if (seat !== original.seat) harness[name] = { kind: original.kind, seat: seat ?? null }
-      }
-      const definitions: Record<string, { seat: string | null }> = {}
-      for (const [name, original] of Object.entries(global.harness.definitions)) {
-        const seat = rewrite(original.seat)
-        if (seat !== original.seat) definitions[name] = { seat: seat ?? null }
-      }
-      if (Object.keys(definitions).length > 0) harness.definitions = definitions
-      const reviewer = global.review.harness
-      const reviewerSeat = rewrite(reviewer?.seat)
-
-      writeGlobalConfig({
-        seats: seatEntries,
-        worker,
-        ...(Object.keys(watchers).length === 0 ? {} : { watchers }),
-        ...(Object.keys(harness).length === 0 ? {} : { harness }),
-        ...(reviewer === undefined || reviewerSeat === reviewer.seat
-          ? {}
-          : { review: { harness: { kind: reviewer.kind, seat: reviewerSeat ?? null } } }),
-      })
-      for (const entry of workspaces.list()) {
-        const lookup = workspaces.lookup(entry.key)
-        if (lookup.status === 'missing') continue
-        let ws: Workspace
-        let config: Config
-        try {
-          if (lookup.status === 'unavailable') throw lookup.error
-          ws = lookup.workspace
-          config = loadConfig(ws.root).config
-        } catch (err) {
-          console.warn(`seat save: skipping ${entry.key}: ${errMsg(err)}`)
-          continue
-        }
-        const repoWorkers = config.worker.map((entry) => {
-          const seat = rewrite(entry.seat)
-          if (seat === entry.seat) return entry
-          const rest = { ...entry }
-          delete rest.seat
-          return seat === undefined ? rest : { ...rest, seat }
-        })
-        if (JSON.stringify(repoWorkers) !== JSON.stringify(config.worker)) {
-          writeConfig(ws.root, { worker: repoWorkers })
-        }
-        ws.config.seats = config.seats
-        ws.config.worker = repoWorkers
-        ws.config.watchers = config.watchers
-        ws.config.harness = config.harness
-        ws.config.review = config.review
-      }
-      return c.json({ seats: [...seatEntries].sort((a, b) => a.name.localeCompare(b.name)) })
     })
 
     .get('/api/seats', async (c) => {
@@ -634,25 +545,11 @@ export function createApp({
         return lookup.status === 'ready' ? lookup.workspace : null
       }
       const configured = new Set<string>()
-      const global = loadGlobalConfig()
-      for (const { name, count } of global.seats) {
-        for (let slot = 1; slot <= count; slot++)
-          configured.add(count === 1 ? name : `${name}-${slot}`)
-      }
-      const configuredNames = new Set(global.seats.map(({ name }) => name))
-      for (const worker of expandWorkers(global.worker, global.seats)) {
-        configured.add(workerSeat(worker))
-      }
       for (const entry of workspaces.list()) {
         const ws = workspace(entry.key)
         if (ws === null) continue
         const implementSeat = ws.config.harness.implement.seat ?? ws.config.harness.implement.kind
-        if (!configuredNames.has(implementSeat)) configured.add(implementSeat)
-        for (const watcher of ['mention', 'prConflict'] as const) {
-          const harness = watcherHarnessConfig(ws.config, watcher)
-          const seat = harness.seat ?? harness.kind
-          if (!configuredNames.has(seat)) configured.add(seat)
-        }
+        configured.add(implementSeat)
       }
 
       const holders = new Map<string, Holder>()
@@ -669,7 +566,10 @@ export function createApp({
         waiters.set(seat, queue)
       }
 
-      const runners = servedRunners()
+      const runners = workspaces.list().flatMap((entry) => {
+        const service = runnerFor(entry.key)
+        return service === undefined ? [] : [{ repo: entry.key, service }]
+      })
       const statuses = await Promise.all(runners.map(({ service }) => service.status()))
 
       for (const [index, { repo }] of runners.entries()) {
@@ -732,14 +632,6 @@ export function createApp({
             since: agentStartedAt ?? run.startedAt,
           })
         }
-      }
-      for (const watcher of loadWatcherSeats()) {
-        setHolder(watcher.seat, {
-          repo: watcher.repo,
-          watcher: watcher.watcher,
-          status: 'watcher',
-          since: null,
-        })
       }
       for (const { key: repo } of workspaces.list()) {
         const ws = workspace(repo)
@@ -950,9 +842,7 @@ export function createApp({
         workspaces,
         notify,
         runnerFor,
-        workers,
         liveRuns,
-        queueConflictResolution,
         chatFor,
         harnessFor: (ws) => chatHarnessFor?.(ws) ?? makeHarness(ws.config.harness.implement),
         liveTaskChats,
@@ -964,10 +854,7 @@ export function createApp({
       }),
     )
 
-    .route(
-      '/',
-      createFleetRoutes({ workspaces, runnerFor, saveFleet, fleetView, validateGitIdentity }),
-    )
+    .route('/', createFleetRoutes({ workspaces, validateGitIdentity }))
     .route('/', createConfigRoutes({ workspaces, runnerFor }))
 
     .get('/api/repos/:repo/events', valid('param', RepoParam), valid('query', EventQuery), (c) => {
@@ -980,7 +867,6 @@ export function createApp({
         sinceSeq,
         limit,
         withoutAgentLog: compact,
-        withoutWatcherRuns: compact,
       })
       if (!compact) return c.json(events)
       const next = events.at(-1)?.seq ?? sinceSeq

@@ -5,18 +5,15 @@ import { join } from 'node:path'
 import {
   activeReviewerConfig,
   Config,
-  expandWorkers,
   hasPinnedForgeRemote,
   hasStaleMaxParallel,
   loadConfig,
   loadGlobalConfig,
-  migrateFleet,
-  newWorkerId,
   type ProfileConfig,
+  resolveGroupProfile,
+  resolveProfileHarness,
   reviewerHarnessConfig,
   severityAtOrAbove,
-  watcherHarnessConfig,
-  workerSeat,
   writeConfig,
   writeGlobalConfig,
 } from './config.ts'
@@ -58,17 +55,6 @@ afterEach(() => {
 })
 
 describe('loadConfig', () => {
-  test('worker roles default to implementation and accept review assignments', () => {
-    const parsed = Config.shape.worker.parse([
-      { id: 'implementer', name: 'Implementer', kind: 'claude' },
-      { id: 'reviewer', name: 'Reviewer', kind: 'codex', roles: ['review'] },
-    ])
-    expect(parsed.map(({ roles }) => roles)).toEqual([['implement'], ['review']])
-    expect(() =>
-      Config.shape.worker.parse([{ id: 'bad', name: 'Bad', kind: 'claude', roles: ['triage'] }]),
-    ).toThrow()
-  })
-
   test('works with no files at all', () => {
     const { config, sources } = loadRepoConfig()
     expect(sources).toEqual([])
@@ -83,31 +69,18 @@ describe('loadConfig', () => {
       maxTokens: 2_000_000,
       lenses: [],
     })
-    expect(config.worker).toEqual([])
     expect(config.watchers).toMatchObject({
-      mention: { enabled: true },
-      prConflict: { enabled: true },
-      stall: { enabled: true },
       epicClose: { enabled: true },
       beadsGc: { enabled: true },
     })
     expect(config.loop.questionTimeoutSec).toBe(540)
     expect(config.loop.questionParkTimeoutSec).toBe(3600)
-    expect(config.loop.mentionWatchIntervalSec).toBe(300)
-    expect(config.loop.prCheckIntervalSec).toBe(300)
-    expect(config.loop.mergeTreeCheck).toBe(false)
-    expect(config.loop.stallWatchIntervalSec).toBe(300)
     expect(config.loop.epicCloseIntervalSec).toBe(300)
     expect(config.loop.beadsGcIntervalSec).toBe(3600)
-    expect(config.loop.stallTimeoutSec).toBe(3600)
     expect(config.loop.contextWarnTokens).toBe(160_000)
     expect(config.loop.contextMaxTokens).toBe(200_000)
     expect(config.loop.contextMaxRestarts).toBe(1)
     expect(config.loop.contextOverrides).toEqual({})
-    expect(config.loop.doomEnabled).toBe(true)
-    expect(config.loop.doomToolWindowSec).toBe(600)
-    expect(config.loop.doomToolRepeat).toBe(20)
-    expect(config.loop.doomDiffWindowSec).toBe(1800)
     expect(config.loop.maxRunMinutes).toBe(0)
     expect(config.loop.maxCostUsd).toBe(0)
   })
@@ -182,12 +155,6 @@ describe('loadConfig', () => {
     expect(hasPinnedForgeRemote(repo)).toBe(true)
   })
 
-  test('forge agent handle defaults to the agent account and is overridable', () => {
-    expect(loadRepoConfig().config.forge.agentHandle).toBe('chise-maru')
-    writeRepo('[forge]\nagentHandle = "chise"\n')
-    expect(loadRepoConfig().config.forge.agentHandle).toBe('chise')
-  })
-
   test('accepts omp as a harness kind', () => {
     writeRepo('[harness.implement]\nkind = "omp"\n')
     expect(loadRepoConfig().config.harness.implement.kind).toBe('omp')
@@ -234,18 +201,14 @@ describe('loadConfig', () => {
     expect(loadRepoConfig().config.review.enabled).toBe(true)
   })
 
-  test('repository review switch gates fleet reviewers and overrides global defaults', () => {
+  test('repository review switch gates reviewer harness and overrides global defaults', () => {
     process.env.PATH = home
     writeGlobal(`
 [review]
 enabled = true
-[[worker]]
-id = "reviewer"
-name = "Reviewer"
+[review.harness]
 kind = "codex"
 model = "review-model"
-roles = ["review"]
-enabled = true
 `)
     writeRepo('[review]\nenabled = false\n')
     expect(activeReviewerConfig(loadRepoConfig().config)).toBeUndefined()
@@ -282,60 +245,9 @@ enabled = true
     expect(config.harness.implement.kind).toBe('claude')
   })
 
-  test('loads workers with stable identity and defaults them disabled', () => {
-    writeGlobal('[[worker]]\nid = "w-fast"\nname = "Fast"\nkind = "opencode"\n')
-    expect(loadRepoConfig().config.worker[0]).toMatchObject({
-      id: 'w-fast',
-      name: 'Fast',
-      enabled: false,
-    })
-  })
-
   test('accepts a per-harness tool allowlist', () => {
     writeRepo('[harness.implement]\nkind = "claude"\nallowedTools = ["Read", "Bash"]\n')
     expect(loadRepoConfig().config.harness.implement.allowedTools).toEqual(['Read', 'Bash'])
-  })
-
-  test('watcher settings default on and inherit implement harness fields', () => {
-    writeRepo(
-      '[harness.implement]\nkind = "claude"\nmodel = "base-model"\neffort = "medium"\nseat = "shared"\n\n' +
-        '[watchers.mention]\nenabled = false\nmodel = "mention-model"\nseat = "mention-seat"\nallowedAuthors = ["alice", "bob"]\n\n' +
-        '[watchers.prConflict]\neffort = "high"\n\n' +
-        '[watchers.stall]\nenabled = false\n',
-    )
-    const config = loadRepoConfig().config
-    expect(config.watchers.mention.enabled).toBe(false)
-    expect(config.watchers.mention).toMatchObject({
-      enabled: false,
-      model: 'mention-model',
-      seat: 'mention-seat',
-      allowedAuthors: ['alice', 'bob'],
-    })
-    expect(config.watchers.prConflict.enabled).toBe(true)
-    expect(config.watchers.stall.enabled).toBe(false)
-    expect(watcherHarnessConfig(config, 'mention')).toMatchObject({
-      kind: 'claude',
-      model: 'mention-model',
-      effort: 'medium',
-      seat: 'mention-seat',
-    })
-    expect(watcherHarnessConfig(config, 'prConflict')).toMatchObject({
-      kind: 'claude',
-      model: 'base-model',
-      effort: 'high',
-      seat: 'shared',
-    })
-  })
-
-  test('a watcher on a different harness kind does not inherit the implement bin or args', () => {
-    writeRepo(
-      '[harness.implement]\nkind = "codex"\nbin = "codex-unconfined"\nmodel = "gpt-x"\npermissions = "bypass"\nextraArgs = ["--foo"]\n\n' +
-        '[watchers.prConflict]\nkind = "claude"\n',
-    )
-    const harness = watcherHarnessConfig(loadRepoConfig().config, 'prConflict')
-    expect(harness).toMatchObject({ kind: 'claude', permissions: 'bypass', extraArgs: [] })
-    expect(harness.bin).toBeUndefined()
-    expect(harness.model).toBeUndefined()
   })
 
   test('an unknown enum value fails loudly and names the file', () => {
@@ -353,15 +265,11 @@ enabled = true
     expect(hasStaleMaxParallel(repo)).toBe(true)
   })
 
-  test('stall watcher keys are overridable', () => {
-    writeRepo(
-      '[loop]\nstallWatchIntervalSec = 60\nepicCloseIntervalSec = 90\nstallTimeoutSec = 7200\n\n[watchers.epicClose]\nenabled = false\n',
-    )
+  test('epic close watcher keys are overridable', () => {
+    writeRepo('[loop]\nepicCloseIntervalSec = 90\n\n[watchers.epicClose]\nenabled = false\n')
     const config = loadRepoConfig().config
-    expect(config.loop.stallWatchIntervalSec).toBe(60)
     expect(config.loop.epicCloseIntervalSec).toBe(90)
     expect(config.watchers.epicClose.enabled).toBe(false)
-    expect(config.loop.stallTimeoutSec).toBe(7200)
   })
 
   test('context budget keys are overridable, including per-harness', () => {
@@ -376,22 +284,6 @@ enabled = true
     expect(config.loop.contextOverrides).toEqual({ codex: { maxTokens: 110_000 } })
   })
 
-  test('pr check interval is overridable', () => {
-    writeRepo('[loop]\nprCheckIntervalSec = 120\n')
-    expect(loadRepoConfig().config.loop.prCheckIntervalSec).toBe(120)
-  })
-
-  test('doom guard keys are overridable and can be disabled', () => {
-    writeRepo(
-      '[loop]\ndoomEnabled = false\ndoomToolWindowSec = 60\ndoomToolRepeat = 5\ndoomDiffWindowSec = 120\n',
-    )
-    const config = loadRepoConfig().config
-    expect(config.loop.doomEnabled).toBe(false)
-    expect(config.loop.doomToolWindowSec).toBe(60)
-    expect(config.loop.doomToolRepeat).toBe(5)
-    expect(config.loop.doomDiffWindowSec).toBe(120)
-  })
-
   test('per-task budget keys are overridable', () => {
     writeRepo('[loop]\nmaxRunMinutes = 90\nmaxCostUsd = 4.5\n')
     const config = loadRepoConfig().config
@@ -403,16 +295,18 @@ enabled = true
 describe('writeConfig', () => {
   test('merges a patch into the repo config and preserves other keys', () => {
     writeRepo('[forge]\nkind = "forgejo"\n\n[loop]\nmaxParallel = 1\n')
-    writeConfig(repo, { loop: { autoRebase: true } })
+    writeConfig(repo, { loop: { maxRunMinutes: 45 } })
     const { config } = loadRepoConfig()
-    expect(config.loop.autoRebase).toBe(true)
+    expect(config.loop.maxRunMinutes).toBe(45)
     expect(config.forge.kind).toBe('forgejo')
   })
 
   test('creates the repo config file when absent', () => {
-    writeConfig(repo, { loop: { autoRebase: true } })
-    expect(readFileSync(join(repo, '.amagi', 'config.toml'), 'utf8')).toContain('autoRebase = true')
-    expect(loadRepoConfig().config.loop.autoRebase).toBe(true)
+    writeConfig(repo, { loop: { maxRunMinutes: 45 } })
+    expect(readFileSync(join(repo, '.amagi', 'config.toml'), 'utf8')).toContain(
+      'maxRunMinutes = 45',
+    )
+    expect(loadRepoConfig().config.loop.maxRunMinutes).toBe(45)
   })
 })
 
@@ -439,220 +333,63 @@ describe('execution profiles', () => {
     writeRepo(
       '[[profiles]]\nprofile_name = "Local"\nharness = "claude"\nmodel = "opus"\neffort = "high"\n',
     )
-    expect(() => loadConfig(repo)).toThrow(/\[\[profiles\]\] belongs in the global config/)
+    expect(() => loadConfig(repo)).toThrow(/profiles belongs in the global config/)
   })
 })
 
-describe('worker fleet', () => {
-  test('repository workers resolve their profiles and override the global fleet', () => {
-    writeGlobalConfig({
-      profiles: [{ profile_name: 'Careful', harness: 'codex', model: 'model-a', effort: 'high' }],
-      worker: [{ id: 'global', name: 'Global', kind: 'claude' }],
+describe('profile groups', () => {
+  const profiles = [
+    { profile_name: 'Opus', harness: 'claude', model: 'opus', effort: 'high' },
+    { profile_name: 'Sonnet', harness: 'claude', model: 'sonnet', effort: 'medium' },
+  ]
+
+  test('maps a role to its profile, no role to the repository harness, and fails unmapped roles', () => {
+    const config = Config.parse({
+      profiles,
+      profile_groups: [{ group_name: 'claude', roles: { Reviewer: 'Sonnet' } }],
     })
-    writeRepo(
-      '[[worker]]\nid = "local"\nname = "Local"\nprofile = "Careful"\nkind = "claude"\nseat = "shared"\n',
+    expect(resolveGroupProfile(config, 'claude', 'Reviewer')?.profile_name).toBe('Sonnet')
+    expect(resolveGroupProfile(config, 'claude', undefined)).toBeUndefined()
+    expect(() => resolveGroupProfile(config, 'claude', 'Implementer')).toThrow(
+      'profile group claude has no profile for role Implementer',
     )
-    expect(loadConfig(repo).config.worker).toEqual([
-      expect.objectContaining({
-        id: 'local',
-        kind: 'codex',
-        model: 'model-a',
-        effort: 'high',
-        seat: 'shared',
-      }),
-    ])
-    writeGlobalConfig({
-      profiles: [{ profile_name: 'Careful', harness: 'claude', model: 'model-b', effort: 'low' }],
-    })
-    expect(loadConfig(repo).config.worker[0]).toMatchObject({
-      kind: 'claude',
-      model: 'model-b',
-      effort: 'low',
-      seat: 'shared',
-    })
-    writeGlobalConfig({ profiles: [] })
-    expect(() => loadConfig(repo)).toThrow('unknown worker profile')
+    expect(() => resolveGroupProfile(config, 'missing', undefined)).toThrow(
+      'unknown profile group missing',
+    )
   })
 
-  test('defaults a worker profile to one instance and one seat', () => {
-    const config = Config.parse({
-      worker: [{ id: 'claude', name: 'Claude', kind: 'claude', enabled: true }],
-    })
-
-    expect(config.worker[0]).toMatchObject({ count: 1, seatCount: 1 })
-    expect(expandWorkers(config.worker).map(({ id, name }) => ({ id, name }))).toEqual([
-      { id: 'claude', name: 'Claude' },
-    ])
+  test('rejects groups naming unknown profiles or roles', () => {
+    const parse = (roles: Record<string, string>) =>
+      Config.safeParse({ profiles, profile_groups: [{ group_name: 'g', roles }] }).error?.message
+    expect(parse({ Reviewer: 'Gone' })).toContain('names unknown profile Gone')
+    expect(parse({ Nobody: 'Opus' })).toContain('maps unknown role Nobody')
   })
+})
 
-  test('expands worker replicas across distinct counted seat identities', () => {
+describe('resolveProfileHarness', () => {
+  test('resolves a named profile and preserves matching implement harness settings', () => {
     const config = Config.parse({
-      worker: [
-        {
-          id: 'claude',
-          name: 'Claude',
-          kind: 'claude',
-          seat: 'subscription',
-          count: 3,
-          seatCount: 3,
-          enabled: true,
-        },
+      profiles: [
+        { profile_name: 'Careful', harness: 'claude', model: 'claude-opus', effort: 'high' },
+        { profile_name: 'Fast', harness: 'codex', model: 'gpt-5', effort: 'low' },
       ],
+      harness: {
+        implement: { kind: 'claude', permissions: 'bypass', allowedTools: ['Read'] },
+      },
     })
-
-    expect(
-      expandWorkers(config.worker).map(({ id, name, seat, count, seatCount }) => ({
-        id,
-        name,
-        seat,
-        count,
-        seatCount,
-      })),
-    ).toEqual([
-      { id: 'claude-1', name: 'Claude 1', seat: 'subscription-1', count: 1, seatCount: 1 },
-      { id: 'claude-2', name: 'Claude 2', seat: 'subscription-2', count: 1, seatCount: 1 },
-      { id: 'claude-3', name: 'Claude 3', seat: 'subscription-3', count: 1, seatCount: 1 },
-    ])
-  })
-
-  test('expands replicas across independently configured named seat slots', () => {
-    const config = Config.parse({
-      seats: [{ name: 'claude', count: 1 }, { name: 'codex_main', count: 2 }, 'codex_alt'],
-      worker: [{ id: 'worker-a', name: 'Worker A', kind: 'codex', seat: 'codex_main', count: 2 }],
-    })
-
-    expect(config.seats).toEqual([
-      { name: 'claude', count: 1 },
-      { name: 'codex_main', count: 2 },
-      { name: 'codex_alt', count: 1 },
-    ])
-    expect(
-      expandWorkers(config.worker, config.seats).map(({ id, name, seat, displaySlot }) => [
-        id,
-        name,
-        seat,
-        displaySlot,
-      ]),
-    ).toEqual([
-      ['worker-a-1', 'Worker A 1', 'codex_main-1', 1],
-      ['worker-a-2', 'Worker A 2', 'codex_main-2', 2],
-    ])
-  })
-
-  test('assigns display slots across profiles sharing a counted named seat', () => {
-    const config = Config.parse({
-      seats: [{ name: 'codex_42', count: 2 }],
-      worker: [
-        { id: 'first', name: 'First', kind: 'codex', seat: 'codex_42' },
-        { id: 'second', name: 'Second', kind: 'codex', seat: 'codex_42' },
-      ],
-    })
-
-    expect(
-      expandWorkers(config.worker, config.seats).map(({ seat, displaySlot }) => [
-        seat,
-        displaySlot,
-      ]),
-    ).toEqual([
-      ['codex_42-1', 1],
-      ['codex_42-2', 2],
-    ])
-  })
-
-  test('rejects more seat instances than worker instances', () => {
-    expect(() =>
-      Config.parse({
-        worker: [{ id: 'claude', name: 'Claude', kind: 'claude', count: 2, seatCount: 3 }],
-      }),
-    ).toThrow(/seatCount must not exceed count/)
-  })
-
-  const fleet = [
-    {
-      id: 'w-aaaaaa',
-      name: 'Claude 1',
+    expect(resolveProfileHarness(config, 'Careful')).toMatchObject({
       kind: 'claude',
-      model: 'claude-opus-5-5',
-      seat: 'personal',
-      roles: ['implement'],
-      enabled: true,
-    },
-    {
-      id: 'w-bbbbbb',
-      name: 'Codex 1',
-      kind: 'codex',
+      model: 'claude-opus',
       effort: 'high',
-      roles: ['implement'],
-      enabled: false,
-    },
-  ] as const
-
-  test('round-trips through writeGlobalConfig', () => {
-    writeGlobal('[server]\nport = 9000\n')
-    writeGlobalConfig({ worker: fleet })
-    const config = loadGlobalConfig()
-    expect(config.worker).toEqual(
-      fleet.map((worker) => ({ ...worker, roles: [...worker.roles], count: 1, seatCount: 1 })),
-    )
-    expect(config.server.port).toBe(9000)
-    expect(loadRepoConfig().config.worker).toEqual(
-      fleet.map((worker) => ({ ...worker, roles: [...worker.roles], count: 1, seatCount: 1 })),
-    )
-  })
-
-  test('seat defaults to the harness kind', () => {
-    writeGlobalConfig({ worker: fleet })
-    expect(loadGlobalConfig().worker.map(workerSeat)).toEqual(['personal', 'codex'])
-  })
-
-  test('renaming a worker keeps its id', () => {
-    writeGlobalConfig({ worker: fleet })
-    const renamed = loadGlobalConfig().worker.map((w) =>
-      w.id === 'w-aaaaaa' ? { ...w, name: 'Main' } : w,
-    )
-    writeGlobalConfig({ worker: renamed })
-    expect(loadGlobalConfig().worker.map((w) => [w.id, w.name])).toEqual([
-      ['w-aaaaaa', 'Main'],
-      ['w-bbbbbb', 'Codex 1'],
-    ])
-  })
-
-  test('rejects duplicate worker ids', () => {
-    writeGlobalConfig({ worker: [fleet[0], { ...fleet[1], id: fleet[0].id }] })
-    expect(() => loadGlobalConfig()).toThrow(/worker ids must be unique/)
-  })
-
-  test('accepts workers in a repo config', () => {
-    writeRepo('[[worker]]\nid = "w-1"\nname = "x"\nkind = "claude"\n')
-    expect(loadRepoConfig().config.worker[0]?.id).toBe('w-1')
-  })
-
-  test('newWorkerId avoids taken ids', () => {
-    const taken = new Set<string>()
-    for (let i = 0; i < 50; i++) taken.add(newWorkerId(taken))
-    expect(taken.size).toBe(50)
-    for (const id of taken) expect(id).toMatch(/^w-[a-z0-9-]+$/)
-  })
-
-  test('migrates to one worker regardless of stale maxParallel, once', () => {
-    writeGlobal(
-      '[harness.implement]\nkind = "claude"\nmodel = "claude-sonnet-5"\n\n[loop]\nmaxParallel = 3\n',
-    )
-    const created = migrateFleet()
-    expect(created.map((w) => [w.name, w.kind, w.seat, w.model])).toEqual([
-      ['Claude 1', 'claude', 'claude', 'claude-sonnet-5'],
-    ])
-    expect(new Set(created.map((w) => w.id)).size).toBe(1)
-    expect(loadGlobalConfig().worker).toEqual(
-      created.map((worker) => ({ ...worker, count: 1, seatCount: 1 })),
-    )
-    const written = readFileSync(join(home, 'amagi', 'config.toml'), 'utf8')
-    expect(migrateFleet()).toEqual([])
-    expect(readFileSync(join(home, 'amagi', 'config.toml'), 'utf8')).toBe(written)
-  })
-
-  test('an explicitly empty fleet is not migrated again', () => {
-    writeGlobalConfig({ worker: [] })
-    expect(migrateFleet()).toEqual([])
+      permissions: 'bypass',
+      allowedTools: ['Read'],
+    })
+    expect(resolveProfileHarness(config, 'Fast')).toMatchObject({
+      kind: 'codex',
+      model: 'gpt-5',
+      effort: 'low',
+      permissions: 'workspace-write',
+    })
+    expect(resolveProfileHarness(config, 'Missing')).toBeUndefined()
   })
 })
