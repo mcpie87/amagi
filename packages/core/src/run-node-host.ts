@@ -129,6 +129,8 @@ export function createNodeAttemptHost(
   const { leaseId } = lease
   const nodeSeqs = new Set<number>()
   let claimSeq: number | null = null
+  let runSeq: number | null = null
+  let stepSeq: number | null = null
   const done = Promise.withResolvers<void>()
   const claim = new Lease('inputs' in task ? null : tracker, store, task.id, deps.leaseHeartbeatMs)
   claim.start()
@@ -247,8 +249,17 @@ export function createNodeAttemptHost(
       }
     },
     events: (bodies) => {
-      for (const body of bodies) {
+      for (const node of bodies) {
+        // runSeq and stepSeq point at the node's private store seqs; the node runs one workflow and one step at a time, so remap to the latest relayed ones.
+        const body: EventBody =
+          node.type === 'workflow.step.started' || node.type === 'workflow.finished'
+            ? { ...node, runSeq: runSeq ?? node.runSeq }
+            : node.type === 'workflow.step.finished' || node.type === 'workflow.discussion.message'
+              ? { ...node, stepSeq: stepSeq ?? node.stepSeq }
+              : node
         const { seq } = store.append(task.id, body)
+        if (body.type === 'workflow.started') runSeq = seq
+        else if (body.type === 'workflow.step.started') stepSeq = seq
         nodeSeqs.add(seq)
         if (claimSeq === null && (body.type === 'task.claimed' || body.type === 'task.created'))
           claimSeq = seq

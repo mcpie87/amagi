@@ -452,6 +452,36 @@ describe('RunService', () => {
     finish(leaseId)
   })
 
+  test('remaps node-local workflow run and step seqs to the controller log', async () => {
+    const service = makeService(new FakeTracker([TASK]))
+    await service.start(TASK.id, OPTIONS)
+    nodeOnline()
+    const leaseId = takeLease()
+    nodes.appendEvents('node-one', {
+      leaseId,
+      events: [
+        { seq: 1, event: { type: 'workflow.started', name: 'ls' } },
+        {
+          seq: 2,
+          event: { type: 'workflow.step.started', runSeq: 2, nodeId: 'ls', title: 'ls' },
+        },
+        { seq: 3, event: { type: 'workflow.step.finished', stepSeq: 3, outcome: 'Completed' } },
+        { seq: 4, event: { type: 'workflow.finished', runSeq: 2, status: 'completed' } },
+      ],
+    })
+    const events = store.events({ taskId: TASK.id, limit: 1_000 })
+    const run = events.find((event) => event.type === 'workflow.started')
+    const step = events.find((event) => event.type === 'workflow.step.started')
+    expect(step).toMatchObject({ runSeq: run?.seq })
+    expect(events.find((event) => event.type === 'workflow.step.finished')).toMatchObject({
+      stepSeq: step?.seq,
+    })
+    expect(events.find((event) => event.type === 'workflow.finished')).toMatchObject({
+      runSeq: run?.seq,
+    })
+    finish(leaseId)
+  })
+
   test('stores snapshot uploads, requeues on expiry under the next epoch, and drops the snapshot when the run ends', async () => {
     let nowMs = Date.now()
     nodes.close()
