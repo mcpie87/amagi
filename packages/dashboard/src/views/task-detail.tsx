@@ -1,389 +1,205 @@
-import { agentLogKey, agentLogStore } from '@amagi/core/agent-log'
-import { errMsg } from '@amagi/core/errors'
-import {
-  type AgentEvent,
-  type CheckResult,
-  currentAttemptEvents,
-  FINDING_SEVERITIES,
-  type StoredEvent,
-  type TaskState,
-} from '@amagi/core/events'
-import { fmtDuration, fmtTokens } from '@amagi/core/format'
-import {
-  currentAgentFor,
-  type DashboardState,
-  openQuestionsFor,
-  type ProjectedTask,
-  reviewHistoryFor,
-  reviewWaitingSeat,
-  runHealth,
-  stateAtAttempt,
-  taskEvents,
-} from '@amagi/core/view'
-import { Link, useParams, useSearch } from '@tanstack/react-router'
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { currentAttemptEvents } from '@amagi/core/events'
+import { runHealth } from '@amagi/core/task-view-activity'
+import { reviewWaitingSeat } from '@amagi/core/task-view-review'
+import { openQuestionsFor, type ProjectedTask, stateAtAttempt, taskEvents } from '@amagi/core/view'
+import { Link } from '@tanstack/react-router'
+import { type FormEvent, useEffect, useId, useMemo, useState } from 'react'
 import { AgentLogView } from '../AgentLogView.tsx'
-import { apiBase } from '../api.ts'
-import { Badge, DetailRow, PrStatusChip } from '../badges.tsx'
-import { fmtRetryIn } from '../format.ts'
+import { Badge, DetailRow, PILL, PrStatusChip } from '../badges.tsx'
 import { Markdown } from '../markdown.tsx'
-import { taskRoute } from '../routes.tsx'
 import { RunnerProvider, useDashboard, useReadyQueue, useRunner, useTaskState } from '../store.tsx'
+import { useNow } from '../ui.tsx'
+import { getWorkflows, type SavedWorkflow } from '../workflows-api.ts'
 import { IssueCloseButton } from './issue-close.tsx'
 import { IssueBadge, IssueSpec } from './issue-details.tsx'
 import { IssueFormModal } from './issue-form.tsx'
-import { fetchIssue, type Issue, IssueDetailUnsupported } from './issue-model.ts'
 import {
   AnswerBox,
   AttemptSwitcher,
   CloseButtons,
-  FileAsErrorButton,
   FullTriageButton,
   isPlanApproval,
-  RecheckPrButton,
+  PostButton,
   ReclaimButton,
-  RedoPrButton,
   ResetButton,
-  RetryNowButton,
   StopButton,
-  useDiscussionIntervention,
-  WorkflowStepControls,
 } from './task-actions.tsx'
 import { TaskAttachments } from './task-attachments.tsx'
 import { ChatPanel, TaskReference } from './task-chat.tsx'
-import { TaskWorkflowForm } from './task-workflow.tsx'
+import {
+  CheckResults,
+  Collapsible,
+  CopyReportButton,
+  PrLink,
+  RetryPanel,
+  ReviewHistoryView,
+  RunDetailsPanel,
+  SummaryPanel,
+  useIssue,
+} from './task-detail-panels.tsx'
+import { postJson, taskPath } from './task-post.ts'
+import { useDiscussionIntervention, WorkflowStepControls } from './task-workflow-controls.tsx'
 import { TaskWorkflowRun } from './task-workflow-run.tsx'
+import { WorkflowGraphEditor } from './workflow-fields.tsx'
+import { readWorkflow, type WorkflowDraft } from './workflow-model.ts'
+import { newTaskWorkflow } from './workflow-templates.ts'
 
-function GithubIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
-    </svg>
-  )
-}
+const field = 'block w-full rounded border border-line-strong bg-sunken px-3 py-1 text-sm'
 
-function ForgejoIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M16.7773 0c1.6018 0 2.9004 1.2986 2.9004 2.9005s-1.2986 2.9004-2.9004 2.9004c-1.0854 0-2.0315-.596-2.5288-1.4787H12.91c-2.3322 0-4.2272 1.8718-4.2649 4.195l-.0007 2.1175a7.0759 7.0759 0 0 1 4.148-1.4205l.1176-.001 1.3385.0002c.4973-.8827 1.4434-1.4788 2.5288-1.4788 1.6018 0 2.9004 1.2986 2.9004 2.9005s-1.2986 2.9004-2.9004 2.9004c-1.0854 0-2.0315-.596-2.5288-1.4787H12.91c-2.3322 0-4.2272 1.8718-4.2649 4.195l-.0007 2.319c.8827.4973 1.4788 1.4434 1.4788 2.5287 0 1.602-1.2986 2.9005-2.9005 2.9005-1.6018 0-2.9004-1.2986-2.9004-2.9005 0-1.0853.596-2.0314 1.4788-2.5287l-.0002-9.9831c0-3.887 3.1195-7.0453 6.9915-7.108l.1176-.001h1.3385C14.7458.5962 15.692 0 16.7773 0ZM7.2227 19.9052c-.6596 0-1.1943.5347-1.1943 1.1943s.5347 1.1943 1.1943 1.1943 1.1944-.5347 1.1944-1.1943-.5348-1.1943-1.1944-1.1943Zm9.5546-10.4644c-.6596 0-1.1944.5347-1.1944 1.1943s.5348 1.1943 1.1944 1.1943c.6596 0 1.1943-.5347 1.1943-1.1943s-.5347-1.1943-1.1943-1.1943Zm0-7.7346c-.6596 0-1.1944.5347-1.1944 1.1943s.5348 1.1943 1.1944 1.1943c.6596 0 1.1943-.5347 1.1943-1.1943s-.5347-1.1943-1.1943-1.1943Z" />
-    </svg>
-  )
-}
-
-function GitLabIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M23.955 13.587l-3.23-9.945a.828.828 0 0 0-1.578 0L17.97 7.028H6.03L4.853 3.642a.828.828 0 0 0-1.578 0l-3.23 9.945a.828.828 0 0 0 .3.923L11.5 22.5a.828.828 0 0 0 .999 0l11.155-7.99a.828.828 0 0 0 .3-.923ZM1.98 13.61l2.064-6.36 1.944 5.63-4.008.73Zm9.52 6.92L4.78 13.23h14.44L11.5 20.53Zm10.52-6.92-4.008-.73 1.944-5.63 2.064 6.36Z" />
-    </svg>
-  )
-}
-
-function PrLink({ url }: { url: string }) {
-  const parsedUrl = new URL(url)
-  const isGithub = parsedUrl.hostname.endsWith('github.com')
-  const isGitLab = parsedUrl.pathname.includes('/-/merge_requests/')
-  return (
-    <a
-      href={url}
-      target="_blank"
-      rel="noreferrer"
-      className="inline-flex items-center gap-1.5 text-sky-ink hover:underline"
-    >
-      {isGithub ? (
-        <GithubIcon className="h-4 w-4" />
-      ) : isGitLab ? (
-        <GitLabIcon className="h-4 w-4" />
-      ) : (
-        <ForgejoIcon className="h-4 w-4" />
-      )}
-      {url}
-    </a>
-  )
-}
-
-type AgentStreamEvent = Extract<StoredEvent, { type: 'agent.stream' }>
-
-// States whose summary/verdict stays visible after the task settles: the
-// parked states for attention, plus `done` so marking a no_pr/needs_human task
-// complete does not erase the verdict the operator just recorded.
-const VERDICT_STATES: readonly TaskState[] = [
-  'no_pr',
-  'needs_human',
-  'pr_flagged',
-  'abandoned',
-  'cancelled',
-  'done',
-]
-
-/** Clips its content to `clampClass` with a toggle that only shows when the content overflows. */
-function Collapsible({
-  clampClass,
-  noun,
-  children,
+function TaskWorkflowForm({
+  taskId,
+  initialWorkflowId,
+  onStarted,
 }: {
-  clampClass: string
-  noun: string
-  children: ReactNode
+  taskId: string
+  initialWorkflowId?: string
+  onStarted?: () => void
 }) {
-  const [expanded, setExpanded] = useState(false)
-  const [overflows, setOverflows] = useState(false)
-  const bodyRef = useRef<HTMLDivElement>(null)
-  // Measured on every render, and only while clamped: expanded, scrollHeight
-  // equals clientHeight and the toggle would vanish.
-  useLayoutEffect(() => {
-    const el = bodyRef.current
-    if (el !== null && !expanded) setOverflows(el.scrollHeight > el.clientHeight)
-  })
-  return (
-    <>
-      <div ref={bodyRef} className={expanded ? undefined : clampClass}>
-        {children}
-      </div>
-      {overflows && (
-        <button
-          type="button"
-          onClick={() => setExpanded((value) => !value)}
-          className="mt-1 text-sm text-sky-ink hover:underline"
-        >
-          {expanded ? 'show less' : `show full ${noun}`}
-        </button>
-      )}
-    </>
-  )
-}
+  const { start } = useRunner()
+  const formId = useId()
+  const [open, setOpen] = useState(initialWorkflowId !== undefined)
+  const [workflowId, setWorkflowId] = useState(initialWorkflowId ?? '')
+  const [draft, setDraft] = useState<WorkflowDraft>(newTaskWorkflow)
+  const [library, setLibrary] = useState<SavedWorkflow[] | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [started, setStarted] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const workflows = library?.filter(({ category }) => category === 'task')
+  const savedWorkflow = workflows?.find((workflow) => workflow.id === workflowId)
+  const oneOff = workflowId === 'one-off'
 
-/** Why a task stopped, in plain language, when the operator actually needs it. */
-function SummaryPanel({ task, onShowReview }: { task: ProjectedTask; onShowReview: () => void }) {
-  const needsHuman = task.state === 'needs_human'
-  const done = task.state === 'done'
-  const stoppedReview =
-    needsHuman && task.statusReason?.startsWith('review ended unresolved (') === true
-  if (!needsHuman && (task.statusReason === null || !VERDICT_STATES.includes(task.state))) {
-    return null
-  }
-  return (
-    <div
-      className={`mt-6 rounded-lg border px-4 py-3 ${
-        needsHuman
-          ? 'border-red-edge bg-red-soft'
-          : done
-            ? 'border-line bg-surface'
-            : 'border-amber-edge bg-amber-soft'
-      }`}
-    >
-      <h2
-        className={`text-sm font-semibold uppercase tracking-wide ${
-          needsHuman ? 'text-red-ink' : done ? 'text-fg-muted' : 'text-amber-ink'
-        }`}
-      >
-        {needsHuman ? 'Needs human attention' : done ? 'Verdict' : 'Summary'}
-      </h2>
-      {stoppedReview ? (
-        <>
-          <p className="text-sm text-fg">
-            Automated review stopped before resolving all findings
-            {task.statusReason?.includes('(tokens)') ? ' because it ran out of tokens' : ''}. A
-            human decision is needed before this task can continue.
-          </p>
-          <button
-            type="button"
-            onClick={onShowReview}
-            className="mt-1 text-sm text-sky-ink hover:underline"
-          >
-            See unresolved findings
-          </button>
-        </>
-      ) : task.statusReason !== null ? (
-        <Collapsible clampClass="summary-clamp" noun="summary">
-          <Markdown text={task.statusReason} />
-        </Collapsible>
-      ) : null}
-    </div>
-  )
-}
-
-/** A task deferring an automatic retry: when it fires and why, plus the reason. */
-function RetryPanel({ task }: { task: ProjectedTask }) {
-  if (task.state !== 'retrying') return null
-  return (
-    <div className="mt-6 rounded-lg border border-orange-edge bg-orange-soft px-4 py-3">
-      <h2 className="text-sm font-semibold uppercase tracking-wide text-orange-ink">
-        Deferred automatic retry
-      </h2>
-      <p className="mt-1 text-sm text-fg">
-        {task.retryAt !== null
-          ? `Retrying in ${fmtRetryIn(task.retryAt)} (attempt ${task.retryCount}).`
-          : `Retry pending (attempt ${task.retryCount}).`}{' '}
-        No human action is needed; use Retry now to skip the wait, or Close to abandon.
-      </p>
-      {task.lastError !== null && (
-        <p className="mt-1 whitespace-pre-wrap text-sm text-fg-muted">
-          Reason: {task.lastError.replace(/^agent failed:\s*/, '')}
-        </p>
-      )}
-    </div>
-  )
-}
-
-const REPORT_LOG_LINES = 100
-
-/** Markdown summary of a task, ready to feed an LLM for bug-report generation. */
-function taskReport(task: ProjectedTask, elapsedMs: number, repo: string): string {
-  const buffer = agentLogStore.get(agentLogKey(repo, task.id, task.attempt))
-  const start = Math.max(0, buffer.length - REPORT_LOG_LINES)
-  const log: string[] = []
-  for (let i = start; i < buffer.length; i++) {
-    const line = buffer.at(i)
-    if (line !== undefined) log.push(line.text)
-  }
-  const checks =
-    task.checks === null
-      ? 'none'
-      : task.checks.length === 0
-        ? 'protected tooling unchanged'
-        : task.checksOk
-          ? `passed (${task.checks.length} checks)`
-          : `failed (${task.checks.length} checks)`
-  const pr = task.prUrl ?? 'none'
-  const branch = task.branch ?? 'none'
-  const needsHuman = task.state === 'needs_human' ? ' (needs human attention)' : ''
-  return [
-    `# ${task.title}`,
-    '',
-    `- **ID**: ${task.id}`,
-    `- **State**: ${task.state}${needsHuman}`,
-    `- **Tracker**: ${task.tracker}`,
-    `- **Branch**: ${branch}`,
-    `- **PR**: ${pr}`,
-    `- **Checks**: ${checks}`,
-    `- **Elapsed**: ${fmtDuration(elapsedMs)}`,
-    '',
-    '## Summary',
-    '',
-    task.statusReason ?? 'none',
-    '',
-    `## Log (last ${log.length} lines)`,
-    '',
-    '```',
-    ...log,
-    '```',
-    '',
-  ].join('\n')
-}
-
-/** Header-row button that copies a markdown task report to the clipboard. */
-function CopyReportButton({
-  repo,
-  task,
-  elapsedMs,
-}: {
-  repo: string
-  task: ProjectedTask
-  elapsedMs: number
-}) {
-  const [copied, setCopied] = useState(false)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
-    return () => {
-      if (timer.current !== null) clearTimeout(timer.current)
-    }
-  }, [])
+    if (!open) return
+    const request = new AbortController()
+    setListError(null)
+    getWorkflows(request.signal)
+      .then((list) => {
+        if (request.signal.aborted) return
+        setLibrary(list)
+      })
+      .catch((error: unknown) => {
+        if (!request.signal.aborted) {
+          setLibrary(null)
+          setListError(error instanceof Error ? error.message : 'Could not load workflows.')
+        }
+      })
+    return () => request.abort()
+  }, [open])
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(taskReport(task, elapsedMs, repo))
-      setCopied(true)
-      if (timer.current !== null) clearTimeout(timer.current)
-      timer.current = setTimeout(() => setCopied(false), 2000)
-    } catch {
-      // clipboard unavailable (non-secure context); leave the button quiet
-    }
-  }
-
-  return (
-    <button
-      type="button"
-      onClick={() => void copy()}
-      className="rounded border border-line-strong bg-surface px-3 py-1 text-sm hover:bg-raised"
-    >
-      {copied ? 'Copied' : 'Copy report'}
-    </button>
-  )
-}
-
-function ReviewHistoryView({ state, taskId }: { state: DashboardState; taskId: string }) {
-  const history = reviewHistoryFor(state, taskId)
-  if (history.skipped !== null && history.rounds.length === 0) {
-    return (
-      <section className="mt-6 rounded-lg border border-line bg-surface px-4 py-4">
-        <h2 className="mb-1 text-sm font-semibold uppercase tracking-wide text-fg-muted">Review</h2>
-        <p className="text-sm text-amber-ink">Review skipped: {history.skipped}</p>
-      </section>
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (busy || started) return
+    const data = new FormData(event.currentTarget)
+    const parsed = oneOff ? readWorkflow(draft) : undefined
+    // Blank fields fall back to the inputs filed on the tracker issue.
+    const inputs = Object.fromEntries(
+      (savedWorkflow?.workflow.inputs ?? [])
+        .map((name) => [name, String(data.get(name) ?? '')])
+        .filter(([, value]) => value !== ''),
     )
+    const launch =
+      parsed?.workflow !== undefined
+        ? { workflow: parsed.workflow }
+        : savedWorkflow !== undefined
+          ? { workflowId: savedWorkflow.id, inputs }
+          : null
+    if (launch === null) {
+      setError(parsed?.error ?? 'Select a workflow.')
+      return
+    }
+    setError(null)
+    setBusy(true)
+    const result = await start(taskId, launch)
+    setBusy(false)
+    if (result.ok) {
+      setStarted(true)
+      onStarted?.()
+    } else setError(result.error ?? 'Could not start the task.')
   }
-  if (history.rounds.length === 0) return <p className="text-sm text-fg-faint">No review yet.</p>
+
   return (
-    <section className="mt-6 rounded-lg border border-line bg-surface px-4 py-4">
-      <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-fg-muted">Review</h2>
-      <ol className="space-y-4">
-        {history.rounds.map((round) => (
-          <li key={round.round} className="border-t border-line pt-3 first:border-0 first:pt-0">
-            <h3 className="font-medium">
-              Round {round.round}
-              {round.finalPass ? ' · final pass' : ''}
-              {!round.completed ? ' · in progress' : ''}
-            </h3>
-            {round.failed !== null && (
-              <p className="mt-1 text-sm text-red-ink">Review failed: {round.failed}</p>
+    <details
+      open={open}
+      className="mt-4 rounded-lg border border-line bg-surface px-4 py-3"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer text-sm font-medium" id={`${formId}-title`}>
+        Start task {taskId}
+      </summary>
+      {open && (
+        <form aria-labelledby={`${formId}-title`} onSubmit={(event) => void submit(event)}>
+          <fieldset className="mt-3 space-y-3">
+            <label className="block text-sm">
+              Workflow
+              <select
+                className={field}
+                value={savedWorkflow || oneOff ? workflowId : ''}
+                onChange={(event) => {
+                  setWorkflowId(event.target.value)
+                }}
+                required
+              >
+                <option value="">Select a workflow</option>
+                {workflows?.map((workflow) => (
+                  <option key={workflow.id} value={workflow.id}>
+                    {workflow.name}
+                  </option>
+                ))}
+                <option value="one-off">Customize a workflow for this run only</option>
+              </select>
+            </label>
+            <p className="text-sm text-fg-muted">
+              {listError !== null
+                ? `Could not load saved workflows: ${listError} `
+                : workflows === undefined
+                  ? 'Loading saved workflows. '
+                  : workflows.length === 0
+                    ? 'No saved workflows. '
+                    : ''}
+              <Link to="/workflows" className="underline">
+                Manage workflows
+              </Link>
+            </p>
+            {!oneOff && savedWorkflow?.workflow.inputs?.length ? (
+              <div key={savedWorkflow.id} className="grid gap-3 sm:grid-cols-2">
+                {savedWorkflow.workflow.inputs.map((name) => (
+                  <label key={name} className="text-sm">
+                    {name}
+                    <input name={name} className={field} maxLength={8192} />
+                  </label>
+                ))}
+              </div>
+            ) : null}
+            {oneOff && (
+              <WorkflowGraphEditor
+                workflow={draft}
+                library={library ?? undefined}
+                onChange={setDraft}
+                taskRunner
+              />
             )}
-            {FINDING_SEVERITIES.map((severity) => {
-              const findings = round.findings.filter((finding) => finding.severity === severity)
-              if (findings.length === 0) return null
-              return (
-                <div key={severity} className="mt-2">
-                  <h4 className="text-xs font-semibold uppercase text-fg-muted">{severity}</h4>
-                  <ul className="mt-1 space-y-2">
-                    {findings.map((finding) => (
-                      <li key={finding.id} className="text-sm">
-                        <p>
-                          <span className="font-medium">{finding.title}</span>{' '}
-                          <span className="text-fg-faint">
-                            {finding.path}:{finding.line} · {finding.outcome}
-                          </span>
-                        </p>
-                        <p className="text-fg-muted">{finding.evidence}</p>
-                        <p className="text-fg-faint">If not addressed: {finding.failureScenario}</p>
-                        {finding.outcomeReason !== null && (
-                          <p className="text-fg-muted">{finding.outcomeReason}</p>
-                        )}
-                        {finding.proposal !== null &&
-                          (finding.proposal.url === null ? (
-                            <p className="text-fg-muted">
-                              Filed proposal: {finding.proposal.title} ({finding.proposal.issueId})
-                            </p>
-                          ) : (
-                            <a
-                              className="text-sky-ink hover:underline"
-                              href={finding.proposal.url}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              Filed proposal: {finding.proposal.title}
-                            </a>
-                          ))}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )
-            })}
-          </li>
-        ))}
-      </ol>
-      {history.stopReason !== null && (
-        <p className="mt-4 text-sm text-fg-muted">Stopped: {history.stopReason}</p>
+            <button
+              type="submit"
+              disabled={busy || started || (savedWorkflow === undefined && !oneOff)}
+              className="rounded border border-line-strong bg-raised px-3 py-1 text-sm font-medium hover:bg-raised-strong disabled:opacity-50"
+            >
+              {busy ? 'Starting...' : 'Start task'}
+            </button>
+          </fieldset>
+          {started && (
+            <p role="status" className="mt-2 text-sm text-emerald-ink">
+              Task started.
+            </p>
+          )}
+          {error !== null && (
+            <p role="alert" className="mt-2 text-sm text-red-ink">
+              {error}
+            </p>
+          )}
+        </form>
       )}
-    </section>
+    </details>
   )
 }
 
@@ -396,35 +212,6 @@ const DETAIL_TABS: { key: DetailTab; label: string }[] = [
   { key: 'pr', label: 'PR' },
   { key: 'log', label: 'Log' },
 ]
-
-/** The tracker issue behind a task, reloaded on `refresh`; `unsupported` for trackers without issue detail. */
-function useIssue(repo: string, id: string, refresh: number, standalone: boolean) {
-  const [issue, setIssue] = useState<Issue | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [unsupported, setUnsupported] = useState(false)
-
-  useEffect(() => {
-    void refresh
-    if (standalone) return
-    let active = true
-    setError(null)
-    setUnsupported(false)
-    fetchIssue(repo, id)
-      .then((detail) => {
-        if (active) setIssue(detail)
-      })
-      .catch((err: unknown) => {
-        if (!active) return
-        if (err instanceof IssueDetailUnsupported) setUnsupported(true)
-        else setError(errMsg(err))
-      })
-    return () => {
-      active = false
-    }
-  }, [repo, id, refresh, standalone])
-
-  return { issue: issue?.id === id ? issue : null, error, unsupported }
-}
 
 /**
  * A task as one detail view: its tracker issue (Spec) and amagi's run for it
@@ -483,7 +270,6 @@ function RepositoryTaskDetail({
   const task: ProjectedTask | undefined = state.tasks[id]
   const standalone = task?.tracker === 'amagi'
   const questions = past ? [] : openQuestionsFor(state, id)
-  const currentAgent = currentAgentFor(state, id)
   const runnerTask = past ? undefined : status?.tasks?.[id]
   const activeStep = runnerTask?.activeStep
   const activeDiscussion =
@@ -515,11 +301,7 @@ function RepositoryTaskDetail({
   const [issueRefresh, setIssueRefresh] = useState(0)
   const [editing, setEditing] = useState(false)
   const { issue, error: issueError, unsupported } = useIssue(repo, id, issueRefresh, standalone)
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
+  const now = useNow()
   const health = runHealth(state, id, past && task !== undefined ? task.updatedAt : now)
   const attemptEvents = useMemo(() => currentAttemptEvents(taskEvents(state, id), id), [state, id])
   const workflowEvents = useMemo(() => {
@@ -530,19 +312,6 @@ function RepositoryTaskDetail({
     )
     return reset === undefined ? attemptEvents : [...attemptEvents, reset]
   }, [attemptEvents, id, liveState, past])
-  const usageEvents = attemptEvents
-    .filter((e): e is AgentStreamEvent => e.type === 'agent.stream')
-    .map((e) => e.event)
-    .filter((ev): ev is Extract<AgentEvent, { kind: 'usage' }> => ev.kind === 'usage')
-  const effIn = usageEvents.reduce((sum, u) => sum + u.inputTokens, 0)
-  const effOut = usageEvents.reduce((sum, u) => sum + u.outputTokens, 0)
-  const effCost = usageEvents.reduce((sum, u) => sum + (u.costUsd ?? 0), 0)
-  const usage =
-    usageEvents.length === 0
-      ? 'no usage reported yet'
-      : `${fmtTokens(effIn)} in · ${fmtTokens(effOut)} out` +
-        (effCost > 0 ? ` · $${effCost.toFixed(2)}` : '')
-
   // The chat is live while the task is a chattable no_pr run; a settled task
   // keeps the panel only when a conversation was actually recorded, so the
   // operator does not lose it by completing the task.
@@ -584,16 +353,64 @@ function RepositoryTaskDetail({
             {task.prNumber === null && (
               <ReclaimButton repo={repo} taskId={task.id} state={task.state} />
             )}
-            <FileAsErrorButton
-              repo={repo}
-              taskId={task.id}
-              state={task.state}
-              statusReason={task.statusReason}
-            />
+            {task.state === 'needs_human' && task.statusReason !== null && (
+              <PostButton
+                label="File as error task"
+                title="files this task's error as its own task, blocks this task on it, and reruns it once the error task is resolved"
+                className="rounded border border-amber-edge bg-amber-soft px-3 py-1 text-sm text-amber-ink hover:bg-amber-soft-hover disabled:opacity-50"
+                run={async () => {
+                  const res = await postJson(taskPath(repo, task.id, 'filed-as-error'))
+                  return res.ok
+                    ? {
+                        okText: `filed as ${res.body?.errorTask?.id ?? 'error task'}; reruns once that task is resolved`,
+                      }
+                    : { error: res.error }
+                }}
+              />
+            )}
             <ResetButton repo={repo} taskId={task.id} state={task.state} worktree={task.worktree} />
-            <RetryNowButton repo={repo} taskId={task.id} state={task.state} />
-            <RecheckPrButton repo={repo} taskId={task.id} state={task.state} />
-            <RedoPrButton repo={repo} taskId={task.id} state={task.state} />
+            {task.state === 'retrying' && (
+              <PostButton
+                label="Retry now"
+                className="rounded border border-orange-edge bg-orange-soft px-3 py-1 text-sm text-orange-ink hover:bg-orange-soft-hover disabled:opacity-50"
+                run={async () => {
+                  const res = await postJson(taskPath(repo, task.id, 'retry'))
+                  return res.ok ? {} : { error: res.error }
+                }}
+              />
+            )}
+            {(task.state === 'pr_open' || task.state === 'pr_flagged') && (
+              <PostButton
+                label="Check PR status now"
+                busyLabel="Checking…"
+                className="rounded border border-line-strong bg-surface px-3 py-1 text-sm hover:bg-raised disabled:opacity-50"
+                run={async () => {
+                  const res = await postJson(taskPath(repo, task.id, 'recheck'))
+                  return res.ok ? {} : { error: res.error }
+                }}
+              />
+            )}
+            {task.state === 'pr_open' && (
+              <PostButton
+                label="Redo PR"
+                busyLabel="Starting…"
+                wrapperClassName=""
+                className="rounded border border-line-strong bg-surface px-3 py-1 text-sm hover:bg-raised disabled:opacity-50"
+                confirm={{
+                  title: `Redo the PR for ${task.id}?`,
+                  description:
+                    'An agent rewrites the commit message, title and description. The branch is squashed into one commit and force-pushed. The code stays as it is.',
+                  action: 'Redo PR',
+                  destructive: true,
+                }}
+                run={async () => {
+                  const res = await postJson(taskPath(repo, task.id, 'redo-pr'))
+                  return res.ok
+                    ? { okText: 'started: follow it in the task log' }
+                    : { error: res.error }
+                }}
+              />
+            )}
             <FullTriageButton repo={repo} taskId={task.id} state={task.state} />
             <CloseButtons repo={repo} taskId={task.id} state={task.state} />
           </>
@@ -610,9 +427,11 @@ function RepositoryTaskDetail({
         {task === undefined ? id : <TaskReference task={task} repo={repo} />}
       </p>
       {task?.executionNode != null && (
-        <p className="mt-1 text-sm text-fg-muted">
-          Execution node {task.executionNode.nodeId}, Worker {task.executionNode.workerId}, seat{' '}
-          {task.executionNode.seat}
+        <p className="mt-1 flex items-center gap-2 text-sm text-fg-muted">
+          Execution node{' '}
+          <span className={`${PILL} bg-neutral-soft text-fg-muted ring-neutral-edge`}>
+            {task.executionNode.nodeId}
+          </span>
         </p>
       )}
 
@@ -760,81 +579,13 @@ function RepositoryTaskDetail({
               activeDiscussion={activeDiscussion}
               discussionIntervention={discussionIntervention}
               details={
-                <section
-                  aria-label="Run details"
-                  className="min-w-0 rounded-lg border border-line bg-surface"
-                >
-                  <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2.5">
-                    <h2 className="text-sm font-semibold">Run details</h2>
-                    <span className="text-xs text-fg-muted">Attempt {attempt}</span>
-                  </div>
-                  <dl className="grid grid-cols-2 divide-x divide-line border-b border-line">
-                    <div className="min-w-0 px-3 py-2">
-                      <dt className="text-xs text-fg-muted">Elapsed</dt>
-                      <dd className="text-sm font-medium wrap-anywhere tabular-nums">
-                        {fmtDuration(health.elapsedMs)}
-                        {health.maxRunMs === null ? '' : ` / ${fmtDuration(health.maxRunMs)}`}
-                      </dd>
-                    </div>
-                    <div className="min-w-0 px-3 py-2">
-                      <dt className="text-xs text-fg-muted">Usage</dt>
-                      <dd className="text-sm font-medium wrap-anywhere tabular-nums">{usage}</dd>
-                    </div>
-                  </dl>
-                  <dl className="px-3 py-2 text-sm [&_dt]:w-16">
-                    {!standalone && <DetailRow label="tracker" value={task.tracker} />}
-                    <DetailRow
-                      label="agent"
-                      value={
-                        currentAgent
-                          ? `${currentAgent.role}: ${currentAgent.harness}`
-                          : runnerTask?.harness
-                            ? `implement: ${runnerTask.harness}`
-                            : null
-                      }
-                    />
-                    <DetailRow
-                      label="model"
-                      value={currentAgent?.model ?? runnerTask?.model ?? 'unknown'}
-                    />
-                    <DetailRow
-                      label="effort"
-                      value={currentAgent?.effort ?? runnerTask?.effort ?? 'unknown'}
-                    />
-                    <DetailRow
-                      label="context"
-                      value={
-                        health.contextTokens === null
-                          ? 'no usage reported yet'
-                          : health.contextWarnTokens === null
-                            ? fmtTokens(health.contextTokens)
-                            : `${fmtTokens(health.contextTokens)} / ${fmtTokens(health.contextWarnTokens)} warn · ${fmtTokens(health.contextMaxTokens ?? 0)} max`
-                      }
-                    />
-                    <DetailRow
-                      label="cost"
-                      value={
-                        !health.costSeen
-                          ? 'not reported by harness'
-                          : health.maxCostUsd > 0
-                            ? `$${health.costUsd.toFixed(2)} / $${health.maxCostUsd.toFixed(2)}`
-                            : `$${health.costUsd.toFixed(2)}`
-                      }
-                    />
-                    <DetailRow label="error" value={task.lastError} />
-                  </dl>
-                  {(task.worktree !== null || task.sessionId !== null) && (
-                    <details className="border-t border-line px-3 py-2 text-sm">
-                      <summary className="cursor-pointer text-sky-ink">
-                        Worktree &amp; session
-                      </summary>
-                      <dl className="mt-1 [&_dt]:w-16">
-                        <DetailRow label="worktree" value={task.worktree} />
-                        <DetailRow label="session" value={task.sessionId} />
-                      </dl>
-                    </details>
-                  )}
-                </section>
+                <RunDetailsPanel
+                  task={task}
+                  attempt={attempt}
+                  standalone={standalone}
+                  events={workflowEvents}
+                  health={health}
+                />
               }
             />
             {chatAvailable && <ChatPanel repo={repo} taskId={task.id} />}
@@ -902,91 +653,5 @@ function RepositoryTaskDetail({
         />
       )}
     </section>
-  )
-}
-
-/** The full-page /tasks/$id view; the /tasks side panel renders the same TaskDetail. */
-export function TaskDetailView() {
-  const { id } = useParams({ from: taskRoute.id })
-  const { repo: linkedRepo } = useSearch({ from: taskRoute.id })
-  const { repos, selected, selectRepo } = useDashboard()
-  const repo = linkedRepo ?? selected
-  const registered = repos?.some(({ key }) => key === repo)
-  useEffect(() => {
-    if (registered && selected !== null && repo !== null && selected !== repo) selectRepo(repo)
-  }, [registered, repo, selected, selectRepo])
-  return (
-    <section>
-      <Link to="/tasks" className="text-sm text-sky-ink hover:underline">
-        &larr; tasks
-      </Link>
-      <div className="mt-3">
-        {repo === null ? (
-          <p className="text-fg-faint">Select a repository first.</p>
-        ) : !registered ? (
-          <p className="text-fg-faint">Repository {repo} is unavailable.</p>
-        ) : (
-          <TaskDetail key={`${repo}/${id}`} repo={repo} id={id} />
-        )}
-      </div>
-    </section>
-  )
-}
-
-/**
- * The compact replay strips check output, so the tab fetches the event that
- * produced `checks` and shows its output once it arrives.
- */
-function CheckResults({
-  repo,
-  taskId,
-  seq,
-  checks,
-}: {
-  repo: string
-  taskId: string
-  seq: number | null
-  checks: CheckResult[]
-}) {
-  const [full, setFull] = useState<{ seq: number; results: CheckResult[] } | null>(null)
-  useEffect(() => {
-    if (seq === null) return
-    let alive = true
-    fetch(
-      `${apiBase}/api/repos/${encodeURIComponent(repo)}/events?taskId=${encodeURIComponent(taskId)}&sinceSeq=${seq - 1}&limit=1`,
-    )
-      .then((res) => (res.ok ? (res.json() as Promise<StoredEvent[]>) : []))
-      .then(([event]) => {
-        if (alive && event?.type === 'checks.finished' && event.seq === seq) {
-          setFull({ seq, results: event.results })
-        }
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [repo, taskId, seq])
-  const results = full !== null && full.seq === seq ? full.results : checks
-  return (
-    <ul className="space-y-2">
-      {results.map((c) => (
-        <li
-          key={c.command}
-          className="check-result rounded-lg border border-line bg-surface px-4 py-3"
-        >
-          <p className="font-mono text-sm">
-            <span className={c.exitCode === 0 ? 'text-emerald-ink' : 'text-red-ink'}>
-              exit {c.exitCode}
-            </span>{' '}
-            {c.command}
-          </p>
-          {c.output !== '' && (
-            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-sunken p-2 font-mono text-xs text-fg-muted">
-              {c.output}
-            </pre>
-          )}
-        </li>
-      ))}
-    </ul>
   )
 }
