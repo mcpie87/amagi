@@ -63,9 +63,10 @@ status:
 serve:
     if command -v nix >/dev/null 2>&1; then exec nix develop -c bun serve; else exec bun serve; fi
 
-# Start a node from the TypeScript source while developing
+# Start a node from the TypeScript source while developing. With nix, inside
+# the flake dev shell: Terminal and setup steps need pasta and bwrap.
 node-start config:
-    bun run packages/cli/src/index.ts node start --config "{{config}}"
+    if command -v nix >/dev/null 2>&1; then exec nix develop -c bun run packages/cli/src/index.ts node start --config "{{config}}"; else exec bun run packages/cli/src/index.ts node start --config "{{config}}"; fi
 
 # Build and run the isolated workflow lab (Linux with bubblewrap)
 workflow-lab:
