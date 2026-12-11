@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from 'bun:test'
-import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +6,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { loadNodeConfig, readNodeToken } from './node-config.ts'
 import { NODE_PROTOCOL_VERSION, type NodeLease, nodeEvents } from './node-protocol.ts'
 import { type NodeExecutor, runNodeService } from './node-service.ts'
-import type { NodeObservation, WorkspaceCommand } from './node-workspace-wire.ts'
 
 const token = 'T'.repeat(43)
 const fixtureCleanup: Array<() => void | Promise<void>> = []
@@ -29,13 +27,14 @@ const lease: NodeLease = {
   base: 'a'.repeat(40),
   workspaceId: 'attempt-1',
   expiresAt: 1,
+  epoch: 1,
 }
 const idle = () => Response.json({ kind: 'idle', reason: 'ready' })
 const cancel = (reason: 'finished' | 'cancelled' = 'cancelled', id = lease.leaseId) =>
   Response.json({ kind: 'cancel', leaseId: id, reason })
-function heartbeat(commands: Array<{ id: string; command: WorkspaceCommand }>, id = lease.leaseId) {
+function heartbeat(id = lease.leaseId) {
   // The controller clock does not affect the node's local lease deadline.
-  return Response.json({ kind: 'heartbeat', leaseId: id, expiresAt: 1, commands })
+  return Response.json({ kind: 'heartbeat', leaseId: id, expiresAt: 1 })
 }
 
 function endpoint(
@@ -99,6 +98,7 @@ function fakeExecutor(overrides: Partial<NodeExecutor> = {}): NodeExecutor {
       return { repos: hello.repos, workers: hello.workers }
     },
     async run() {},
+    async resume() {},
     async stop() {},
     async reconcile() {},
     ...overrides,
@@ -230,23 +230,19 @@ test.each([
   },
 )
 
-test('reconnects, retries bounded event delivery, never replays commands and acknowledges release', async () => {
-  const observed = new Map<number, NodeObservation>()
-  const status = { id: 'status', command: { kind: 'status' } } as const
-  const release = { id: 'release', command: { kind: 'release' } } as const
-  const artifact = 'é'.repeat(50_000)
-  const ran: string[] = []
+const spec = { task: { id: lease.taskId }, workflow: {}, config: {}, events: [] }
+
+test('reconnects, delivers events in order through lost replies and reports the finished run', async () => {
+  const observed = new Map<number, unknown>()
+  const large = 'é'.repeat(50_000)
   let handshakes = 0
   let scopedPolls = 0
   let accepted = 0
-  let completions = 0
-  let terminal = false
-  let finished = false
-  let cleaned = false
-  let droppedEventReply = false
-  let droppedReleaseReply = false
   let replayed = 0
   let batched = false
+  let dropped = false
+  let stops = 0
+  const completions: unknown[] = []
   const origin = endpoint((name, input) => {
     if (name === 'hello') {
       handshakes++
@@ -254,53 +250,36 @@ test('reconnects, retries bounded event delivery, never replays commands and ack
       return Response.json(hello)
     }
     if (name === 'poll') {
-      if (input.leaseId === undefined) {
-        if (scopedPolls === 0) return Response.json({ kind: 'run', lease })
-        if (terminal) finished = true
-        return idle()
-      }
-      scopedPolls++
-      if (scopedPolls === 2) return new Response(null, { status: 503 })
-      if (terminal) return cancel('finished')
-      return heartbeat(
-        [...observed.values()].some((event) => event.kind === 'command.done')
-          ? [status, release]
-          : [status],
-      )
+      if (input.leaseId === undefined)
+        return scopedPolls === 0 && completions.length === 0
+          ? Response.json({ kind: 'run', lease })
+          : idle()
+      if (++scopedPolls === 2) return new Response(null, { status: 503 })
+      return heartbeat()
     }
+    if (name === 'spec') return Response.json(spec)
     if (name === 'events') {
       const { events } = nodeEvents.parse(input)
       batched ||= events.length > 1
-      expect(events.length).toBeLessThanOrEqual(32)
-      expect(Buffer.byteLength(JSON.stringify(events))).toBeLessThanOrEqual(96 * 1024)
       for (const { seq, event } of events) {
         if (seq <= accepted) {
           replayed++
-          const previous = observed.get(seq)
-          assert(previous !== undefined)
-          expect(event).toEqual(previous)
+          expect(event).toEqual(observed.get(seq) as typeof event)
         } else {
           expect(seq).toBe(++accepted)
           observed.set(seq, event)
         }
       }
-      if (!droppedEventReply) {
-        droppedEventReply = true
+      if (!dropped) {
+        dropped = true
         return new Response(null, { status: 503 })
-      }
-      if (
-        events.some(({ event }) => event.kind === 'command.done' && event.commandId === 'release')
-      ) {
-        expect(cleaned).toBe(true)
-        terminal = true
-        if (!droppedReleaseReply) {
-          droppedReleaseReply = true
-          return new Response(null, { status: 503 })
-        }
       }
       return Response.json({ acknowledged: accepted })
     }
-    if (name === 'complete') completions++
+    if (name === 'complete') {
+      completions.push(input)
+      return Response.json({ status: 'finished' })
+    }
     return new Response(null, { status: 400 })
   })
   const { path } = localConfig(origin)
@@ -308,161 +287,118 @@ test('reconnects, retries bounded event delivery, never replays commands and ack
   const service = runNodeService(
     loadNodeConfig(path),
     fakeExecutor({
-      async run(_lease, _id, command, emit) {
-        ran.push(command.kind)
-        if (command.kind === 'status') {
-          await Promise.all(['one', 'two', 'three'].map((text) => emit({ kind: 'text', text })))
-          return artifact
-        }
-        cleaned = true
+      async run(_lease, host, signal) {
+        expect(await host.spec(signal)).toEqual(spec)
+        await Promise.all(
+          ['one', large, 'three'].map((message) =>
+            host.emit({ type: 'error', message, fatal: false }),
+          ),
+        )
       },
       async stop() {
-        throw new Error('Released resources must not be stopped twice')
+        stops++
       },
     }),
     stop.signal,
   )
   try {
-    await until(() => finished)
+    await until(() => completions.length > 0)
   } finally {
     stop.abort()
     await service
   }
-  expect(ran).toEqual(['status', 'release'])
   expect(handshakes).toBeGreaterThanOrEqual(2)
-  expect(replayed).toBeGreaterThan(1)
+  expect(replayed).toBeGreaterThan(0)
   expect(batched).toBe(true)
-  expect(completions).toBe(0)
-  const chunks = [...observed.values()].filter((event) => event.kind === 'command.chunk')
-  expect(chunks.length).toBeGreaterThan(1)
-  expect(
-    JSON.parse(Buffer.concat(chunks.map(({ data }) => Buffer.from(data, 'base64'))).toString()),
-  ).toBe(artifact)
+  expect([...observed.values()].map((event) => (event as { message: string }).message)).toEqual([
+    'one',
+    large,
+    'three',
+  ])
+  expect(completions).toEqual([{ leaseId: lease.leaseId, status: 'finished' }])
+  expect(stops).toBe(1)
 }, 10_000)
 
-test('fences occupied slots and waits for canceled resources before acknowledging stopped', async () => {
-  const second = {
-    ...lease,
-    leaseId: 'M'.repeat(43),
-    workspaceId: 'attempt-2',
-    taskId: 'issue-2',
-    seatKey: 'other',
-  }
-  const third = {
-    ...second,
-    leaseId: 'N'.repeat(43),
-    workspaceId: 'attempt-3',
-    taskId: 'issue-3',
-    seatKey: 'last',
-  }
-  const leases = [lease, second, third]
-  const gates = Promise.withResolvers<void>()
-  const entered = new Set<string>()
+test('a parked lease frees its slot, resumes on its answer, and cancel or lease loss abort runs', async () => {
+  const second = { ...lease, leaseId: 'M'.repeat(43), workspaceId: 'attempt-2', taskId: 'issue-2' }
+  const gate = Promise.withResolvers<void>()
+  const entered: string[] = []
   const aborted = new Set<string>()
-  const stopped = new Set<string>()
   const acknowledged = new Set<string>()
-  let issued = 0
+  const resumed: string[] = []
+  let parked = false
+  let answered = false
+  let loseSecond = false
   let cancelFirst = false
-  let killed = false
-  let ranWhileBusy = false
   const origin = endpoint((name, input) => {
-    if (name === 'hello') return Response.json({ ...hello, slots: 2 })
-    if (name === 'events') {
-      const { events } = nodeEvents.parse(input)
-      return Response.json({ acknowledged: events.at(-1)?.seq })
+    if (name === 'hello') return Response.json(hello)
+    if (name === 'park') {
+      parked = true
+      return Response.json({ parked: true })
     }
     if (name === 'complete') {
-      const id = String(input.leaseId)
-      expect(stopped.has(id)).toBe(true)
-      acknowledged.add(id)
+      expect(input.status).toBe('stopped')
+      acknowledged.add(String(input.leaseId))
       return Response.json({ status: 'stopped' })
     }
-    if (input.leaseId === undefined) {
-      const next = leases[issued]
-      if (!next) return idle()
-      issued++
-      return Response.json({ kind: 'run', lease: next })
+    if (name !== 'poll') return new Response(null, { status: 400 })
+    const id = input.leaseId
+    if (id === undefined) {
+      if (entered.length === 0) return Response.json({ kind: 'run', lease })
+      if (answered) {
+        answered = false
+        return Response.json({ kind: 'run', lease })
+      }
+      if (parked && !entered.includes(second.leaseId))
+        return Response.json({ kind: 'run', lease: second })
+      return idle()
     }
-    const id = String(input.leaseId)
     if (id === lease.leaseId && cancelFirst) return cancel()
-    if (id === second.leaseId) {
-      return heartbeat(
-        [
-          {
-            id: 'agent',
-            command: {
-              kind: 'agent',
-              sessionId: null,
-              request: {
-                prompt: 'fixture',
-                role: 'implement',
-                phase: 'work',
-                permissions: 'workspace-write',
-              },
-            },
-          },
-          { id: 'status', command: { kind: 'status' } },
-          { id: 'kill', command: { kind: 'agent.kill', commandId: 'agent' } },
-        ],
-        id,
-      )
-    }
-    return heartbeat(
-      [{ id: 'prepare', command: { kind: 'prepare', branch: 'amagi/issue', setupCommand: null } }],
-      id,
-    )
+    // The controller no longer knows the lease: the node lost it.
+    if (id === second.leaseId && loseSecond) return new Response(null, { status: 409 })
+    return heartbeat(String(id))
   })
-  const { path } = localConfig(origin, true, 2)
+  const { path } = localConfig(origin)
   const shutdown = new AbortController()
   const service = runNodeService(
     loadNodeConfig(path),
     fakeExecutor({
-      async run(pin, _id, command, _emit, signal) {
-        if (command.kind === 'agent.kill') {
-          expect(command.commandId).toBe('agent')
-          expect(entered.has(pin.leaseId)).toBe(true)
-          killed = true
-          return
-        }
-        if (command.kind === 'status') {
-          ranWhileBusy = true
-          return ''
-        }
-        entered.add(pin.leaseId)
+      async run(pin, host, signal) {
+        entered.push(pin.leaseId)
+        if (pin.leaseId === lease.leaseId) await host.park(signal)
         const ended = Promise.withResolvers<void>()
-        signal.addEventListener(
-          'abort',
-          () => {
-            aborted.add(pin.leaseId)
-            ended.resolve()
-          },
-          { once: true },
-        )
+        signal.addEventListener('abort', () => ended.resolve(), { once: true })
         await ended.promise
+        aborted.add(pin.leaseId)
+      },
+      async resume(pin) {
+        resumed.push(pin.leaseId)
       },
       async stop(pin) {
-        if (pin.leaseId === lease.leaseId) await gates.promise
-        stopped.add(pin.leaseId)
+        if (pin.leaseId === lease.leaseId) await gate.promise
       },
     }),
     shutdown.signal,
   )
   try {
-    await until(() => entered.size === 2 && killed)
-    expect(ranWhileBusy).toBe(false)
+    // The parked lease no longer holds the only slot.
+    await until(() => entered.includes(second.leaseId))
+    answered = true
+    loseSecond = true
+    await until(() => resumed.length > 0)
+    expect(aborted.has(second.leaseId)).toBe(true)
+    expect(resumed).toEqual([lease.leaseId])
+    expect(aborted.has(lease.leaseId)).toBe(false)
     cancelFirst = true
     await until(() => aborted.has(lease.leaseId))
-    expect(issued).toBe(2)
-    expect(acknowledged.size).toBe(0)
-    gates.resolve()
-    await until(() => acknowledged.has(lease.leaseId) && entered.has(third.leaseId))
+    expect(acknowledged.has(lease.leaseId)).toBe(false)
+    gate.resolve()
+    await until(() => acknowledged.has(lease.leaseId))
   } finally {
-    gates.resolve()
+    gate.resolve()
     shutdown.abort()
     await service
   }
-  expect(aborted.size).toBe(3)
-  expect(stopped.size).toBe(3)
 }, 10_000)
 
 test('locks local ownership, then reconciles stale owned process state before acknowledging it', async () => {
@@ -494,9 +430,7 @@ test('locks local ownership, then reconciles stale owned process state before ac
       issued = true
       return Response.json({ kind: 'run', lease })
     }
-    return heartbeat([
-      { id: 'prepare', command: { kind: 'prepare', branch: 'work', setupCommand: null } },
-    ])
+    return heartbeat()
   })
   const { path, root } = localConfig(origin)
   marker = join(root, 'owned-resource')
@@ -505,7 +439,7 @@ test('locks local ownership, then reconciles stale owned process state before ac
   const broken = runNodeService(
     config,
     fakeExecutor({
-      async run(_lease, _id, _command, _emit, signal) {
+      async run(_lease, _host, signal) {
         writeFileSync(marker, '')
         attempted = true
         const ended = Promise.withResolvers<void>()

@@ -64,10 +64,7 @@ function setup() {
   store.append('bd-1', { type: 'task.state', from: 'claimed', to: 'worktree_ready' })
   store.append('bd-1', { type: 'task.state', from: 'worktree_ready', to: 'implementing' })
   const recover = () => {
-    const recovery = recoverOrphanedRuns(
-      { key: 'repo1', store, tracker },
-      { pollMs: 20, liveRuns: () => [] },
-    )
+    const recovery = recoverOrphanedRuns({ key: 'repo1', store, tracker }, { pollMs: 20 })
     recoveries.push(recovery)
     return recovery
   }

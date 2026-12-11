@@ -243,10 +243,6 @@ function liveForge(config: Config): PrDriver {
     addLabel: (cwd, number, label) => current().addLabel(cwd, number, label),
     removeLabel: (cwd, number, label) => current().removeLabel(cwd, number, label),
     deleteBranch: (cwd, remote, branch) => current().deleteBranch(cwd, remote, branch),
-    get uploadFile() {
-      const driver = current()
-      return driver.uploadFile?.bind(driver)
-    },
   }
 }
 

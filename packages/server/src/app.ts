@@ -17,7 +17,6 @@ import {
   type GitIdentity,
   HARDCODED_EFFORTS,
   InteractionTimings,
-  type LiveRun,
   loadConfig,
   loadGlobalConfig,
   makeHarness,
@@ -25,7 +24,6 @@ import {
   PR_TASK_STATES,
   type PrForge,
   type PrInfo,
-  pidAlive,
   type Question,
   type ReadyTask,
   type RegistryEntry,
@@ -97,7 +95,6 @@ export type ServerDeps = {
   /** Synchronizes runner instances after registry changes. */
   syncRunners?: () => void
   /** Foreground CLI workers (`just run`) outside the server runner. */
-  liveRuns?: () => LiveRun[]
   /** Overridable so tests stub the harness a workspace's chat uses. */
   chatHarnessFor?: (ws: Workspace) => Harness
   /** Shared with `serve` so its event-loop monitor lands in the same snapshot. */
@@ -241,7 +238,6 @@ export function createApp({
   runnerRepo,
   runnerForRepo,
   syncRunners,
-  liveRuns,
   chatHarnessFor,
   timings = new RequestTimings(),
   host,
@@ -371,7 +367,6 @@ export function createApp({
       createNodeOperatorRoutes({
         nodes,
         workspaces,
-        runnerFor,
         operatorAuthorized: (c) => operatorSession(c, secret),
       }),
     )
@@ -600,39 +595,6 @@ export function createApp({
           }
         }
       }
-      for (const run of liveRuns?.() ?? []) {
-        if (!pidAlive(run.pid)) continue
-        const ws = workspace(run.repoKey)
-        const projected = ws?.store.task(run.taskId)
-        const events = ws?.store.events({ taskId: run.taskId, limit: 100_000 }) ?? []
-        if (run.waitingOnSeat) {
-          const waitingSince = events
-            .filter(
-              (event) =>
-                event.type === 'agent.stream' &&
-                event.event.kind === 'status' &&
-                event.event.message.startsWith('waiting for seat '),
-            )
-            .at(-1)?.ts
-          addWaiter(run.seat, {
-            repo: run.repoKey,
-            taskId: run.taskId,
-            title: run.title,
-            status: projected?.state ?? 'running',
-            since: waitingSince ?? run.startedAt,
-          })
-        } else {
-          const agentStartedAt = events.filter((event) => event.type === 'agent.started').at(-1)?.ts
-          setHolder(run.seat, {
-            repo: run.repoKey,
-            taskId: run.taskId,
-            attempt: projected?.attempt ?? 1,
-            title: run.title,
-            status: projected?.state ?? 'running',
-            since: agentStartedAt ?? run.startedAt,
-          })
-        }
-      }
       for (const { key: repo } of workspaces.list()) {
         const ws = workspace(repo)
         if (ws === null) continue
@@ -842,7 +804,6 @@ export function createApp({
         workspaces,
         notify,
         runnerFor,
-        liveRuns,
         chatFor,
         harnessFor: (ws) => chatHarnessFor?.(ws) ?? makeHarness(ws.config.harness.implement),
         liveTaskChats,

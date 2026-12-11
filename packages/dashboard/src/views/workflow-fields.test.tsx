@@ -6,7 +6,7 @@ import { copyWorkflowSteps } from './workflow-copy.ts'
 import { readWorkflow, WorkflowGraphEditor, workflowCounts } from './workflow-fields.tsx'
 import { newTaskWorkflow } from './workflow-templates.ts'
 
-test('a saved custom graph shows only Start and authored steps', () => {
+test('a saved custom graph shows only Start and authored steps, flagged until complete', () => {
   const result = readWorkflow({
     ...newTaskWorkflow,
     graph: {
@@ -29,8 +29,8 @@ test('a saved custom graph shows only Start and authored steps', () => {
   const saved = renderToStaticMarkup(
     createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
   )
-  expect(saved).toContain('aria-label="Start"')
-  expect(saved).toContain('aria-label="Verify greeting"')
+  expect(saved).toContain('aria-label="Start (Needs a profile group)"')
+  expect(saved).toContain('aria-label="Verify greeting (Needs a role)"')
   expect(saved).toContain('Workflow inspector')
   expect(saved.match(/<h3[^>]*>Start<\/h3>/g)).toHaveLength(1)
   expect(saved).toContain('Add steps to build your workflow.')
@@ -104,13 +104,13 @@ test('counts disconnected nodes but takes max steps only along paths from Start'
 
 test('counts runner nodes and stops a review retry path before revisiting a step', () => {
   expect(workflowCounts(newTaskWorkflow)).toEqual({
-    nodes: 13,
+    nodes: 12,
     terminal: 5,
-    agent: 7,
+    agent: 6,
     human: 1,
     workflow: 0,
     atom: 0,
-    maxSteps: 9,
+    maxSteps: 8,
   })
 })
 
@@ -221,6 +221,7 @@ test('a renamed Discussion remains an Agent with a visible mode after reload', (
     kind: 'agent',
     title: 'Review the options',
     prompt: 'Discuss the design.',
+    role: 'Implementer',
     discussion: 'workspace-write',
     next,
     failed: next,
@@ -231,6 +232,7 @@ test('a renamed Discussion remains an Agent with a visible mode after reload', (
     kind: 'agent',
     title: 'Use the summary',
     prompt: 'Use the agreed decisions.',
+    role: 'Implementer',
     position: { x: 500, y: 0 },
   } as const
   const result = readWorkflow({

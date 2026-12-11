@@ -7,7 +7,6 @@ import { askCommand } from './commands/ask.ts'
 import { attachCommand } from './commands/attach.ts'
 import { cleanCommand } from './commands/clean.ts'
 import { configCommand } from './commands/config.ts'
-import { continueCommand } from './commands/continue.ts'
 import { gitRequestCommand } from './commands/git-request.ts'
 import { mergeablePrsCommand } from './commands/mergeable-prs.ts'
 import { newCommand } from './commands/new.ts'
@@ -41,7 +40,6 @@ const main = defineCommand({
     tui: tuiCommand,
     stop: stopCommand,
     attach: attachCommand,
-    continue: continueCommand,
     repos: reposCommand,
     add: addCommand,
     remove: removeCommand,

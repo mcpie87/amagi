@@ -38,7 +38,6 @@ function task(fields: Pick<ProjectedTask, 'id' | 'state'>): ProjectedTask {
     lastError: null,
     retryCount: 0,
     retryAt: null,
-    demo: [],
     lastCommit: null,
     checks: null,
     checksOk: null,

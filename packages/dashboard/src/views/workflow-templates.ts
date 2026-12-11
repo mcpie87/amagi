@@ -13,7 +13,6 @@ export const newTaskWorkflow = TaskWorkflow.parse({
   implement: 'Implement the approved plan. Keep existing behavior outside its scope.',
   review: 'Check the change against the approved plan and report blocking findings.',
   maxReviewRounds: 1,
-  demo: 'Demonstrate the change and show how to reproduce it.',
   pullRequest: 'Describe what changed and how to verify it.',
 })
 

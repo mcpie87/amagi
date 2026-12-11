@@ -219,7 +219,6 @@ function RepositoryEpicClose({ repo }: { repo: Pick<Repo, 'key'> }) {
 }
 
 function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
-  const [reviewEnabled, setReviewEnabled] = useState(false)
   const [reviewMaxRounds, setReviewMaxRounds] = useState(3)
   const [loaded, setLoaded] = useState(false)
   const [reviewBusy, setReviewBusy] = useState(false)
@@ -230,11 +229,10 @@ function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
     fetch(`${apiBase}/api/repos/${repo.key}/settings`)
       .then(async (response) => {
         if (!response.ok) throw new Error(await responseError(response))
-        return (await response.json()) as { reviewEnabled: boolean; reviewMaxRounds: number }
+        return (await response.json()) as { reviewMaxRounds: number }
       })
       .then((body) => {
         if (!active) return
-        setReviewEnabled(body.reviewEnabled)
         setReviewMaxRounds(body.reviewMaxRounds)
         setLoaded(true)
       })
@@ -246,7 +244,7 @@ function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
     }
   }, [repo.key])
 
-  const save = async (patch: { reviewEnabled: boolean; reviewMaxRounds?: number }) => {
+  const save = async (patch: { reviewMaxRounds: number }) => {
     setReviewBusy(true)
     setReviewResult(null)
     try {
@@ -256,10 +254,8 @@ function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
         body: JSON.stringify(patch),
       })
       if (!response.ok) throw new Error(await responseError(response))
-      const body = (await response.json()) as { reviewEnabled: boolean; reviewMaxRounds: number }
-      setReviewEnabled(body.reviewEnabled)
-      // The toggle saves only reviewEnabled; keep an unsaved rounds edit in the field.
-      if (patch.reviewMaxRounds !== undefined) setReviewMaxRounds(body.reviewMaxRounds)
+      const body = (await response.json()) as { reviewMaxRounds: number }
+      setReviewMaxRounds(body.reviewMaxRounds)
       setReviewResult('Saved')
     } catch (err) {
       setReviewResult(err instanceof Error ? err.message : String(err))
@@ -272,20 +268,12 @@ function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
     <div className={card}>
       <h2 className="mb-1 text-sm text-fg-muted">Review</h2>
       <p className="mb-3 text-sm text-fg-faint">
-        Enable automated review for this repository. An enabled fleet worker with the Review role
-        supplies the reviewer. Changes apply to new tasks.
+        Maximum automated review rounds for this repository. Changes apply to new tasks.
       </p>
       {!loaded && reviewResult === null && <p className="text-sm text-fg-faint">Loading…</p>}
       {loaded && (
         <>
-          <Toggle
-            on={reviewEnabled}
-            label="Review tasks"
-            title="Enable automated review for this repository, disabled by default."
-            disabled={reviewBusy}
-            onClick={() => void save({ reviewEnabled: !reviewEnabled })}
-          />
-          <label htmlFor="review-max-rounds" className="mb-1 mt-3 block text-sm text-fg-muted">
+          <label htmlFor="review-max-rounds" className="mb-1 block text-sm text-fg-muted">
             Maximum review rounds
           </label>
           <input
@@ -301,7 +289,7 @@ function RepositoryReview({ repo }: { repo: Pick<Repo, 'key'> }) {
           <button
             type="button"
             disabled={reviewBusy || !Number.isInteger(reviewMaxRounds) || reviewMaxRounds < 1}
-            onClick={() => void save({ reviewEnabled, reviewMaxRounds })}
+            onClick={() => void save({ reviewMaxRounds })}
             className={`${secondary} mt-3`}
           >
             {reviewBusy ? 'Saving…' : 'Save'}

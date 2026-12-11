@@ -1,6 +1,6 @@
 import { resolve, sep } from 'node:path'
 import type { Notifier, RunServiceApi, Workspace, Workspaces } from '@amagi/core'
-import { BeadsTracker, errMsg, InteractionTimings, loadLiveRuns, RequestTimings } from '@amagi/core'
+import { BeadsTracker, errMsg, InteractionTimings, RequestTimings } from '@amagi/core'
 import type { NodeRegistry } from '@amagi/core/node-registry'
 import { hostAllowed } from './access.ts'
 import { createApp } from './app.ts'
@@ -306,7 +306,6 @@ export function serve({
     runnerRepo,
     runnerForRepo,
     syncRunners,
-    liveRuns: () => loadLiveRuns(),
     ...(workflowAutomation === undefined ? {} : { workflowAutomation }),
     nodes,
   })

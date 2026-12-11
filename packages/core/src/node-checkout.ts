@@ -33,6 +33,7 @@ const MAX_TREE_BYTES = 512 * 1024 * 1024
 const MAX_TREE_ENTRIES = 100_000
 const MAX_DEPTH = 64
 const MAX_REPO_BASES = 16
+const WIP_REF = 'refs/amagi/wip'
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const O_PATH = 0x200000
@@ -99,6 +100,16 @@ export function readWorkspaceFile(
   path: string,
   maxBytes: number,
 ): string | undefined {
+  const data = readWorkspaceBytes(root, path, maxBytes)
+  return data === undefined ? undefined : utf8.decode(data)
+}
+
+/** Reads a regular file without following links out of the workspace. */
+export function readWorkspaceBytes(
+  root: string,
+  path: string,
+  maxBytes: number,
+): Buffer | undefined {
   try {
     return withPath(root, path, false, (file) =>
       withRegular(file, (fd, info) => {
@@ -107,7 +118,7 @@ export function readWorkspaceFile(
         let offset = 0
         while (offset < data.length) {
           const bytes = readSync(fd, data, offset, data.length - offset, null)
-          if (bytes === 0) return utf8.decode(data.subarray(0, offset))
+          if (bytes === 0) return data.subarray(0, offset)
           offset += bytes
         }
         throw new Error('workspace file changed while reading')
@@ -525,6 +536,8 @@ export class NodeCheckout {
   readonly cwd: string
   private readonly gitDir: string
   private readonly snapshots = new Set<string>()
+  /** Last `refs/amagi/wip` commit the controller holds, the next snapshot bundle's boundary. */
+  private wipSent: string | null = null
 
   constructor(
     readonly directory: string,
@@ -716,6 +729,78 @@ export class NodeCheckout {
         (cwd, path) => readWorkspaceFile(cwd, path, 1024 * 1024),
       ),
     )
+  }
+
+  /**
+   * Commits the worktree to `refs/amagi/wip` and bundles what the controller has not acknowledged
+   * yet; null when nothing changed since then. Call `sent` once the controller stored the bundle.
+   */
+  wip(signal: AbortSignal): Promise<{ bundle: Uint8Array; sent: () => void } | null> {
+    return this.withSnapshot(signal, async (tree, git, staging) => {
+      const head = (await ok(git, ['rev-parse', 'HEAD'])).trim()
+      const prev = this.wipSent
+      if (
+        prev !== null &&
+        (await ok(git, ['rev-parse', `${prev}^{tree}`, `${prev}^1`])) === `${tree}\n${head}\n`
+      ) {
+        return null
+      }
+      const commit = (
+        await ok(git, [
+          'commit-tree',
+          tree,
+          '-p',
+          head,
+          ...(prev === null ? [] : ['-p', prev]),
+          '-m',
+          'amagi wip',
+        ])
+      ).trim()
+      await ok(git, ['update-ref', WIP_REF, commit])
+      const file = `${staging}.bundle`
+      try {
+        await ok(git, ['bundle', 'create', '-q', file, WIP_REF, `^${prev ?? this.base}`])
+        return {
+          bundle: new Uint8Array(readFileSync(file)),
+          sent: () => {
+            this.wipSent = commit
+          },
+        }
+      } finally {
+        rmSync(file, { force: true })
+      }
+    })
+  }
+
+  /** Applies a prepared checkout's snapshot bundle chain: HEAD and the worktree as last snapshotted. */
+  async restore(bundles: Uint8Array[], signal: AbortSignal): Promise<void> {
+    const git = gitAt(this.gitDir, signal)
+    const file = `${this.directory}/snapshot.bundle`
+    for (const bundle of bundles) {
+      writeFileSync(file, bundle, { mode: 0o600 })
+      try {
+        await ok(
+          git,
+          [
+            'fetch',
+            '--no-tags',
+            '--no-write-fetch-head',
+            '--no-recurse-submodules',
+            file,
+            `+${WIP_REF}:${WIP_REF}`,
+          ],
+          { local: true },
+        )
+      } finally {
+        rmSync(file, { force: true })
+      }
+    }
+    const [wip, head] = (await ok(git, ['rev-parse', WIP_REF, `${WIP_REF}^1`])).trim().split('\n')
+    if (wip === undefined || head === undefined) throw new Error('invalid snapshot bundle chain')
+    await ok(git, ['update-ref', 'HEAD', head])
+    await ok(git, ['read-tree', '--reset', '-u', wip], { cwd: this.cwd, workTree: this.cwd })
+    await ok(git, ['read-tree', head], { cwd: this.cwd, workTree: this.cwd })
+    this.wipSent = wip
   }
 
   checkpoint(message: string, signal: AbortSignal): Promise<string> {

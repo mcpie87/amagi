@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AsyncQueue } from './async-queue.ts'
@@ -15,7 +15,6 @@ import type {
 } from './drivers/types.ts'
 import type { AgentEvent } from './events.ts'
 import { exec, execOk } from './exec.ts'
-import { runStateDir } from './paths.ts'
 import { redoPr } from './redo-pr.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
@@ -205,40 +204,6 @@ describe('redoPr', () => {
 
     expect((await git(wt, ['rev-parse', 'HEAD'])).trim()).toBe(before)
     expect(updates).toHaveLength(0)
-  })
-
-  test('uploads the demo clips still on disk and keeps them in the rewritten description', async () => {
-    const previous = process.env.AMAGI_DEV_HOME
-    process.env.AMAGI_DEV_HOME = join(dir, 'home')
-    try {
-      const demoDir = join(runStateDir('en-1'), 'demo')
-      mkdirSync(demoDir, { recursive: true })
-      writeFileSync(join(demoDir, '01-client-delete.webm'), 'video')
-      store.append('en-1', {
-        type: 'demo.recorded',
-        clips: [{ name: '01-client-delete.webm', url: null }],
-      })
-      const uploaded: string[] = []
-      Object.assign(forge, {
-        uploadFile: async (_cwd: string, path: string) => {
-          uploaded.push(path)
-          return 'https://forge.invalid/uploads/clip.webm'
-        },
-      })
-
-      await redoPr(deps(new FakeHarness(FINAL)), 'en-1')
-
-      expect(uploaded).toEqual([join(demoDir, '01-client-delete.webm')])
-      expect(updates[0]?.body).toContain(
-        '![01-client-delete.webm](https://forge.invalid/uploads/clip.webm)',
-      )
-      expect(store.task('en-1')?.demo).toEqual([
-        { name: '01-client-delete.webm', url: 'https://forge.invalid/uploads/clip.webm' },
-      ])
-    } finally {
-      if (previous === undefined) delete process.env.AMAGI_DEV_HOME
-      else process.env.AMAGI_DEV_HOME = previous
-    }
   })
 
   test('leaves the branch and PR alone when the agent edits the worktree', async () => {

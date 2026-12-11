@@ -2,15 +2,19 @@ import { Database } from 'bun:sqlite'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
 import type { z } from 'zod'
+import type { EventBody } from './events.ts'
 import type { NodeReportedModels } from './models.ts'
 import {
   NODE_PROTOCOL_VERSION,
   type NodeLease,
   type NodePollResult,
   NodeProtocolError,
-  nodeAssignment,
+  type NodePublish,
+  type NodeTaskSpec,
+  type NodeTrackerCall,
+  type NodeUpload,
+  type NodeUploaded,
   type nodeCancelReason,
   nodeCompletion,
   nodeEnrollment,
@@ -18,21 +22,14 @@ import {
   nodeHello,
   nodeId,
   nodePoll,
+  nodePublish,
+  nodeQueuedTask,
   nodeToken,
+  nodeTrackerCall,
+  nodeUpload,
 } from './node-protocol.ts'
-import {
-  NODE_MAX_COMMAND_BYTES,
-  NODE_MAX_INLINE_BYTES,
-  NODE_MAX_PENDING_COMMANDS,
-  NODE_MAX_RESULT_BYTES,
-  type NodeJson,
-  type NodeObservation,
-  type WorkspaceCommand,
-  workspaceCommand,
-  workspaceCommandResult,
-} from './node-workspace-wire.ts'
 import { stateHome } from './paths.ts'
-import { MAX_WORKSPACE_DELTA_BYTES } from './task-workspace.ts'
+import type { WorkflowAgentStep, WorkflowIntervention } from './workflow.ts'
 
 export { type NodeLease, type NodePollResult, NodeProtocolError } from './node-protocol.ts'
 export type PollResult = NodePollResult
@@ -41,31 +38,52 @@ export const NODE_HEARTBEAT_TTL_MS = 60_000
 export const NODE_LEASE_TTL_MS = 60_000
 export const nodeRegistryPath = (): string => join(stateHome(), 'amagi', 'nodes.db')
 
-const holdsSeat = "state in ('offered', 'active', 'quarantined')"
-const cancellable = "state in ('offered', 'active')"
-const stopOrQuarantine = "case when state = 'offered' then 'stopped' else 'quarantined' end"
-const MAX_COMMAND_OBSERVATIONS = 32_768
-const MAX_COMMAND_OBSERVATION_BYTES = 64 * 1024 * 1024
-const EVENT_READ_LIMIT = 128
-const utf8 = new TextDecoder('utf-8', { fatal: true })
+const holdsSeat = "state in ('active', 'quarantined')"
 
 type Hello = z.infer<typeof nodeHello>
-type Assignment = z.infer<typeof nodeAssignment>
+type QueuedTask = z.infer<typeof nodeQueuedTask>
 type CancelReason = z.infer<typeof nodeCancelReason>
-type LeaseState = 'offered' | 'active' | 'quarantined' | 'stopped' | 'succeeded' | 'failed'
+type LeaseState = 'active' | 'quarantined' | 'stopped' | 'succeeded' | 'failed'
 type RepoCapabilities = Pick<Hello, 'repoBases' | 'repoSetup'>
 type CapabilityMetadata = RepoCapabilities & {
   health?: NonNullable<Hello['health']> & { reportedAt: number }
   models?: Hello['models']
 }
-type OfferConstraints = Pick<Assignment, 'workerKind' | 'setupDigest'>
+/** The controller side of a claimed lease: what the node fetches, reports and asks to publish. */
+export type NodeAttemptHost = {
+  spec(): NodeTaskSpec
+  events(events: EventBody[]): void
+  publish(request: NodePublish, signal: AbortSignal): Promise<{ number: number; url: string }>
+  upload(request: NodeUpload, signal: AbortSignal): Promise<NodeUploaded>
+  /** A stored file of the snapshot the lease resumes from; see `NodeTaskSpec.snapshot`. */
+  snapshot(name: string): Uint8Array
+  /** The node parked the lease; an answer recorded before the park must resume it. */
+  parked(): void
+  /** The run renewed its lease on `step`; returns the interventions to deliver to it. */
+  heartbeat(step: WorkflowAgentStep | null): WorkflowIntervention[]
+  /** Applies a tracker call of the run; the host decides which issues the run may touch. */
+  tracker(call: NodeTrackerCall, signal: AbortSignal): Promise<unknown>
+  /** The lease ended; `lost` unless the node reported its run finished. */
+  ended(lost: boolean): void
+}
+
+/** Hosts a claimed queued task of one repository, from the payload it was queued with. */
+export type QueueClaimant = (lease: NodeLease, payload: unknown) => NodeAttemptHost
+
+export type QueuedTaskStatus = {
+  taskId: string
+  queuedAt: number
+  payload: unknown
+  /** Why no node has taken the task yet. */
+  waiting: string
+}
+
+type OfferConstraints = Pick<QueuedTask, 'workerKind' | 'setupDigest'>
 
 export type NodeLeaseStatus = NodeLease & {
   state: LeaseState
   terminal: boolean
   cancelReason: CancelReason | null
-  eventCursor: number
-  result: NodeJson | undefined
 }
 
 export type NodeAssignmentSummary = {
@@ -75,7 +93,7 @@ export type NodeAssignmentSummary = {
   attempt: number
   workerId: string
   seat: string
-  state: 'offered' | 'active' | 'quarantined'
+  state: 'active' | 'quarantined'
 }
 
 export type NodeCapabilities = CapabilityMetadata & {
@@ -126,16 +144,7 @@ type LeaseRow = {
   cancel_reason: CancelReason | null
   expires_at: number
   event_cursor: number
-  result: string | null
-}
-
-type CommandRow = {
-  kind: WorkspaceCommand['kind']
-  delivered: 0 | 1
-  final_seq: number | null
-  observations: number
-  observed_bytes: number
-  chunk_bytes: number
+  epoch: number
 }
 
 function pinnedLease(lease: LeaseRow, expiresAt = lease.expires_at): NodeLease {
@@ -152,6 +161,7 @@ function pinnedLease(lease: LeaseRow, expiresAt = lease.expires_at): NodeLease {
     base: lease.base,
     workspaceId: lease.workspace_id,
     expiresAt,
+    epoch: lease.epoch,
   }
 }
 
@@ -183,19 +193,18 @@ function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
 
 class NodeSeats extends Map<string, string> {
   constructor(
-    private readonly remoteOwner: (key: string, now: number) => string | undefined,
-    private readonly now: () => number,
+    private readonly remoteOwner: (key: string) => string | undefined,
     private readonly checkLocalStart: (key: string) => void,
   ) {
     super()
   }
 
-  availableAt(key: string, now: number): boolean {
-    return !super.has(key) && this.remoteOwner(key, now) === undefined
+  available(key: string): boolean {
+    return !super.has(key) && this.remoteOwner(key) === undefined
   }
 
   override get(key: string): string | undefined {
-    return super.get(key) ?? this.remoteOwner(key, this.now())
+    return super.get(key) ?? this.remoteOwner(key)
   }
 
   override has(key: string): boolean {
@@ -211,6 +220,8 @@ class NodeSeats extends Map<string, string> {
 export class NodeRegistry {
   private readonly db: Database
   private readonly seatState: NodeSeats
+  private readonly claimants = new Map<string, QueueClaimant>()
+  private readonly hosts = new Map<string, NodeAttemptHost>()
   readonly seats: Pick<Map<string, string>, 'get' | 'has' | 'set' | 'delete'>
 
   constructor(
@@ -264,51 +275,30 @@ export class NodeRegistry {
           workspace_id text not null,
           constraints text not null default '{}',
           state text not null check (state in ('offered', 'active', 'quarantined', 'stopped', 'succeeded', 'failed')),
+          parked text check (parked in ('waiting', 'answered')),
+          epoch integer not null default 1,
           cancel_reason text,
           expires_at integer not null,
           event_cursor integer not null default 0,
           result text,
           unique (repo, task_id, attempt)
         );
+        create table if not exists node_queue (
+          repo text not null,
+          task_id text not null,
+          task text not null,
+          payload text not null,
+          queued_at integer not null,
+          primary key (repo, task_id)
+        );
         create unique index if not exists node_live_seat on node_leases(seat_key) where ${holdsSeat};
         create unique index if not exists node_live_task on node_leases(repo, task_id) where ${holdsSeat};
         create index if not exists node_live_leases on node_leases(node_id, state) where ${holdsSeat};
-        create index if not exists node_expiry on node_leases(expires_at) where ${cancellable};
-        create table if not exists node_attempt_events (
-          lease_id text not null references node_leases(id),
-          seq integer not null,
-          event text not null,
-          primary key (lease_id, seq)
-        );
-        create index if not exists node_attempt_chunks
-          on node_attempt_events (lease_id, json_extract(event, '$.commandId'), seq)
-          where json_extract(event, '$.kind') = 'command.chunk';
-        create table if not exists node_commands (
-          id text primary key not null,
-          lease_id text not null references node_leases(id),
-          kind text not null,
-          command text,
-          wire_bytes integer not null,
-          attachment_bytes integer not null,
-          delivered integer not null default 0,
-          final_seq integer,
-          observations integer not null default 0,
-          observed_bytes integer not null default 0,
-          chunk_bytes integer not null default 0
-        );
-        create index if not exists node_commands_lease on node_commands(lease_id);
-        create table if not exists node_interactions (
-          agent_id text not null references node_commands(id) on delete cascade,
-          request_id text not null,
-          request text not null,
-          answered integer not null default 0,
-          primary key (agent_id, request_id)
-        );
-        create trigger if not exists retire_node_commands after update of state on node_leases
-          when new.state not in ('offered', 'active')
-          begin
-            delete from node_commands where lease_id = new.id;
-          end;
+        create index if not exists node_expiry on node_leases(expires_at) where state = 'active';
+        drop trigger if exists retire_node_commands;
+        drop table if exists node_interactions;
+        drop table if exists node_commands;
+        drop table if exists node_attempt_events;
       `)
           for (const [table, column] of [
             ['nodes', 'capabilities'],
@@ -332,25 +322,42 @@ export class NodeRegistry {
           if (!columns.some(({ name }) => name === 'protocol_version')) {
             this.db.exec('alter table nodes add column protocol_version integer not null default 0')
           }
+          const leaseColumns = this.db
+            .query<{ name: string }, []>('pragma table_info(node_leases)')
+            .all()
+          const queueColumns = this.db
+            .query<{ name: string }, []>('pragma table_info(node_queue)')
+            .all()
+          if (!queueColumns.some(({ name }) => name === 'epoch')) {
+            this.db.exec('alter table node_queue add column epoch integer not null default 0')
+          }
+          if (!leaseColumns.some(({ name }) => name === 'epoch')) {
+            this.db.exec(`
+              alter table node_leases add column parked text check (parked in ('waiting', 'answered'));
+              alter table node_leases add column epoch integer not null default 1;
+            `)
+          }
+          // Offers pinned to a node before the task queue were never delivered.
+          this.db.exec(
+            "update node_leases set state = 'stopped', cancel_reason = 'cancelled' where state = 'offered'",
+          )
         })
         .immediate()
     } catch (error) {
       this.db.close()
       throw error
     }
-    const remoteSeat = this.db.query<{ node_id: string }, [string, number]>(`
+    const remoteSeat = this.db.query<{ node_id: string }, [string]>(`
       select node_id from node_leases where seat_key = ? and ${holdsSeat}
-        and (state != 'offered' or expires_at > ?)
     `)
     this.seatState = new NodeSeats(
-      (key, now) => {
-        const row = remoteSeat.get(key, now)
+      (key) => {
+        const row = remoteSeat.get(key)
         return row === null ? undefined : `node:${row.node_id}`
       },
-      this.now,
       (key) =>
-        this.update((now) => {
-          if (remoteSeat.get(key, now) !== null) throw new NodeProtocolError(409, 'seat is busy')
+        this.update(() => {
+          if (remoteSeat.get(key) !== null) throw new NodeProtocolError(409, 'seat is busy')
         }),
     )
     this.seats = this.seatState
@@ -398,8 +405,8 @@ export class NodeRegistry {
       if (changes === 0) return false
       this.db
         .query(`
-        update node_leases set state = ${stopOrQuarantine}, cancel_reason = 'revoked'
-        where node_id = ? and ${cancellable}
+        update node_leases set state = 'quarantined', cancel_reason = 'revoked'
+        where node_id = ? and state = 'active'
       `)
         .run(id)
       return true
@@ -423,16 +430,6 @@ export class NodeRegistry {
       ) {
         throw new NodeProtocolError(409, 'Execution node still has active or quarantined leases')
       }
-      this.db
-        .query(
-          'delete from node_attempt_events where lease_id in (select id from node_leases where node_id = ?)',
-        )
-        .run(id)
-      this.db
-        .query(
-          'delete from node_commands where lease_id in (select id from node_leases where node_id = ?)',
-        )
-        .run(id)
       this.db.query('delete from node_leases where node_id = ?').run(id)
       this.db.query('delete from nodes where id = ?').run(id)
       return true
@@ -473,8 +470,8 @@ export class NodeRegistry {
         )
       this.db
         .query(`
-        update node_leases set state = ${stopOrQuarantine}, cancel_reason = 'permissions-changed'
-        where node_id = ? and ${cancellable} and (
+        update node_leases set state = 'quarantined', cancel_reason = 'permissions-changed'
+        where node_id = ? and state = 'active' and (
           repo not in (select value from json_each(?))
           or worker_id not in (select value from json_each(?))
         )
@@ -488,8 +485,8 @@ export class NodeRegistry {
     return this.update(() => {
       const { changes } = this.db
         .query(`
-        update node_leases set state = ${stopOrQuarantine}, cancel_reason = 'cancelled'
-        where id = ? and ${cancellable}
+        update node_leases set state = 'quarantined', cancel_reason = 'cancelled'
+        where id = ? and state = 'active'
       `)
         .run(leaseId)
       return changes !== 0
@@ -499,8 +496,8 @@ export class NodeRegistry {
   fenceOrphanedLeases(): void {
     this.update(() => {
       this.db.exec(`
-        update node_leases set state = ${stopOrQuarantine}, cancel_reason = 'cancelled'
-          where ${cancellable};
+        update node_leases set state = 'quarantined', cancel_reason = 'cancelled'
+          where state = 'active';
         update nodes set presence_until = 0 where presence_until != 0;
       `)
     })
@@ -601,14 +598,6 @@ export class NodeRegistry {
           now,
           id,
         )
-      if (draining) {
-        this.db
-          .query(`
-          update node_leases set state = 'stopped', cancel_reason = 'cancelled'
-          where node_id = ? and state = 'offered'
-        `)
-          .run(id)
-      }
       return {
         version: NODE_PROTOCOL_VERSION,
         repos,
@@ -621,69 +610,159 @@ export class NodeRegistry {
     })
   }
 
-  queue(input: Assignment): NodeLease {
-    const { slotKeys, ...pin } = parse(nodeAssignment, input)
-    return this.update((now) => {
-      const node = this.node(pin.nodeId)
+  /**
+   * Sets who hosts the claimed queued tasks of `repo` until the returned function unsets it.
+   * Nodes are offered a repository's tasks only while it has a claimant; the claimant runs once
+   * per claim, after it commits, inside the claiming node's poll.
+   */
+  claimQueued(repo: string, claimant: QueueClaimant): () => void {
+    this.claimants.set(repo, claimant)
+    return () => {
+      if (this.claimants.get(repo) === claimant) this.claimants.delete(repo)
+    }
+  }
+
+  /** Holds a task, persisted with its JSON `payload`, until a polling node qualified for it claims it. */
+  enqueue(input: QueuedTask, payload: unknown): void {
+    const task = parse(nodeQueuedTask, input)
+    this.update((now) => {
       if (
-        node.revoked ||
-        !(JSON.parse(node.allowed_repos) as string[]).includes(pin.repo) ||
-        !(JSON.parse(node.allowed_workers) as string[]).includes(pin.workerId)
-      ) {
-        throw new NodeProtocolError(403, 'node is not allowed to run this assignment')
-      }
-      if (
-        node.draining ||
-        node.protocol_version !== NODE_PROTOCOL_VERSION ||
-        node.presence_until <= now ||
-        !this.advertises(node, pin)
-      ) {
-        throw new NodeProtocolError(409, 'node is not ready for this assignment')
-      }
-      if (
+        this.db
+          .query('select 1 from node_queue where repo = ? and task_id = ?')
+          .get(task.repo, task.taskId) ||
         this.db
           .query(`select 1 from node_leases where repo = ? and task_id = ?
         and (attempt = ? or ${holdsSeat}) limit 1`)
-          .get(pin.repo, pin.taskId, pin.attempt)
+          .get(task.repo, task.taskId, task.attempt)
       ) {
-        throw new NodeProtocolError(409, 'task already has a lease for this or a live attempt')
+        throw new NodeProtocolError(409, 'task is queued or has a lease for this or a live attempt')
       }
-      if (this.occupancy(pin.nodeId, true) >= node.slots) {
-        throw new NodeProtocolError(409, 'node slots are busy')
-      }
-      const leaseId = randomBytes(32).toString('base64url')
-      const baseSeat = slotKeys?.[0] ?? pin.seat
-      const seatKey = this.seatState.availableAt(baseSeat, now)
-        ? baseSeat
-        : `${baseSeat}-${pin.nodeId}-${leaseId.slice(0, 6)}`
-      const expiresAt = now + NODE_LEASE_TTL_MS
       this.db
-        .query(`
-        insert into node_leases (id, node_id, repo, task_id, attempt, worker_id,
-          seat, seat_key, base, workspace_id, constraints, state, expires_at)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offered', ?)
-      `)
-        .run(
-          leaseId,
-          pin.nodeId,
-          pin.repo,
-          pin.taskId,
-          pin.attempt,
-          pin.workerId,
-          pin.seat,
-          seatKey,
-          pin.base,
-          pin.workspaceId,
-          JSON.stringify({ workerKind: pin.workerKind, setupDigest: pin.setupDigest }),
-          expiresAt,
+        .query(
+          'insert into node_queue (repo, task_id, task, payload, queued_at) values (?, ?, ?, ?, ?)',
         )
-      return { ...pin, leaseId, seatKey, expiresAt }
+        .run(task.repo, task.taskId, JSON.stringify(task), JSON.stringify(payload ?? null), now)
     })
   }
 
-  poll(id: string, input: z.infer<typeof nodePoll>): PollResult {
-    const { leaseId } = parse(nodePoll, input)
+  /**
+   * Queues a lost lease's task again for any qualified node, under the next epoch. Deleting the
+   * lease answers its node with 404, so the lost node stops and cannot write to the new attempt.
+   */
+  requeue(leaseId: string, profiles: QueuedTask['profiles'], payload: unknown): void {
+    parse(nodeToken, leaseId)
+    this.update((now) => {
+      const row = this.lease(leaseId)
+      // A reconnected lost node acknowledges its stop before expiry ends the run, leaving the
+      // lease stopped rather than quarantined; both are the same lost attempt to requeue.
+      if (
+        row?.state !== 'quarantined' &&
+        !(row?.state === 'stopped' && row.cancel_reason === 'expired')
+      )
+        throw new NodeProtocolError(409, 'lease is not lost')
+      const {
+        leaseId: _,
+        nodeId: __,
+        seatKey: ___,
+        expiresAt: ____,
+        epoch,
+        ...pin
+      } = pinnedLease(row)
+      const task = parse(nodeQueuedTask, {
+        ...pin,
+        profiles,
+        workspaceId: randomBytes(16).toString('hex'),
+      })
+      // shortcut: this frees the seat while the lost node may still be running in it, hold it until the node reports back if seats get oversubscribed.
+      this.db.query('delete from node_leases where id = ?').run(leaseId)
+      this.db
+        .query(
+          'insert into node_queue (repo, task_id, task, payload, queued_at, epoch) values (?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          task.repo,
+          task.taskId,
+          JSON.stringify(task),
+          JSON.stringify(payload ?? null),
+          now,
+          epoch + 1,
+        )
+    })
+  }
+
+  /** Removes a task no node has claimed yet. False once a node claimed it. */
+  dequeue(repo: string, taskId: string): boolean {
+    return this.update(
+      () =>
+        this.db.query('delete from node_queue where repo = ? and task_id = ?').run(repo, taskId)
+          .changes !== 0,
+    )
+  }
+
+  /** The repository's unclaimed tasks, oldest first, with why each is still waiting. */
+  queuedTasks(repo: string): QueuedTaskStatus[] {
     return this.update((now) => {
+      const nodes = this.db
+        .query<NodeRow, []>('select * from nodes order by id')
+        .all()
+        .filter((node) => nodeCapabilities(node, now).online && !node.draining)
+      return this.db
+        .query<{ task: string; payload: string; queued_at: number }, [string]>(
+          'select task, payload, queued_at from node_queue where repo = ? order by rowid',
+        )
+        .all(repo)
+        .map((row) => {
+          const task = JSON.parse(row.task) as QueuedTask
+          const reasons = nodes.map((node) => [node, this.unqualified(node, task)] as const)
+          const free = reasons.some(
+            ([node, reason]) => reason === null && this.occupancy(node.id) < node.slots,
+          )
+          const waiting =
+            nodes.length === 0
+              ? 'No execution node is online'
+              : reasons.every(([, reason]) => reason !== null)
+                ? `No online execution node is qualified: ${reasons.map(([node, reason]) => `${node.id} ${reason}`).join('; ')}`
+                : free
+                  ? 'Waiting for a qualified node to poll'
+                  : 'Waiting for a free slot on a qualified node'
+          return {
+            taskId: task.taskId,
+            queuedAt: row.queued_at,
+            payload: JSON.parse(row.payload) as unknown,
+            waiting,
+          }
+        })
+    })
+  }
+
+  /** Parks an active lease on a human: it frees its slot, and its node keeps renewing it until answered. */
+  park(leaseId: string): boolean {
+    parse(nodeToken, leaseId)
+    return this.update(
+      () =>
+        this.db
+          .query("update node_leases set parked = 'waiting' where id = ? and state = 'active'")
+          .run(leaseId).changes !== 0,
+    )
+  }
+
+  /** Marks a parked lease answered, so its node resumes it before claiming queued tasks. */
+  answerParked(leaseId: string): boolean {
+    parse(nodeToken, leaseId)
+    return this.update(
+      () =>
+        this.db
+          .query(
+            "update node_leases set parked = 'answered' where id = ? and state = 'active' and parked = 'waiting'",
+          )
+          .run(leaseId).changes !== 0,
+    )
+  }
+
+  poll(id: string, input: z.infer<typeof nodePoll>): PollResult {
+    const { leaseId, step } = parse(nodePoll, input)
+    let claimed: (() => void) | undefined
+    const result = this.update((now): PollResult => {
       const node = this.node(id)
       const lease =
         leaseId === undefined
@@ -694,7 +773,6 @@ export class NodeRegistry {
               .get(id)
           : this.ownedLease(id, leaseId)
       if (lease !== null && lease.state !== 'active') {
-        if (lease.state === 'offered') throw new NodeProtocolError(409, 'lease was not issued')
         return { kind: 'cancel', leaseId: lease.id, reason: lease.cancel_reason ?? 'finished' }
       }
       if (node.revoked) return { kind: 'idle', reason: 'revoked' }
@@ -707,157 +785,87 @@ export class NodeRegistry {
       const expiresAt = now + NODE_LEASE_TTL_MS
       if (lease !== null) {
         this.db.query('update node_leases set expires_at = ? where id = ?').run(expiresAt, lease.id)
-        const commands = this.db
-          .query<{ id: string; command: string }, [string]>(`
-          select id, command from node_commands where lease_id = ? and final_seq is null order by rowid
-        `)
-          .all(lease.id)
-        this.db
-          .query(`
-          update node_commands set delivered = 1 where lease_id = ? and delivered = 0
-        `)
-          .run(lease.id)
-        return {
-          kind: 'heartbeat',
-          leaseId: lease.id,
-          expiresAt,
-          commands: commands.map(({ id, command }) => ({
-            id,
-            command: JSON.parse(command) as WorkspaceCommand,
-          })),
-        }
+        return { kind: 'heartbeat', leaseId: lease.id, expiresAt }
       }
       if (node.draining) return { kind: 'idle', reason: 'draining' }
-      if (this.occupancy(id, false) >= node.slots) return { kind: 'idle', reason: 'ready' }
-      const offers = this.db
+      if (this.occupancy(id) >= node.slots) return { kind: 'idle', reason: 'ready' }
+      const answered = this.db
         .query<LeaseRow, [string]>(`
-        select * from node_leases where node_id = ? and state = 'offered' order by rowid
+        select * from node_leases where node_id = ? and state = 'active' and parked = 'answered'
+        order by rowid limit 1
       `)
-        .all(id)
-      for (const offer of offers) {
-        const pin = pinnedLease(offer, expiresAt)
-        if (!this.advertises(node, pin)) {
-          this.db
-            .query(
-              "update node_leases set state = 'stopped', cancel_reason = 'cancelled' where id = ?",
-            )
-            .run(offer.id)
-          continue
-        }
-        // Commit the active state before sending the offer. A lost response cannot be replayed as a run.
+        .get(id)
+      if (answered !== null) {
         this.db
-          .query("update node_leases set state = 'active', expires_at = ? where id = ?")
-          .run(expiresAt, offer.id)
-        return { kind: 'run', lease: pin }
+          .query('update node_leases set parked = null, expires_at = ? where id = ?')
+          .run(expiresAt, answered.id)
+        return { kind: 'run', lease: pinnedLease(answered, expiresAt) }
+      }
+      for (const row of this.db
+        .query<{ task: string; payload: string; epoch: number }, []>(
+          'select task, payload, epoch from node_queue order by rowid',
+        )
+        .all()) {
+        const task = JSON.parse(row.task) as QueuedTask
+        const claimant = this.claimants.get(task.repo)
+        if (claimant === undefined || this.unqualified(node, task) !== null) continue
+        const leaseId = randomBytes(32).toString('base64url')
+        const seatKey = this.seatState.available(task.seat)
+          ? task.seat
+          : `${task.seat}-${id}-${leaseId.slice(0, 6)}`
+        const epoch = Math.max(
+          row.epoch,
+          this.db
+            .query<{ epoch: number }, [string, string]>(
+              'select coalesce(max(epoch), 0) + 1 as epoch from node_leases where repo = ? and task_id = ?',
+            )
+            .get(task.repo, task.taskId)?.epoch ?? 1,
+        )
+        // Commit the active state before sending the lease. A lost response cannot be replayed as a run.
+        this.db
+          .query(`
+          insert into node_leases (id, node_id, repo, task_id, attempt, worker_id,
+            seat, seat_key, base, workspace_id, constraints, state, expires_at, epoch)
+          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        `)
+          .run(
+            leaseId,
+            id,
+            task.repo,
+            task.taskId,
+            task.attempt,
+            task.workerId,
+            task.seat,
+            seatKey,
+            task.base,
+            task.workspaceId,
+            JSON.stringify({ workerKind: task.workerKind, setupDigest: task.setupDigest }),
+            expiresAt,
+            epoch,
+          )
+        this.db
+          .query('delete from node_queue where repo = ? and task_id = ?')
+          .run(task.repo, task.taskId)
+        const { profiles: _, ...pin } = task
+        const lease = { ...pin, nodeId: id, leaseId, seatKey, expiresAt, epoch }
+        claimed = () => {
+          try {
+            this.hosts.set(leaseId, claimant(lease, JSON.parse(row.payload)))
+          } catch (error) {
+            this.cancel(leaseId)
+            throw error
+          }
+        }
+        return { kind: 'run', lease }
       }
       return { kind: 'idle', reason: 'ready' }
     })
-  }
-
-  sendCommand(leaseId: string, input: WorkspaceCommand): string {
-    parse(nodeToken, leaseId)
-    const command = parse(workspaceCommand, input)
-    const encoded = JSON.stringify(command)
-    const wireBytes = Buffer.byteLength(encoded) + 128
-    let attachmentBytes = 0
-    if (command.kind === 'attach') {
-      for (const { content } of command.entries) {
-        if (content !== null) attachmentBytes += Buffer.byteLength(content, 'base64')
-      }
+    claimed?.()
+    if (result.kind === 'heartbeat') {
+      const interventions = this.hosts.get(result.leaseId)?.heartbeat(step ?? null) ?? []
+      if (interventions.length > 0) return { ...result, interventions }
     }
-    return this.update(() => {
-      const lease = this.lease(leaseId)
-      if (lease === null) throw new NodeProtocolError(404, 'unknown lease')
-      if (lease.state !== 'offered' && lease.state !== 'active') {
-        throw new NodeProtocolError(409, 'lease cannot accept commands')
-      }
-      if (command.kind === 'prepare') {
-        const { setupDigest } = JSON.parse(lease.constraints) as OfferConstraints
-        const digest =
-          command.setupCommand === null
-            ? null
-            : createHash('sha256').update(command.setupCommand).digest('hex')
-        if (setupDigest !== undefined && setupDigest !== digest) {
-          throw new NodeProtocolError(409, 'setup command differs from the lease pin')
-        }
-      }
-      if (
-        command.kind === 'agent.kill' &&
-        !this.db
-          .query(`
-        select 1 from node_commands where id = ? and lease_id = ? and kind = 'agent'
-      `)
-          .get(command.commandId, leaseId)
-      ) {
-        throw new NodeProtocolError(409, 'agent command does not belong to this lease')
-      }
-      if (command.kind === 'task.respond') {
-        const row = this.db
-          .query<{ request: string }, [string, string, string]>(`
-          select i.request from node_interactions i join node_commands a on a.id = i.agent_id
-          where a.lease_id = ? and a.id = ? and a.final_seq is null
-            and i.request_id = ? and i.answered = 0
-        `)
-          .get(leaseId, command.commandId, command.requestId)
-        if (row === null) throw new NodeProtocolError(409, 'node request is no longer pending')
-        const request = JSON.parse(row.request) as
-          | { kind: 'task.question' }
-          | { kind: 'task.git'; verb: string; message?: string }
-        const response = command.response
-        if (
-          request.kind === 'task.question'
-            ? response.kind !== 'answer'
-            : response.kind !== 'git' ||
-              response.verb !== request.verb ||
-              response.message !== request.message
-        ) {
-          throw new NodeProtocolError(409, 'response differs from the node request')
-        }
-      }
-      const queued = this.db
-        .query<
-          {
-            total: number
-            pending: number
-            wire: number
-            attachments: number
-            releasing: number
-          },
-          [string]
-        >(`
-        select count(*) as total, count(*) filter (where final_seq is null) as pending,
-          coalesce(sum(wire_bytes) filter (where final_seq is null), 0) as wire,
-          coalesce(sum(attachment_bytes), 0) as attachments,
-          count(*) filter (where kind = 'release') as releasing
-        from node_commands where lease_id = ?
-      `)
-        .get(leaseId)
-      if (
-        queued === null ||
-        queued.total >= 4096 ||
-        queued.pending >= NODE_MAX_PENDING_COMMANDS ||
-        queued.wire + wireBytes > NODE_MAX_COMMAND_BYTES ||
-        queued.attachments + attachmentBytes > MAX_WORKSPACE_DELTA_BYTES
-      ) {
-        throw new NodeProtocolError(409, 'lease command queue limit exceeded')
-      }
-      if (queued.releasing && command.kind !== 'agent.kill') {
-        throw new NodeProtocolError(409, 'lease is releasing')
-      }
-      const id = randomBytes(32).toString('base64url')
-      this.db
-        .query(`
-        insert into node_commands (id, lease_id, kind, command, wire_bytes, attachment_bytes)
-        values (?, ?, ?, ?, ?, ?)
-      `)
-        .run(id, leaseId, command.kind, encoded, wireBytes, attachmentBytes)
-      if (command.kind === 'task.respond') {
-        this.db
-          .query('update node_interactions set answered = 1 where agent_id = ? and request_id = ?')
-          .run(command.commandId, command.requestId)
-      }
-      return id
-    })
+    return result
   }
 
   readLease(leaseId: string): NodeLeaseStatus | undefined {
@@ -871,224 +879,146 @@ export class NodeRegistry {
         terminal:
           lease.state === 'stopped' || lease.state === 'succeeded' || lease.state === 'failed',
         cancelReason: lease.cancel_reason,
-        eventCursor: lease.event_cursor,
-        result: lease.result === null ? undefined : (JSON.parse(lease.result) as NodeJson),
       }
     })
   }
 
-  readEvents(leaseId: string, after: number): { seq: number; event: NodeObservation }[] {
-    parse(nodeToken, leaseId)
-    if (!Number.isSafeInteger(after) || after < 0) {
-      throw new NodeProtocolError(400, 'invalid node event cursor')
-    }
-    return this.db
-      .query<{ seq: number; event: string }, [string, number, number]>(`
-      select seq, event from node_attempt_events where lease_id = ? and seq > ?
-      order by seq limit ?
-    `)
-      .all(leaseId, after, EVENT_READ_LIMIT)
-      .map(({ seq, event }) => ({ seq, event: JSON.parse(event) as NodeObservation }))
+  /** The task spec for an active lease of this node. */
+  spec(id: string, leaseId: string): NodeTaskSpec {
+    this.activeLease(id, leaseId)
+    return this.host(leaseId).spec()
   }
 
+  /** Parks an active lease of this node; see `park`. */
+  parkOwned(id: string, leaseId: string): { parked: boolean } {
+    this.activeLease(id, leaseId)
+    const parked = this.park(leaseId)
+    if (parked) this.hosts.get(leaseId)?.parked()
+    return { parked }
+  }
+
+  async publish(
+    id: string,
+    input: NodePublish,
+    signal: AbortSignal,
+  ): Promise<{ number: number; url: string }> {
+    const request = parse(nodePublish, input)
+    this.assertCurrentEpoch(this.activeLease(id, request.leaseId))
+    return this.host(request.leaseId).publish(request, signal)
+  }
+
+  async upload(id: string, input: unknown, signal: AbortSignal): Promise<NodeUploaded> {
+    const request = parse(nodeUpload, input)
+    this.assertCurrentEpoch(this.activeLease(id, request.leaseId))
+    return this.host(request.leaseId).upload(request, signal)
+  }
+
+  /** A file of the snapshot an active lease of this node resumes from. */
+  snapshot(id: string, leaseId: string, name: string): Uint8Array {
+    this.assertCurrentEpoch(this.activeLease(id, leaseId))
+    return this.host(leaseId).snapshot(name)
+  }
+
+  /** Rejects a lease whose epoch a newer lease or the requeue behind it has superseded. */
+  private assertCurrentEpoch(lease: NodeLease): void {
+    const newest = Math.max(
+      this.db
+        .query<{ epoch: number }, [string, string]>(
+          'select coalesce(max(epoch), 0) as epoch from node_leases where repo = ? and task_id = ?',
+        )
+        .get(lease.repo, lease.taskId)?.epoch ?? 0,
+      this.db
+        .query<{ epoch: number }, [string, string]>(
+          'select epoch from node_queue where repo = ? and task_id = ?',
+        )
+        .get(lease.repo, lease.taskId)?.epoch ?? 0,
+    )
+    if (lease.epoch < newest) throw new NodeProtocolError(409, 'stale lease epoch')
+  }
+
+  async tracker(
+    id: string,
+    input: unknown,
+    signal = new AbortController().signal,
+  ): Promise<unknown> {
+    const { leaseId, call } = parse(nodeTrackerCall, input)
+    this.activeLease(id, leaseId)
+    return { result: (await this.host(leaseId).tracker(call, signal)) ?? null }
+  }
+
+  /**
+   * Accepts the next events of a lease in sequence. A replayed batch is acknowledged
+   * again without reaching the host, so a lost acknowledgement cannot duplicate events.
+   */
   appendEvents(id: string, input: z.infer<typeof nodeEvents>): { acknowledged: number } {
     const { leaseId, events } = parse(nodeEvents, input)
-    return this.update(() =>
-      this.db.transaction(() => {
-        const lease = this.ownedLease(id, leaseId)
-        if (lease.state !== 'active' && lease.state !== 'succeeded' && lease.state !== 'failed') {
-          throw new NodeProtocolError(409, 'lease cannot accept events')
-        }
-        const observed = this.db.query<{ event: string }, [string, number]>(`
-          select event from node_attempt_events where lease_id = ? and seq = ?
-        `)
-        const insert = this.db.query(
-          'insert into node_attempt_events (lease_id, seq, event) values (?, ?, ?)',
-        )
-        let cursor = lease.event_cursor
-        let previous: number | undefined
-        let released = false
-        for (const { seq, event } of events) {
-          if (previous !== undefined && seq !== previous + 1) {
-            throw new NodeProtocolError(409, 'events are not consecutive')
-          }
-          previous = seq
-          const encoded = JSON.stringify(event)
-          if (seq <= lease.event_cursor) {
-            const saved = observed.get(leaseId, seq)
-            if (
-              saved === null ||
-              (saved.event !== encoded &&
-                !isDeepStrictEqual(JSON.parse(saved.event), JSON.parse(encoded)))
-            ) {
-              throw new NodeProtocolError(409, 'event differs from the accepted sequence')
-            }
-            continue
-          }
-          if (released || lease.state !== 'active' || seq !== cursor + 1) {
-            throw new NodeProtocolError(409, 'event does not follow the accepted sequence')
-          }
-          released = this.recordCommandEvent(lease, seq, event, Buffer.byteLength(encoded))
-          insert.run(leaseId, seq, encoded)
-          cursor = seq
-        }
-        if (cursor !== lease.event_cursor) {
-          this.db.query('update node_leases set event_cursor = ? where id = ?').run(cursor, leaseId)
-        }
-        if (released) {
-          this.db
-            .query("update node_leases set state = 'succeeded', result = 'null' where id = ?")
-            .run(leaseId)
-        }
-        return { acknowledged: cursor }
-      })(),
-    )
-  }
-
-  private recordCommandEvent(
-    lease: LeaseRow,
-    seq: number,
-    event: NodeObservation,
-    bytes: number,
-  ): boolean {
-    const command = this.db
-      .query<CommandRow, [string, string]>(`
-      select kind, delivered, final_seq, observations, observed_bytes, chunk_bytes
-      from node_commands where lease_id = ? and id = ?
-    `)
-      .get(lease.id, event.commandId)
-    if (command === null || !command.delivered || command.final_seq !== null) {
-      throw new NodeProtocolError(409, 'command is not pending on this lease')
-    }
-    const terminal = event.kind === 'command.done' || event.kind === 'command.failed'
-    let chunkBytes = command.chunk_bytes
-    if (event.kind === 'command.event') {
-      const matches =
-        'kind' in event.value
-          ? command.kind === 'agent'
-          : command.kind === 'check' || command.kind === 'prepare'
-      if (!matches || chunkBytes !== 0) {
-        throw new NodeProtocolError(409, 'observation does not match the command')
+    const fresh: EventBody[] = []
+    const result = this.update(() => {
+      const lease = this.ownedLease(id, leaseId)
+      // A cancelled lease still reports how its run unwound until the node acknowledges the stop.
+      if (lease.state !== 'active' && lease.state !== 'quarantined') {
+        throw new NodeProtocolError(409, 'lease cannot accept events')
       }
-      if (
-        'kind' in event.value &&
-        (event.value.kind === 'task.question' || event.value.kind === 'task.git')
-      ) {
-        const result = this.db
-          .query(
-            'insert or ignore into node_interactions (agent_id,request_id,request) values (?,?,?)',
-          )
-          .run(event.commandId, event.value.requestId, JSON.stringify(event.value))
-        if (result.changes === 0)
-          throw new NodeProtocolError(409, 'node request was already registered')
+      this.assertCurrentEpoch(pinnedLease(lease))
+      let cursor = lease.event_cursor
+      for (const { seq, event } of events) {
+        if (seq <= lease.event_cursor) continue
+        if (seq !== cursor + 1) throw new NodeProtocolError(409, 'events are not consecutive')
+        fresh.push(event)
+        cursor = seq
       }
-    } else if (event.kind === 'command.chunk') {
-      chunkBytes += Buffer.byteLength(event.data, 'base64')
-      if (
-        !['attachments', 'status', 'check', 'review', 'replies.read', 'agent', 'delta'].includes(
-          command.kind,
-        )
-      ) {
-        throw new NodeProtocolError(409, 'command does not support a chunked result')
-      }
-    } else if (event.kind === 'command.done') {
-      if (chunkBytes !== 0 && (event.value !== undefined || chunkBytes <= NODE_MAX_INLINE_BYTES)) {
-        throw new NodeProtocolError(409, 'invalid chunked command completion')
-      }
-      const value =
-        chunkBytes === 0 ? event.value : this.commandResult(lease.id, event.commandId, chunkBytes)
-      const descriptor =
-        command.kind === 'delta'
-          ? {
-              kind: 'delta' as const,
-              maxBytes:
-                this.db
-                  .query<{ maxBytes: number }, [string]>(
-                    "select json_extract(command, '$.maxBytes') as maxBytes from node_commands where id = ?",
-                  )
-                  .get(event.commandId)?.maxBytes ?? 0,
-            }
-          : { kind: command.kind }
-      if (!workspaceCommandResult(descriptor, value, lease.base)) {
-        throw new NodeProtocolError(409, 'result does not match the command')
-      }
-    }
-    // Keep room for a final failure report after the stream hits its budget.
-    if (
-      !terminal &&
-      (command.observations >= MAX_COMMAND_OBSERVATIONS ||
-        command.observed_bytes + bytes > MAX_COMMAND_OBSERVATION_BYTES ||
-        chunkBytes > NODE_MAX_RESULT_BYTES)
-    ) {
-      throw new NodeProtocolError(409, 'command observation limit exceeded')
-    }
-    this.db
-      .query(`
-      update node_commands set observations = observations + 1, observed_bytes = observed_bytes + ?,
-        chunk_bytes = ?, final_seq = ?, command = case when ? then null else command end
-      where id = ?
-    `)
-      .run(bytes, chunkBytes, terminal ? seq : null, Number(terminal), event.commandId)
-    return event.kind === 'command.done' && command.kind === 'release'
-  }
-
-  private commandResult(leaseId: string, commandId: string, bytes: number): unknown {
-    const body = Buffer.allocUnsafe(bytes)
-    let written = 0
-    for (const { data } of this.db
-      .query<{ data: string }, [string, string]>(`
-      select json_extract(event, '$.data') as data from node_attempt_events
-      where lease_id = ? and json_extract(event, '$.commandId') = ?
-        and json_extract(event, '$.kind') = 'command.chunk' order by seq
-    `)
-      .iterate(leaseId, commandId)) {
-      written += body.write(data, written, bytes - written, 'base64')
-    }
-    try {
-      if (written === bytes) return JSON.parse(utf8.decode(body)) as unknown
-    } catch (error) {
-      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error
-    }
-    throw new NodeProtocolError(409, 'invalid chunked command result')
+      this.db.query('update node_leases set event_cursor = ? where id = ?').run(cursor, leaseId)
+      return { acknowledged: cursor }
+    })
+    if (fresh.length > 0) this.hosts.get(leaseId)?.events(fresh)
+    return result
   }
 
   complete(id: string, input: z.infer<typeof nodeCompletion>): { status: typeof input.status } {
     const completion = parse(nodeCompletion, input)
-    return this.update(() => {
-      const node = this.node(id)
+    const result = this.update(() => {
       const lease = this.ownedLease(id, completion.leaseId)
       if (completion.status === 'stopped') {
         if (lease.state === 'quarantined') {
           this.db.query("update node_leases set state = 'stopped' where id = ?").run(lease.id)
-        } else if (lease.state === 'offered' || lease.state === 'active') {
+        } else if (lease.state === 'active') {
           throw new NodeProtocolError(409, 'lease is not awaiting stop')
         }
-      } else {
-        if (
-          node.revoked ||
-          lease.state !== 'active' ||
-          this.db.query('select 1 from node_commands where lease_id = ? limit 1').get(lease.id)
-        ) {
-          throw new NodeProtocolError(409, 'lease cannot accept a result')
-        }
-        this.db
-          .query('update node_leases set state = ?, result = ? where id = ?')
-          .run(completion.status, JSON.stringify(completion.result), lease.id)
+      } else if (lease.state === 'active') {
+        this.db.query("update node_leases set state = 'succeeded' where id = ?").run(lease.id)
+      } else if (lease.state !== 'succeeded') {
+        throw new NodeProtocolError(409, 'lease cannot finish')
       }
       return { status: completion.status }
     })
+    this.end(completion.leaseId, completion.status !== 'finished')
+    return result
+  }
+
+  private host(leaseId: string): NodeAttemptHost {
+    const host = this.hosts.get(leaseId)
+    if (host === undefined) throw new NodeProtocolError(404, 'lease has no controller run')
+    return host
+  }
+
+  private end(leaseId: string, lost: boolean): void {
+    const host = this.hosts.get(leaseId)
+    this.hosts.delete(leaseId)
+    host?.ended(lost)
   }
 
   private update<T>(change: (now: number) => T): T {
+    const expired: string[] = []
     const result = this.db
       .transaction(() => {
         const now = this.now()
-        this.db
-          .query(`
-        update node_leases set state = ${stopOrQuarantine}, cancel_reason = 'expired'
-        where ${cancellable} and expires_at <= ?
+        for (const { id } of this.db
+          .query<{ id: string }, [number]>(`
+        update node_leases set state = 'quarantined', cancel_reason = 'expired'
+        where state = 'active' and expires_at <= ? returning id
       `)
-          .run(now)
+          .all(now))
+          expired.push(id)
         try {
           return change(now)
         } catch (error) {
@@ -1098,6 +1028,8 @@ export class NodeRegistry {
         }
       })
       .immediate()
+    // A lost node never acknowledges the stop, so its controller run ends at expiry.
+    for (const id of expired) this.end(id, true)
     if (result instanceof NodeProtocolError) throw result
     return result
   }
@@ -1130,29 +1062,35 @@ export class NodeRegistry {
     return lease
   }
 
-  private advertises(
-    node: NodeRow,
-    pin: Pick<NodeLease, 'repo' | 'workerId' | 'workerKind' | 'base' | 'setupDigest'>,
-  ): boolean {
+  /** Why the node cannot take the task, or null when it is qualified. */
+  private unqualified(node: NodeRow, task: QueuedTask): string | null {
     const { repoBases, repoSetup } = JSON.parse(node.capabilities) as RepoCapabilities
-    return (
-      (JSON.parse(node.repos) as Hello['repos']).includes(pin.repo) &&
-      (repoBases === undefined ||
-        !Object.hasOwn(repoBases, pin.repo) ||
-        repoBases[pin.repo]?.includes(pin.base) === true) &&
-      (pin.setupDigest === undefined || repoSetup?.[pin.repo] === pin.setupDigest) &&
-      (JSON.parse(node.workers) as Hello['workers']).some(
-        ({ id, ready, kind }) =>
-          id === pin.workerId && ready && (pin.workerKind === undefined || kind === pin.workerKind),
-      )
+    const workers = JSON.parse(node.workers) as Hello['workers']
+    if (!(JSON.parse(node.repos) as Hello['repos']).includes(task.repo))
+      return `does not serve ${task.repo}`
+    if (
+      repoBases !== undefined &&
+      Object.hasOwn(repoBases, task.repo) &&
+      repoBases[task.repo]?.includes(task.base) !== true
     )
+      return `lacks base commit ${task.base.slice(0, 12)}`
+    if (task.setupDigest !== undefined && repoSetup?.[task.repo] !== task.setupDigest)
+      return 'has not run the current setup command'
+    const missing = [{ id: task.workerId, kind: task.workerKind }, ...task.profiles].find(
+      ({ id, kind }) =>
+        !workers.some(
+          (worker) =>
+            worker.id === id && worker.ready && (kind === undefined || worker.kind === kind),
+        ),
+    )
+    return missing === undefined ? null : `has no ready profile ${missing.id}`
   }
 
-  private occupancy(id: string, includeOffers: boolean): number {
+  private occupancy(id: string): number {
     const row = this.db
       .query<{ count: number }, [string]>(`
       select count(*) as count from node_leases where node_id = ? and ${holdsSeat}
-        ${includeOffers ? '' : "and state != 'offered'"}
+        and (parked is null or state != 'active')
     `)
       .get(id)
     return row?.count ?? 0

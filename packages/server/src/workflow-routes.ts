@@ -1,15 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { directWorkflowSteps } from '@amagi/core/workflow'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
-import * as z from 'zod'
 import { valid } from './route-utils.ts'
 import {
-  executeWorkflow,
   MockWorkflowIssue,
   TriggerSelection,
   type WorkflowAutomation,
-  WorkflowValues,
 } from './workflow-automation.ts'
 import {
   readWorkflowLibrary,
@@ -17,8 +13,6 @@ import {
   workflowLibraryPath,
   writeWorkflowLibrary,
 } from './workflow-library.ts'
-
-const ManualInputs = z.strictObject({ inputs: WorkflowValues })
 
 export function createWorkflowRoutes(
   path = workflowLibraryPath(),
@@ -58,35 +52,6 @@ export function createWorkflowRoutes(
       workflows.push(saved)
       writeWorkflowLibrary(path, workflows)
       return c.json(saved, 201)
-    })
-    .post('/api/workflows/:id/run', async (c) => {
-      const saved = readWorkflowLibrary(path).find(({ id }) => id === c.req.param('id'))
-      if (saved === undefined) return c.json({ error: 'workflow not found' }, 404)
-      const { workflow } = saved
-      const steps = directWorkflowSteps(workflow.graph)
-      if (steps === undefined) return c.json({ error: 'This workflow needs an issue' }, 409)
-      if (
-        [...steps.values()].some(({ sandboxImage }) => sandboxImage !== undefined) &&
-        automation?.state().lab
-      ) {
-        return c.json({ error: 'Podman sandboxes cannot run in the workflow lab' }, 409)
-      }
-      const values =
-        workflow.inputs && workflow.inputs.length > 0
-          ? ManualInputs.safeParse(await c.req.json().catch(() => undefined))
-          : undefined
-      if (values?.success === false) {
-        return c.json({ error: 'Expected workflow inputs as JSON strings' }, 400)
-      }
-      return c.json(
-        await executeWorkflow(
-          workflow,
-          steps,
-          values?.data.inputs ?? {},
-          c.req.raw.signal,
-          automation?.runStandaloneCommand,
-        ),
-      )
     })
     .put('/api/workflows/:id', valid('json', WorkflowInput), (c) => {
       const id = c.req.param('id')

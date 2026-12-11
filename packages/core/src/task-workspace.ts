@@ -9,38 +9,16 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  attachmentStoreDir,
-  materializeAttachments,
-  snapshotDeclaredAttachments,
-  worktreeAttachments,
-} from './attachments.ts'
+import { attachmentStoreDir, worktreeAttachments } from './attachments.ts'
 import { checkWorktreeTooling } from './check-tooling.ts'
 import type { Config } from './config.ts'
-import { forgeToken, gitTokenConfig } from './drivers/forge-cred.ts'
-import type { AgentProcess, AgentStartOptions, Harness } from './drivers/types.ts'
+import type { AgentProcess, AgentStartOptions } from './drivers/types.ts'
 import { errMsg } from './errors.ts'
 import type { AgentRole, CheckResult } from './events.ts'
 import { type Exec, execOk } from './exec.ts'
-import { headReflog } from './git-bypass.ts'
-import { runStateDir } from './paths.ts'
 import { diffBase } from './pr-body.ts'
-import {
-  expandWorkflowGraph,
-  type TaskWorkflow,
-  type WorkflowRoute,
-  workflowRouteChoices,
-  workflowRouteTarget,
-} from './workflow.ts'
-import {
-  applyRepoIdentity,
-  createWorktree,
-  excludeFromGit,
-  type SetupReport,
-  type WorktreeSpec,
-  worktreeDirName,
-} from './worktree.ts'
-import type { WorktreePool } from './worktree-pool.ts'
+import { expandWorkflowGraph, type TaskWorkflow } from './workflow.ts'
+import { excludeFromGit, type SetupReport } from './worktree.ts'
 
 export const TASK_SCRATCH_DIR = '.amagi-tmp'
 export const MAX_WORKSPACE_DELTA_BYTES = 16 * 1024 * 1024
@@ -53,6 +31,8 @@ export type WorkspaceAgentRequest = Pick<
   phase: string
   permissions: 'read-only' | 'workspace-write'
   outputSchema?: object
+  /** Worker the agent runs on; a node falls back to its lease's Worker. */
+  profile?: string
 }
 
 export type WorkspaceAttachment = {
@@ -92,6 +72,7 @@ export interface NodeTaskWorkspace extends WorkspaceInspection {
     command: string,
     env: Record<string, string> | undefined,
     signal: AbortSignal,
+    image?: string,
   ): Promise<{ exitCode: number; output: string }>
   /** The returned process carries normalized events, completion and step cancellation. */
   run(request: WorkspaceAgentRequest, signal: AbortSignal): Promise<Omit<AgentProcess, 'pid'>>
@@ -120,13 +101,6 @@ export interface TaskWorkspaceBackend {
   }): Promise<NodeTaskWorkspace>
 }
 
-export type TaskWorkspace = LocalTaskWorkspace | NodeTaskWorkspace
-export type PreparedLocalTaskWorkspace = {
-  workspace: LocalTaskWorkspace
-  branch: string
-  resumed: boolean
-}
-
 export function nodeWorkflowRejection(
   workflow: TaskWorkflow | undefined,
   implement: Config['harness']['implement'],
@@ -150,12 +124,6 @@ export function nodeWorkflowRejection(
       if (step.kind !== 'agent' && step.kind !== 'human' && step.kind !== 'terminal') {
         return `${step.title} needs an existing task or tracker issue`
       }
-      if (step.sandboxImage !== undefined) {
-        return `Workflow step ${step.title} requires a custom sandbox image, which is not supported on nodes`
-      }
-      if (step.profile !== undefined) {
-        return `Workflow step ${step.title} selects a step profile, which is not supported on nodes`
-      }
       return (
         (step.next === undefined ? null : visit(step.next)) ??
         (step.failed === undefined ? null : visit(step.failed))
@@ -165,18 +133,6 @@ export function nodeWorkflowRejection(
   }
   if (workflow === undefined || workflow.graph.customOnly)
     return 'Node execution requires a tracker-backed coding workflow'
-  if (workflow.inputs?.length) return 'Workflow inputs are not supported on nodes'
-  const { graph } = workflow
-  const firstStep = graph.steps?.[0]
-  if (firstStep !== undefined)
-    return `Workflow step ${firstStep.title} (${firstStep.kind}${firstStep.discussion ? ' discussion' : ''}) is not supported on nodes`
-  if (workflowRouteTarget(graph, 'clean') === 'demo')
-    return 'Demo recording is not supported on nodes; connect clean review directly to Pull request or a park step'
-  for (const route of Object.keys(graph.routes) as WorkflowRoute[]) {
-    const target = workflowRouteTarget(graph, route)
-    if (!workflowRouteChoices(graph, route).includes(target))
-      return `Workflow route ${route} to ${target} is not supported on nodes`
-  }
   return null
 }
 
@@ -214,9 +170,6 @@ export async function* nodeWorkspaceAttachments(
 }
 
 type LocalWorkspaceOptions = { exec: Exec; repoRoot: string; config: Config }
-type LocalAgentOptions = Omit<AgentStartOptions, 'cwd' | 'env' | 'outputSchema'> & {
-  outputSchema?: object
-}
 
 export class LocalTaskWorkspace implements WorkspaceInspection {
   readonly kind = 'local'
@@ -226,53 +179,8 @@ export class LocalTaskWorkspace implements WorkspaceInspection {
     private readonly opts: LocalWorkspaceOptions,
   ) {}
 
-  attach(taskId: string, declared: readonly string[]): Promise<string[]> {
-    const { exec, repoRoot } = this.opts
-    snapshotDeclaredAttachments(repoRoot, taskId, declared)
-    return materializeAttachments(exec, this.cwd, repoRoot, taskId)
-  }
-
   attachments(): string[] {
     return worktreeAttachments(this.cwd)
-  }
-
-  startAgent(
-    harness: Harness,
-    sessionId: string | null,
-    options: LocalAgentOptions,
-    taskId: string,
-    token: string,
-  ): AgentProcess {
-    const state = runStateDir(taskId)
-    mkdirSync(state, { recursive: true })
-    const { outputSchema, ...request } = options
-    const schema =
-      outputSchema === undefined
-        ? undefined
-        : join(state, `review-${crypto.randomUUID()}.schema.json`)
-    if (schema !== undefined) writeFileSync(schema, JSON.stringify(outputSchema, null, 2))
-    const cleanup = () => {
-      if (schema !== undefined) rmSync(schema, { force: true })
-    }
-    const spawn: AgentStartOptions = {
-      ...request,
-      cwd: this.cwd,
-      env: {
-        AMAGI_TASK_TOKEN: token,
-        AMAGI_WORKTREE: this.cwd,
-        AMAGI_REPO_ROOT: this.opts.repoRoot,
-        AMAGI_RUN_STATE: state,
-      },
-      ...(schema === undefined ? {} : { outputSchema: schema }),
-    }
-    try {
-      const process = sessionId === null ? harness.start(spawn) : harness.resume(sessionId, spawn)
-      if (schema !== undefined) void process.done.then(cleanup, cleanup).catch(() => undefined)
-      return process
-    } catch (error) {
-      cleanup()
-      throw error
-    }
   }
 
   status(strict = true): Promise<string> {
@@ -280,17 +188,6 @@ export class LocalTaskWorkspace implements WorkspaceInspection {
     return strict
       ? execOk(this.opts.exec, cmd, { cwd: this.cwd })
       : this.opts.exec(cmd, { cwd: this.cwd }).then(({ stdout }) => stdout)
-  }
-
-  async ahead(): Promise<number> {
-    const base = await this.baseRef()
-    return Number(
-      (
-        await execOk(this.opts.exec, ['git', 'rev-list', '--count', `${base}..HEAD`], {
-          cwd: this.cwd,
-        })
-      ).trim(),
-    )
   }
 
   async check(_signal?: AbortSignal): Promise<CheckResult[]> {
@@ -312,19 +209,6 @@ export class LocalTaskWorkspace implements WorkspaceInspection {
     } finally {
       rmSync(index, { force: true })
     }
-  }
-
-  async fingerprint(): Promise<string[]> {
-    return [
-      await execOk(this.opts.exec, ['git', 'status', '--porcelain=v2', '--branch', '-z'], {
-        cwd: this.cwd,
-      }),
-      await this.snapshot(),
-    ]
-  }
-
-  reflog(): Promise<string[] | null> {
-    return headReflog(this.cwd, this.opts.exec)
   }
 
   async reviewChanges(
@@ -363,87 +247,5 @@ export class LocalTaskWorkspace implements WorkspaceInspection {
   private baseRef(): Promise<string> {
     const { exec, config } = this.opts
     return diffBase(exec, this.cwd, config.forge.remote, config.repo.baseBranch)
-  }
-}
-
-export async function prepareLocalTaskWorkspace(
-  opts: LocalWorkspaceOptions & {
-    repoName: string
-    taskId: string
-    title: string
-    standalone: boolean
-    recorded: WorktreeSpec | null
-    pool?: WorktreePool | undefined
-    onSetupStarted(command: string): void
-    onSetupFinished(report: SetupReport): void
-    record(worktree: WorktreeSpec): void
-  },
-): Promise<PreparedLocalTaskWorkspace> {
-  const { exec, repoRoot, config, pool, taskId, title, recorded } = opts
-  const resumed = recorded !== null && existsSync(recorded.path)
-  let worktree: WorktreeSpec
-  let pooled = false
-  if (resumed) {
-    worktree = recorded
-    const reservation = pool?.reservation(taskId, title)
-    if (reservation?.path === recorded.path && reservation.branch === recorded.branch)
-      pool?.recorded(recorded.branch)
-  } else {
-    // Fetch only with a token so Git never prompts during an unattended run.
-    const token = opts.standalone
-      ? {}
-      : await gitTokenConfig(
-          exec,
-          repoRoot,
-          config.forge.remote,
-          forgeToken(config.forge.kind, repoRoot),
-          config.forge.kind,
-        )
-    const authenticated = Object.keys(token).length > 0
-    if (authenticated) {
-      await execOk(exec, ['git', 'fetch', config.forge.remote, config.repo.baseBranch], {
-        cwd: repoRoot,
-        env: token,
-      })
-    }
-    const base = authenticated
-      ? `${config.forge.remote}/${config.repo.baseBranch}`
-      : config.repo.baseBranch
-    const existing = join(config.repo.worktreeRoot, worktreeDirName(opts.repoName, taskId, title))
-    const prepared =
-      recorded !== null || existsSync(existing)
-        ? null
-        : await pool?.take(
-            taskId,
-            title,
-            base,
-            config.repo.setupCmd,
-            opts.onSetupStarted,
-            opts.onSetupFinished,
-          )
-    pooled = prepared != null
-    worktree =
-      prepared ??
-      (await createWorktree({
-        repoRoot,
-        repoName: opts.repoName,
-        taskId,
-        title,
-        baseBranch: base,
-        worktreeRoot: config.repo.worktreeRoot,
-        setupCmd: config.repo.setupCmd,
-        persona: config.repo.persona,
-        exec,
-        onSetupStarted: opts.onSetupStarted,
-        onSetupFinished: opts.onSetupFinished,
-      }))
-  }
-  await applyRepoIdentity(exec, worktree.path, repoRoot, config.repo.persona)
-  opts.record(worktree)
-  if (pooled) pool?.recorded(worktree.branch)
-  return {
-    workspace: new LocalTaskWorkspace(worktree.path, opts),
-    branch: worktree.branch,
-    resumed,
   }
 }

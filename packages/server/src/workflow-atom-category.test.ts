@@ -11,7 +11,6 @@ const defaultWorkflow = TaskWorkflow.parse({
   implement: 'Implement',
   review: 'Review',
   maxReviewRounds: 1,
-  demo: 'Demo',
   pullRequest: 'Open a pull request',
 })
 const endpoint = '/api/workflows'

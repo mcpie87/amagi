@@ -35,15 +35,6 @@ export type Verdict = (typeof VERDICTS)[number]['label']
 
 const LABELS: readonly string[] = VERDICTS.map((v) => v.label)
 
-/** The verdicts a viability check may reach: no pull request exists yet to review or close. */
-export const NOT_VIABLE_VERDICTS: readonly Verdict[] = [
-  'close-task',
-  'new-tasks',
-  'postpone',
-  'rewrite-task',
-  'needs-human',
-]
-
 /** Stands in when the agent never classified its outcome: a human must look. */
 export const FALLBACK_VERDICT: Verdict = 'needs-human'
 

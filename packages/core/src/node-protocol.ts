@@ -1,19 +1,14 @@
 import { z } from 'zod'
+import { EventBody } from './events.ts'
 import { nodeHealth } from './node-health.ts'
-import {
-  jsonBytes,
-  NODE_MAX_COMMAND_BYTES,
-  NODE_MAX_PENDING_COMMANDS,
-  nodeCommand,
-  nodeCommit,
-  nodeJson,
-  nodeObservation,
-} from './node-workspace-wire.ts'
+import { jsonBytes, nodeCommit } from './node-workspace-wire.ts'
+import { MAX_WORKSPACE_DELTA_BYTES } from './task-workspace.ts'
+import { WorkflowIntervention } from './workflow.ts'
 
-export const NODE_PROTOCOL_VERSION = 1
+export const NODE_PROTOCOL_VERSION = 6
 export const NODE_MAX_POLL_MS = 25_000
 const MAX_CAPABILITIES = 128
-const MAX_EVENT_BATCH_BYTES = 96 * 1024
+const MAX_EVENT_BATCH_BYTES = 800 * 1024
 
 export const nodeId = z
   .string()
@@ -187,30 +182,52 @@ export const nodeHello = z.strictObject({
   models: z.partialRecord(modelHarnessKind, reportedModelList).optional(),
 })
 
-export const nodeAssignment = z.strictObject({
-  nodeId,
+/** A task waiting on the controller for a qualified node: one with every listed profile ready and the repo prepared. */
+export const nodeQueuedTask = z.strictObject({
   repo: repoId,
   taskId: opaqueId,
   attempt: sequence,
   workerId,
   workerKind: workerKind.optional(),
+  profiles: z
+    .array(z.strictObject({ id: workerId, kind: workerKind }))
+    .max(MAX_CAPABILITIES)
+    .refine((profiles) => distinct(profiles.map(({ id }) => id))),
   setupDigest: setupDigest.optional(),
   seat: seatName,
-  slotKeys: z.array(seatName).min(1).max(MAX_CAPABILITIES).refine(distinct).optional(),
   base: nodeCommit,
   workspaceId: opaqueId,
 })
 
-export const nodeLease = nodeAssignment.omit({ slotKeys: true }).extend({
+export const nodeLease = nodeQueuedTask.omit({ profiles: true }).extend({
+  nodeId,
   leaseId: nodeToken,
   seatKey: seatName,
   expiresAt: sequence,
+  /** Grows with every lease of the task, so the controller can reject an older lease's work. */
+  epoch: sequence,
 })
 export type NodeLease = z.infer<typeof nodeLease>
+
+/** The workflow agent step a leased run is on, so the controller can offer interventions on it. */
+const nodeAgentStep = z.union([
+  z.strictObject({
+    id: z.uuid(),
+    phase: z.string().max(256),
+    state: z.enum(['running', 'pausing', 'paused']),
+  }),
+  z.strictObject({
+    id: z.uuid(),
+    phase: z.string().max(256),
+    state: z.enum(['discussing', 'waitingForOpening', 'waitingForReply']),
+    stepSeq: sequence,
+  }),
+])
 
 export const nodePoll = z.strictObject({
   leaseId: nodeToken.optional(),
   waitMs: z.number().int().min(0).max(NODE_MAX_POLL_MS).optional(),
+  step: nodeAgentStep.nullable().optional(),
 })
 
 export const nodeCancelReason = z.enum(['cancelled', 'expired', 'revoked', 'permissions-changed'])
@@ -224,10 +241,7 @@ export const nodePollResult = z.discriminatedUnion('kind', [
     kind: z.literal('heartbeat'),
     leaseId: nodeToken,
     expiresAt: sequence,
-    commands: z
-      .array(nodeCommand)
-      .max(NODE_MAX_PENDING_COMMANDS)
-      .refine((commands) => jsonBytes(commands) <= NODE_MAX_COMMAND_BYTES),
+    interventions: z.array(WorkflowIntervention).max(32).optional(),
   }),
   z.strictObject({
     kind: z.literal('cancel'),
@@ -237,23 +251,132 @@ export const nodePollResult = z.discriminatedUnion('kind', [
 ])
 export type NodePollResult = z.infer<typeof nodePollResult>
 
+/** Task events the node's workflow run appended, mirrored into the controller store in order. */
 export const nodeEvents = z.strictObject({
   leaseId: nodeToken,
   events: z
-    .array(z.strictObject({ seq: sequence, event: nodeObservation }))
+    .array(
+      z.strictObject({
+        seq: sequence,
+        // shortcut: the node may append any event but an answer, upgrade to a per-type allowlist when nodes are less trusted.
+        event: EventBody.refine((event) => event.type !== 'question.answered'),
+      }),
+    )
     .min(1)
     .max(32)
     .refine((events) => jsonBytes(events) <= MAX_EVENT_BATCH_BYTES),
 })
 
-export const nodeStopCompletion = z.strictObject({
-  leaseId: nodeToken,
-  status: z.literal('stopped'),
+export const nodeLeaseRequest = z.strictObject({ leaseId: nodeToken })
+
+/** A harness session file in a snapshot: `claude.<session>.jsonl` or `codex.<rollout file>`. */
+export const SNAPSHOT_SESSION = /^(?:claude|codex)\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$/
+const snapshotSession = z.string().regex(SNAPSHOT_SESSION)
+/** The worktree bundle a snapshot upload carries, stored by the controller as `NNNN.bundle`. */
+export const SNAPSHOT_BUNDLE = 'wip.bundle'
+/** A stored snapshot file a resuming node downloads. */
+export const nodeSnapshotFile = z.union([z.string().regex(/^\d{4}\.bundle$/), snapshotSession])
+
+/** What a node needs to run the leased task's workflow, and the task's controller events so far. */
+export const nodeTaskSpec = z.strictObject({
+  task: z.record(z.string(), z.unknown()),
+  workflow: z.record(z.string(), z.unknown()).optional(),
+  workflowName: z.string().max(256).optional(),
+  config: z.record(z.string(), z.unknown()),
+  events: z.array(EventBody),
+  tracker: z.strictObject({ create: z.boolean(), edit: z.boolean() }).optional(),
+  /** The lost attempt's last snapshot to restore before continuing: its bundle count and session files. */
+  snapshot: z
+    .strictObject({
+      bundles: z.number().int().min(1).max(9999),
+      sessions: z.array(snapshotSession).max(16),
+      handoff: z.string().max(64 * 1024),
+    })
+    .optional(),
 })
-export const nodeCompletion = z.discriminatedUnion('status', [
-  nodeStopCompletion,
-  z.strictObject({ leaseId: nodeToken, status: z.enum(['succeeded', 'failed']), result: nodeJson }),
+export type NodeTaskSpec = z.infer<typeof nodeTaskSpec>
+
+const prText = (max: number) => z.string().min(1).max(max)
+/** A committed delta the controller imports, commits and opens as a pull request. */
+export const nodePublish = z.strictObject({
+  leaseId: nodeToken,
+  patch: z.string().min(1).max(MAX_WORKSPACE_DELTA_BYTES),
+  message: prText(64 * 1024),
+  branch: prText(256),
+  title: prText(1024),
+  body: prText(1024 * 1024),
+  labels: z.array(prText(128)).max(32),
+})
+export type NodePublish = z.infer<typeof nodePublish>
+export const nodePublished = z.strictObject({
+  number: z.number().int().positive(),
+  url: z.string().min(1).max(2048),
+})
+
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+export const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+/**
+ * The next chunk of a snapshot file, sent in order from offset 0. The last chunk
+ * stores the file for the task.
+ */
+export const nodeUpload = z.strictObject({
+  leaseId: nodeToken,
+  name: z.union([z.literal(SNAPSHOT_BUNDLE), snapshotSession]),
+  offset: z.number().int().nonnegative().max(MAX_UPLOAD_BYTES),
+  data: z.base64().max((UPLOAD_CHUNK_BYTES / 3) * 4 + 4),
+  done: z.boolean(),
+})
+export type NodeUpload = z.infer<typeof nodeUpload>
+/** Acknowledgement of an upload chunk; `url` stays null for stored snapshot files. */
+export const nodeUploaded = z.strictObject({ url: z.null() })
+export type NodeUploaded = z.infer<typeof nodeUploaded>
+
+const trackerText = (max: number) => z.string().max(max)
+/** A tracker call a node run makes; the controller applies it to the leased task or its own proposals. */
+export const nodeTrackerCall = z.strictObject({
+  leaseId: nodeToken,
+  call: z.discriminatedUnion('op', [
+    z.strictObject({ op: z.literal('get'), id: opaqueId }),
+    z.strictObject({ op: z.literal('comment'), id: opaqueId, body: prText(64 * 1024) }),
+    z.strictObject({
+      op: z.literal('createTask'),
+      input: z.strictObject({
+        title: prText(1024),
+        description: trackerText(256 * 1024),
+        acceptanceCriteria: trackerText(64 * 1024).nullable(),
+        priority: z.number().int().min(0).max(4).nullable(),
+        labels: z.array(prText(128)).max(32),
+        dependencies: z.array(opaqueId).max(0),
+        parent: opaqueId,
+      }),
+    }),
+    z.strictObject({
+      op: z.literal('updateTask'),
+      id: opaqueId,
+      input: z.strictObject({ description: trackerText(256 * 1024) }),
+    }),
+    z.strictObject({
+      op: z.literal('openMergeRequest'),
+      id: opaqueId,
+      branch: prText(255),
+      // The node's work against the lease base, published by the controller under `branch`.
+      patch: z.string().min(1).max(MAX_WORKSPACE_DELTA_BYTES),
+    }),
+    z.strictObject({ op: z.literal('closeIssue'), id: opaqueId }),
+  ]),
+})
+export type NodeTrackerCall = z.infer<typeof nodeTrackerCall>['call']
+/** What an issue action answers: the opened merge request, null after a close, or why it failed. */
+export const nodeIssueActionResult = z.union([
+  nodePublished,
+  z.strictObject({ error: z.string().max(64 * 1024) }),
+  z.null(),
 ])
+
+export const nodeCompletion = z.strictObject({
+  leaseId: nodeToken,
+  status: z.enum(['stopped', 'finished']),
+})
 
 export class NodeProtocolError extends Error {
   constructor(

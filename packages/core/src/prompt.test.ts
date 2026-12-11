@@ -8,8 +8,6 @@ import {
   fixChecksPrompt,
   implementPrompt,
   implementSystemPrompt,
-  prFailurePrompt,
-  prFailureSystemPrompt,
   prTitle,
 } from './prompt.ts'
 
@@ -85,24 +83,6 @@ const task = (title: string): TrackerTask => ({
   priority: null,
   type: 'task',
   url: null,
-})
-
-describe('prFailurePrompt', () => {
-  test('asks the agent to recover from PR creation or give the manual next step', () => {
-    const prompt = prFailurePrompt(TASK, 'amagi/am-1-change', 'gh not authenticated')
-    expect(prompt).toContain('gh not authenticated')
-    expect(prompt).toContain('Resolve the problem if you can')
-    expect(prompt).toContain('retry pull request creation once')
-    expect(prompt).toContain('exact manual\nnext step')
-    expect(prompt).toContain('Do not change project files, git history, branches, or remotes')
-  })
-
-  test('allows safe recovery actions without opening the PR directly', () => {
-    const prompt = prFailureSystemPrompt()
-    expect(prompt).toContain('safely correct its cause')
-    expect(prompt).toContain('the runner will retry once')
-    expect(prompt).toContain('Do not commit or push')
-  })
 })
 
 describe('prTitle', () => {

@@ -54,7 +54,6 @@ export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRout
         ntfyTopic: ws.config.notify.ntfyTopic,
         ntfyServer: ws.config.notify.ntfyServer,
         desktopFailureAlerts: ws.config.notify.desktopFailureAlerts,
-        reviewEnabled: ws.config.review.enabled,
         reviewMaxRounds: ws.config.review.maxRounds,
         staleMaxParallel: hasStaleMaxParallel(ws.root),
         forgeKind: ws.config.forge.kind,
@@ -77,7 +76,6 @@ export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRout
           ntfyTopic,
           ntfyServer,
           desktopFailureAlerts,
-          reviewEnabled,
           reviewMaxRounds,
           forgeKind,
           forgeRemote,
@@ -121,14 +119,7 @@ export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRout
                   ...(desktopFailureAlerts === undefined ? {} : { desktopFailureAlerts }),
                 },
               }),
-          ...(reviewEnabled === undefined && reviewMaxRounds === undefined
-            ? {}
-            : {
-                review: {
-                  ...(reviewEnabled === undefined ? {} : { enabled: reviewEnabled }),
-                  ...(reviewMaxRounds === undefined ? {} : { maxRounds: reviewMaxRounds }),
-                },
-              }),
+          ...(reviewMaxRounds === undefined ? {} : { review: { maxRounds: reviewMaxRounds } }),
         })
         if (epicCloseEnabled !== undefined) ws.config.watchers.epicClose.enabled = epicCloseEnabled
         if (ntfyTopic !== undefined) ws.config.notify.ntfyTopic = ntfyTopic
@@ -136,7 +127,6 @@ export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRout
         if (desktopFailureAlerts !== undefined) {
           ws.config.notify.desktopFailureAlerts = desktopFailureAlerts
         }
-        if (reviewEnabled !== undefined) ws.config.review.enabled = reviewEnabled
         if (reviewMaxRounds !== undefined) ws.config.review.maxRounds = reviewMaxRounds
         if (
           forgeKind !== undefined ||
@@ -154,7 +144,6 @@ export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRout
           ntfyTopic: ws.config.notify.ntfyTopic,
           ntfyServer: ws.config.notify.ntfyServer,
           desktopFailureAlerts: ws.config.notify.desktopFailureAlerts,
-          reviewEnabled: ws.config.review.enabled,
           reviewMaxRounds: ws.config.review.maxRounds,
           forgeKind: ws.config.forge.kind,
           forgeRemote: ws.config.forge.remote,

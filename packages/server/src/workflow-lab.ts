@@ -5,7 +5,6 @@ import { join, resolve, sep } from 'node:path'
 import { exec, execOk } from '@amagi/core'
 import { Hono, type MiddlewareHandler } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
-import { html } from 'hono/html'
 import {
   hostAllowed,
   originMatchesHost,
@@ -25,13 +24,8 @@ const hostname = '127.0.0.1'
 const sessionCookie = 'amagi_workflow_lab_session'
 const dashboardSource = resolve(import.meta.dir, '../../dashboard')
 const baseBranch = 'main'
-const demoBranch = 'demo/change'
 
-type LabIssue = {
-  issue: WorkflowIssue
-  status: 'ready' | 'claimed' | 'closed'
-  mergeRequestUrl?: string
-}
+type LabIssue = { issue: WorkflowIssue; status: 'ready' }
 
 export async function startWorkflowLab(startupSignal?: AbortSignal) {
   const scratch = mkdtempSync(join(tmpdir(), 'amagi-workflow-lab-'))
@@ -56,40 +50,14 @@ export async function startWorkflowLab(startupSignal?: AbortSignal) {
        git config --local core.hooksPath /dev/null
        printf '%s\\n' '# Mock workflow repository' > README.md
        git add README.md
-       git commit -m 'Create mock repository'
-       git switch -c ${demoBranch}
-       printf '%s\\n' 'This line was added on demo/change.' >> README.md
-       git commit -am 'Make a demo change'`,
+       git commit -m 'Create mock repository'`,
       {},
     )
     if (seed.exitCode !== 0) {
       throw new Error(`Could not seed the workflow lab in bubblewrap: ${seed.stderr.trim()}`)
     }
 
-    async function changedPatch(branch: string): Promise<string> {
-      const ref = `refs/heads/${branch}`
-      if ((await sandbox.git('check-ref-format', ref)).exitCode !== 0) {
-        throw new Error(`Invalid branch: ${branch}`)
-      }
-      const result = await sandbox.git(
-        'diff',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--exit-code',
-        `refs/heads/${baseBranch}...${ref}`,
-        '--',
-      )
-      if (result.exitCode === 0) throw new Error(`No changes between ${baseBranch} and ${branch}`)
-      if (result.exitCode !== 1 || result.stdout === '') {
-        throw new Error(result.stderr.trim() || `Could not compare ${branch} against ${baseBranch}`)
-      }
-      return result.stdout
-    }
-    await changedPatch(demoBranch)
-
     const issues = new Map<string, LabIssue>()
-    const mergeRequests = new Map<string, { issue: WorkflowIssue; branch: string; patch: string }>()
-    let url: URL
     const repository: WorkflowRepository = {
       key: 'workflow-lab',
       name: 'Mock workflow repository',
@@ -97,29 +65,6 @@ export async function startWorkflowLab(startupSignal?: AbortSignal) {
         return [...issues.values()]
           .filter(({ status }) => status === 'ready')
           .map(({ issue }) => issue)
-      },
-      async claim(id) {
-        const record = issues.get(id)
-        if (record?.status !== 'ready') return null
-        record.status = 'claimed'
-        return record.issue
-      },
-      async release(id) {
-        const record = issues.get(id)
-        if (record?.status === 'claimed') record.status = 'ready'
-      },
-      runCommand: sandbox.runCommand,
-      async openMergeRequest(issue, branch) {
-        const patch = await changedPatch(branch)
-        const number = mergeRequests.size + 1
-        mergeRequests.set(String(number), { issue, branch, patch })
-        return { number, url: new URL(`/mock/merge-requests/${number}`, url).href }
-      },
-      async closeIssue(issue, mergeRequestUrl) {
-        const record = issues.get(issue.id)
-        if (record?.status !== 'claimed') throw new Error(`Issue ${issue.id} is not claimed`)
-        record.status = 'closed'
-        if (mergeRequestUrl !== undefined) record.mergeRequestUrl = mergeRequestUrl
       },
       enqueue({ title, inputs, label }) {
         const id = `lab-${issues.size + 1}`
@@ -134,7 +79,6 @@ export async function startWorkflowLab(startupSignal?: AbortSignal) {
       workflowPath,
       repositories: () => [repository],
       lab: true,
-      runStandaloneCommand: sandbox.runCommand,
     })
 
     const secret = randomBytes(32).toString('base64url')
@@ -197,21 +141,6 @@ export async function startWorkflowLab(startupSignal?: AbortSignal) {
         return issue ? c.json(issue) : c.json({ error: 'Mock issue not found' }, 404)
       })
       .all('/api/*', (c) => c.json({ error: 'No workflow lab route' }, 404))
-      .use('/mock/*', operatorOnly)
-      .get('/mock/merge-requests/:number', (c) => {
-        const number = c.req.param('number')
-        const mr = mergeRequests.get(number)
-        if (!mr) return c.text('Mock merge request not found', 404)
-        return c.html(html`<!doctype html>
-          <html lang="en">
-            <meta charset="utf-8">
-            <title>Mock merge request #${number}</title>
-            <h1>Mock merge request #${number}: ${mr.issue.title}</h1>
-            <p><code>${mr.branch}</code> into <code>${baseBranch}</code></p>
-            <p>Mock issue ${mr.issue.id}: ${issues.get(mr.issue.id)?.status}</p>
-            <pre>${mr.patch}</pre>
-          </html>`)
-      })
       .get('*', async (c) => {
         const path = resolve(dashboard, `.${c.req.path}`)
         if (path !== dashboard && !path.startsWith(dashboard + sep)) return c.notFound()
@@ -226,7 +155,7 @@ export async function startWorkflowLab(startupSignal?: AbortSignal) {
       idleTimeout: 0,
       fetch: app.fetch,
     })
-    url = server.url
+    const url = server.url
     const stopAutomation = automation.start(250)
     let stopping: Promise<void> | undefined
     function stop(): Promise<void> {

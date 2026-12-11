@@ -1,5 +1,4 @@
 import { Config, ForgeKind, HarnessKind, MAX_HARNESS_PROCESSES, TaskState } from '@amagi/core'
-import { nodeAssignment } from '@amagi/core/node-protocol'
 import { TaskWorkflow } from '@amagi/core/workflow'
 import * as z from 'zod'
 import { TriggerSelection, WorkflowValues } from './workflow-automation.ts'
@@ -83,7 +82,6 @@ export const RepoHarnessParam = RepoParam.extend({ kind: HarnessKind })
 
 /** Combined because hono's zValidator replaces, not merges, a validated target. */
 export const RepoTaskIdParam = z.object({ repo: z.string().min(1), id: z.string().min(1) })
-export const DemoClipParam = RepoTaskIdParam.extend({ name: z.string().min(1) })
 export const AttachmentParam = RepoTaskIdParam.extend({ name: z.string().min(1) })
 export const RepoCommitParam = z.object({
   repo: z.string().min(1),
@@ -145,28 +143,10 @@ export const AskBody = z.object({
 })
 export type AskBody = z.infer<typeof AskBody>
 
-const RunFields = z.strictObject({
-  taskId: z.string().trim().min(1),
-  harness: HarnessKind,
-  model: z.string().trim().min(1),
-  effort: z.string().trim().min(1).optional(),
-})
+const RunFields = z.strictObject({ taskId: z.string().trim().min(1) })
 export const RunBody = z.union([
   RunFields.extend({ workflow: TaskWorkflow }),
-  RunFields.extend({ workflowId: z.uuid() }),
-  z.strictObject({
-    taskId: RunFields.shape.taskId,
-    workflowId: z.uuid(),
-    assignment: z.strictObject({
-      nodeId: nodeAssignment.shape.nodeId,
-      workerId: nodeAssignment.shape.workerId,
-    }),
-  }),
-  z.strictObject({
-    taskId: RunFields.shape.taskId,
-    workflowId: z.uuid(),
-    inputs: WorkflowValues,
-  }),
+  RunFields.extend({ workflowId: z.uuid(), inputs: WorkflowValues.optional() }),
 ])
 export type RunBody = z.infer<typeof RunBody>
 
@@ -271,7 +251,6 @@ export const SettingsBody = z
     ntfyTopic: z.string().trim().optional(),
     ntfyServer: z.string().trim().min(1).optional(),
     desktopFailureAlerts: z.boolean().optional(),
-    reviewEnabled: z.boolean().optional(),
     reviewMaxRounds: z.number().int().min(1).optional(),
     forgeKind: ForgeKind.optional(),
     /**

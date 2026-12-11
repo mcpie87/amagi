@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  activeReviewerConfig,
   Config,
   hasPinnedForgeRemote,
   hasStaleMaxParallel,
@@ -12,7 +11,6 @@ import {
   type ProfileConfig,
   resolveGroupProfile,
   resolveProfileHarness,
-  reviewerHarnessConfig,
   severityAtOrAbove,
   writeConfig,
   writeGlobalConfig,
@@ -62,7 +60,6 @@ describe('loadConfig', () => {
     expect(config.forge.kind).toBe('github')
     expect(config.harness.implement.kind).toBe('claude')
     expect(config.review).toEqual({
-      enabled: false,
       maxRounds: 3,
       threshold: 'major',
       finalPass: false,
@@ -178,51 +175,6 @@ describe('loadConfig', () => {
     ])
     writeRepo('[harness.implement]\nkind = "claude"\nbin = []\n')
     expect(() => loadRepoConfig()).toThrow(/bin/)
-  })
-
-  test('repo review harness settings override the fleet settings', () => {
-    writeGlobal('[review.harness]\nkind = "codex"\nmodel = "global-review"\n')
-    writeRepo('[review.harness]\nkind = "opencode"\nmodel = "repo-review"\n')
-    expect(loadRepoConfig().config.review.harness).toMatchObject({
-      kind: 'opencode',
-      model: 'repo-review',
-    })
-  })
-
-  test('defaults the reviewer to an installed kind different from implement', () => {
-    const binDir = join(home, 'bin')
-    mkdirSync(binDir)
-    writeFileSync(join(binDir, 'codex'), '')
-    chmodSync(join(binDir, 'codex'), 0o755)
-    process.env.PATH = binDir
-    const config = loadRepoConfig().config
-    expect(reviewerHarnessConfig(config)).toMatchObject({ kind: 'codex' })
-    writeRepo('[review]\nenabled = true\n')
-    expect(loadRepoConfig().config.review.enabled).toBe(true)
-  })
-
-  test('repository review switch gates reviewer harness and overrides global defaults', () => {
-    process.env.PATH = home
-    writeGlobal(`
-[review]
-enabled = true
-[review.harness]
-kind = "codex"
-model = "review-model"
-`)
-    writeRepo('[review]\nenabled = false\n')
-    expect(activeReviewerConfig(loadRepoConfig().config)).toBeUndefined()
-    writeRepo('[review]\nenabled = true\n')
-    expect(activeReviewerConfig(loadRepoConfig().config)).toMatchObject({
-      kind: 'codex',
-      model: 'review-model',
-    })
-  })
-
-  test('legacy review settings do not require a separate installed reviewer', () => {
-    process.env.PATH = home
-    writeRepo('[review]\nenabled = true\n')
-    expect(loadRepoConfig().config.review.enabled).toBe(true)
   })
 
   test('severity threshold comparison follows the schema ordering', () => {
@@ -343,17 +295,16 @@ describe('profile groups', () => {
     { profile_name: 'Sonnet', harness: 'claude', model: 'sonnet', effort: 'medium' },
   ]
 
-  test('maps a role to its profile, no role to the repository harness, and fails unmapped roles', () => {
+  test('maps a role to its profile and fails unmapped roles', () => {
     const config = Config.parse({
       profiles,
       profile_groups: [{ group_name: 'claude', roles: { Reviewer: 'Sonnet' } }],
     })
-    expect(resolveGroupProfile(config, 'claude', 'Reviewer')?.profile_name).toBe('Sonnet')
-    expect(resolveGroupProfile(config, 'claude', undefined)).toBeUndefined()
+    expect(resolveGroupProfile(config, 'claude', 'Reviewer').profile_name).toBe('Sonnet')
     expect(() => resolveGroupProfile(config, 'claude', 'Implementer')).toThrow(
       'profile group claude has no profile for role Implementer',
     )
-    expect(() => resolveGroupProfile(config, 'missing', undefined)).toThrow(
+    expect(() => resolveGroupProfile(config, 'missing', 'Reviewer')).toThrow(
       'unknown profile group missing',
     )
   })

@@ -3,7 +3,7 @@ import type { TrackerTask } from './drivers/types.ts'
 import type { CheckResult } from './events.ts'
 import { commitFooter } from './footer.ts'
 import type { PrBodyMeta } from './pr-body.ts'
-import { NOT_VIABLE_VERDICTS, parseVerdict, VERDICTS, verdictPromptLines } from './verdict.ts'
+import { parseVerdict, verdictPromptLines } from './verdict.ts'
 
 export { reviewPrompt } from './review-pack.ts'
 
@@ -155,24 +155,8 @@ export function implementPrompt(ctx: PromptContext): string {
 }
 
 /**
- * Sent into the viability check's own session, so the agent keeps what it
- * already read. The task text is repeated because a context restart replays
- * this prompt into a fresh session.
- */
-export function implementAfterVerifyPrompt(ctx: PromptContext): string {
-  return [
-    'The viability check is over and the task is still needed. The read-only rule and',
-    'the JSON reply format of the check no longer apply: follow the implementation rules and',
-    'implement the task, reusing what you already found instead of re-reading it.',
-    '',
-    implementPrompt(ctx),
-  ].join('\n')
-}
-
-/**
- * Asks for the final message again over finished work: after an implement run
- * whose message lacked a commit message, and when the operator redoes an open
- * PR whose message and description miss the repository's conventions.
+ * Asks for the final message again over finished work, when the operator redoes
+ * an open PR whose message and description miss the repository's conventions.
  */
 export function rewriteFinalMessagePrompt(ctx: PromptContext, problem: string): string {
   const base = ctx.baseBranch ?? '<base>'
@@ -188,21 +172,6 @@ export function rewriteFinalMessagePrompt(ctx: PromptContext, problem: string): 
     'verdict), in the language and style they ask for. The commit message must include a',
     'body and match the recent commit history; do not use the opening summary as its body.',
   )
-  return parts.join('\n')
-}
-
-/** A previously interrupted run was reclaimed and its worktree resumed. */
-export function reclaimPrompt(ctx: PromptContext): string {
-  const parts = [
-    `Task ${ctx.task.id}: ${ctx.task.title}`,
-    '',
-    'This task was interrupted mid-run and is being resumed. Existing work is',
-    'already in the worktree and branch; inspect the current state, continue',
-    'where it left off, and finish what is missing.',
-  ]
-  if (ctx.task.description.trim() !== '') parts.push('', ctx.task.description.trim())
-  parts.push(...trackerContext(ctx.task))
-  parts.push('', 'Continue this task completely, then stop.')
   return parts.join('\n')
 }
 
@@ -222,6 +191,18 @@ export function withRestartHandoff(prompt: string, handoff: string): string {
     handoff,
     '',
     'Continue the task below:',
+    prompt,
+  ].join('\n')
+}
+
+/** Wraps a step prompt for the run that picks the step up after its execution node was lost. */
+export function withNodeResume(prompt: string, handoff: string): string {
+  return [
+    'This step was interrupted when its execution node was lost. The worktree holds its',
+    'work as of the last snapshot. Continue from there instead of starting over.',
+    '',
+    ...(handoff === '' ? [] : ['What the interrupted session did:', handoff, '']),
+    'Continue the step below:',
     prompt,
   ].join('\n')
 }
@@ -420,160 +401,6 @@ export function classifyDifficultyPrompt(ctx: DifficultyClassifyContext): string
     '',
     `Reply with exactly one token: ${ctx.levels.join(', ')}.`,
   )
-  return parts.join('\n')
-}
-
-/** The agent changed nothing and left no summary; ask it why for the no_pr reason. */
-export function whyNoChangesPrompt(task: TrackerTask): string {
-  const parts = [
-    `Task ${task.id}: ${task.title}`,
-    '',
-    'The run ended with no changes in the worktree, so no pull request was opened.',
-    'Explain in a few sentences why no changes were made: was the task already done,',
-    'unnecessary, or blocked? Your explanation is shown verbatim to the operator as',
-    'the reason no PR was opened, so be concrete.',
-    '',
-    ...verdictPromptLines(),
-    '',
-    'Do not modify any files; reply with the explanation and the verdict line only.',
-  ]
-  if (task.description.trim() !== '') parts.push('', task.description.trim())
-  parts.push(...trackerContext(task))
-  return parts.join('\n')
-}
-
-/** Recover from a failed PR creation or explain the manual next step. */
-export function prFailurePrompt(task: TrackerTask, branch: string, error: string): string {
-  const parts = [
-    `Task ${task.id}: ${task.title}`,
-    '',
-    `The commit is on branch ${branch}, but the forge failed to create its pull request:`,
-    error,
-    '',
-    'Investigate why pull request creation failed. Resolve the problem if you can do',
-    'so safely with the available repository state and credentials. The runner will',
-    'retry pull request creation once after you finish, so do not open a pull request',
-    'yourself. If you cannot resolve it, explain what happened and the exact manual',
-    'next step. Be concrete and include relevant commands when useful.',
-    '',
-    'Do not change project files, git history, branches, or remotes. Do not commit,',
-    'push, or retry pull request creation. Reply with a concise summary of what you',
-    'investigated, any safe recovery action you took, and the outcome.',
-  ]
-  if (task.description.trim() !== '') parts.push('', task.description.trim())
-  parts.push(...trackerContext(task))
-  return parts.join('\n')
-}
-
-export type DemoPromptContext = {
-  task: TrackerTask
-  /** Directory the recorded videos must end up in; outside the worktree. */
-  outputDir: string
-  /** Repository service ports and the host ports they are published on. */
-  services: readonly { port: number; hostPort: number }[]
-}
-
-export function demoSystemPrompt(): string {
-  return [
-    'You record a short demo video of a change an autonomous coding agent (amagi) just',
-    'committed. The video goes into the pull request so a reviewer sees the feature work.',
-    '',
-    'Rules:',
-    '- Derive the scenario from the task: walk through each acceptance criterion a user',
-    '  can see in the running app, in a real browser, at a pace a human can follow.',
-    '- Use Playwright with video recording (recordVideo on the browser context, or',
-    "  video: 'on' in a config). One video per scenario, at most a few minutes in total.",
-    '- Leave the committed change alone: do not edit tracked files, do not commit. Put',
-    '  scratch specs and configs in the output directory or delete them before finishing;',
-    '  amagi discards anything left in the worktree.',
-    '- Work out how this repository runs its app yourself: its agent docs (AGENTS.md,',
-    '  CLAUDE.md), README, task runners (justfile, Makefile), package scripts, compose files',
-    '  and Playwright configs. Log in with whatever test account or fixture its tests use.',
-    '- Start whatever the app needs (servers, migrations, seed data) yourself and stop',
-    '  every process you started before finishing.',
-    '- Move the final videos into the output directory as .webm or .mp4 with short',
-    '  descriptive file names (e.g. 01-delete-from-list.webm); nothing else goes there.',
-    '- If the app cannot be started or the scenario fails, do not fake a video: leave the',
-    '  output directory without videos and explain what blocked you.',
-    '- Reply with one line per video: its file name and what it shows.',
-  ].join('\n')
-}
-
-export function demoPrompt(ctx: DemoPromptContext): string {
-  const parts = [`Task ${ctx.task.id}: ${ctx.task.title}`]
-  if (ctx.task.description.trim() !== '') parts.push('', ctx.task.description.trim())
-  parts.push(...trackerContext(ctx.task))
-  if (ctx.services.length > 0) {
-    parts.push(
-      '',
-      'Repository services are already running; reach them on these host ports:',
-      ...ctx.services.map(({ port, hostPort }) => `- ${port} -> 127.0.0.1:${hostPort}`),
-    )
-  }
-  parts.push('', `Output directory: ${ctx.outputDir}`, '', 'Record the demo of this task now.')
-  return parts.join('\n')
-}
-
-export function prFailureSystemPrompt(): string {
-  return [
-    'You are recovering from a failed pull request creation by an autonomous coding agent.',
-    'Investigate the failure, make a safe recovery action when possible, and summarize',
-    'the result for the operator if recovery does not work.',
-    '',
-    'Rules:',
-    '- Do not change project files, git history, branches, or remotes.',
-    '- Do not commit or push, and do not create a pull request yourself; the runner will retry once.',
-    '- You may use available tools to inspect the failure and safely correct its cause.',
-    '- If you cannot resolve it, report the evidence, what failed, and the exact action',
-    '  the operator must take to open the pull request manually.',
-    '- Reply with a concise explanation in plain language.',
-  ].join('\n')
-}
-
-/**
- * Pre-implement viability check: a read-only agent pass that catches tasks
- * already satisfied by the current repository before the full implement run
- * starts. The goal is to avoid launching a worker that produces a no-op PR.
- */
-export function verifyViabilitySystemPrompt(): string {
-  return [
-    'You are a viability checker for an autonomous coding agent (amagi).',
-    'You decide whether a task still needs work in the current repository, before any',
-    'code is written.',
-    '',
-    'Rules:',
-    '- You are read-only: inspect the repository freely, but do not modify, create or',
-    '  delete any files, and do not run writing git commands (commit, push, add, checkout).',
-    '- Check the code and git history for evidence the task is already done or no longer',
-    '  needed: the feature already exists, the fix is already applied, or the work is',
-    '  superseded.',
-    '- Set viable to false only when the task is clearly already satisfied. When in',
-    '  doubt, set viable to true: the check only stops tasks that are obviously done.',
-    '',
-    'Reply with exactly one JSON object and nothing else:',
-    '{',
-    '  "viable": true | false,',
-    '  "reason": "one short sentence justifying the decision",',
-    `  "verdict": ${NOT_VIABLE_VERDICTS.map((v) => `"${v}"`).join(' | ')}`,
-    '}',
-    'verdict is required when viable is false and says what should happen to the task:',
-    ...VERDICTS.filter((v) => NOT_VIABLE_VERDICTS.includes(v.label)).map(
-      (v) => `- ${v.label}: ${v.meaning}`,
-    ),
-  ].join('\n')
-}
-
-export function verifyViabilityPrompt(ctx: PromptContext): string {
-  const parts = [
-    `Decide whether task ${ctx.task.id}: ${ctx.task.title} still needs work in this repository.`,
-    '',
-    'The current directory is a worktree based on the base branch; the repository state',
-    'here is what the task would be implemented against. Inspect it and report whether the',
-    'task is still viable.',
-  ]
-  if (ctx.task.description.trim() !== '') parts.push('', ctx.task.description.trim())
-  parts.push(...attachmentsBlock(ctx.attachments))
-  parts.push('', 'Reply with the JSON object only.')
   return parts.join('\n')
 }
 

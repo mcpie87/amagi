@@ -1,20 +1,12 @@
-import type { ExecResult } from '@amagi/core'
-import { directWorkflowSteps, workflowAtom, workflowDemoStep } from '@amagi/core/workflow'
+import { incompleteWorkflow, workflowAtom } from '@amagi/core/workflow'
 import { Link, useBlocker, useNavigate, useSearch } from '@tanstack/react-router'
 import { CircleCheck, Pencil, Plus, Trash2 } from 'lucide-react'
 
 import { type FormEvent, useEffect, useEffectEvent, useId, useState } from 'react'
+import { PILL } from '../badges.tsx'
 import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { Button } from '../components/ui/button.tsx'
-import { useDashboard } from '../store.tsx'
-import {
-  deleteWorkflow,
-  getWorkflows,
-  recordWorkflowDemo,
-  runWorkflow,
-  type SavedWorkflow,
-  saveWorkflow,
-} from '../workflows-api.ts'
+import { deleteWorkflow, getWorkflows, type SavedWorkflow, saveWorkflow } from '../workflows-api.ts'
 import { input, secondary } from './settings-ui.tsx'
 import {
   readWorkflow,
@@ -63,16 +55,12 @@ export function validateWorkflowSearch(search: Record<string, unknown>): {
 }
 
 export function WorkflowsView() {
-  const runForm = useId()
   const atomCategoryList = useId()
   const navigate = useNavigate()
   const { confirm } = useAlertDialog()
   const { tab, workflow: linkedId } = useSearch({ strict: false })
   const editing = tab === 'editor'
   const atoms = tab === 'atoms'
-  const { repos, selected: selectedRepo } = useDashboard()
-  const [actionRepo, setActionRepo] = useState<string>()
-  const [demoTaskId, setDemoTaskId] = useState('')
   const [workflows, setWorkflows] = useState<SavedWorkflow[] | null>(null)
   const [checked, setChecked] = useState(new Set<string>())
   const [selectedId, setSelectedId] = useState<string>()
@@ -88,14 +76,8 @@ export function WorkflowsView() {
   const [atomSource, setAtomSource] = useState('')
   const [draft, setDraft] = useState<WorkflowDraft>(newLibraryWorkflow)
   const [busy, setBusy] = useState(false)
-  const [running, setRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<{ message: string; exiting: boolean } | null>(null)
-  const [runResult, setRunResult] = useState<{
-    workflow: SavedWorkflow
-    output?: ExecResult
-    error?: string
-  }>()
   const savedAtoms = atoms
     ? workflows?.filter(({ workflow }) => workflowAtom(workflow.graph))
     : undefined
@@ -112,16 +94,6 @@ export function WorkflowsView() {
     category !== (original?.category ?? 'task') ||
     atomCategory !== (original?.atomCategory ?? '') ||
     draft !== (original?.workflow ?? newLibraryWorkflow)
-  const canRun =
-    selected !== undefined && directWorkflowSteps(selected.workflow.graph) !== undefined
-  const canDemo = selected !== undefined && workflowDemoStep(selected.workflow.graph) !== undefined
-  const repo = actionRepo ?? selectedRepo ?? ''
-  const execution = runResult?.workflow === selected ? runResult : undefined
-  const output = execution?.output
-  const runError =
-    execution?.error ??
-    (output && output.exitCode !== 0 ? `Workflow exited with code ${output.exitCode}.` : undefined)
-  const runStatus = output?.exitCode === 0 ? 'Workflow finished.' : undefined
   useBlocker({
     disabled: !dirty && !busy,
     enableBeforeUnload: dirty,
@@ -164,9 +136,7 @@ export function WorkflowsView() {
     setAtomCategory(entry?.atomCategory ?? '')
     setDraft(entry?.workflow ?? newLibraryWorkflow)
     setSelectedId(entry?.id)
-    setDemoTaskId('')
     setEditorVersion((version) => version + 1)
-    setRunResult(undefined)
     edit()
   }
 
@@ -249,44 +219,6 @@ export function WorkflowsView() {
       setStatus({ message: `Saved ${saved.name}.`, exiting: false })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not save workflow.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const run = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (running || busy || dirty || selected === undefined || !canRun) return
-    const data = new FormData(event.currentTarget)
-    const inputs = Object.fromEntries(
-      (selected.workflow.inputs ?? []).map((name) => [name, String(data.get(name) ?? '')]),
-    )
-    edit()
-    setRunResult(undefined)
-    setRunning(true)
-    try {
-      const output = await runWorkflow(selected.id, inputs)
-      setRunResult({ workflow: selected, output })
-    } catch (cause) {
-      setRunResult({
-        workflow: selected,
-        error: cause instanceof Error ? cause.message : 'Could not run workflow.',
-      })
-    } finally {
-      setRunning(false)
-    }
-  }
-
-  const demo = async () => {
-    const id = demoTaskId.trim()
-    if (!canDemo || busy || dirty || !repo || !id) return
-    edit()
-    setBusy(true)
-    try {
-      await recordWorkflowDemo(repo, id, selected.id)
-      await navigate({ to: '/tasks/$id', params: { id }, search: { repo } })
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not start demo recording.')
     } finally {
       setBusy(false)
     }
@@ -380,17 +312,12 @@ export function WorkflowsView() {
           Atoms
         </Link>
       </nav>
-      {(loadError !== null || error !== null || (editing && runError !== undefined)) && (
+      {(loadError !== null || error !== null) && (
         <p
           role="alert"
           className="shrink-0 py-1 pr-4 pl-14 text-sm whitespace-pre-line text-red-ink md:pl-4"
         >
-          {loadError ?? error ?? runError}
-        </p>
-      )}
-      {editing && runStatus !== undefined && (
-        <p role="status" className="shrink-0 py-1 pr-4 pl-14 text-sm text-emerald-ink md:pl-4">
-          {runStatus}
+          {loadError ?? error}
         </p>
       )}
       {status !== null && (
@@ -406,24 +333,6 @@ export function WorkflowsView() {
           <CircleCheck aria-hidden="true" className="size-5 shrink-0 text-emerald-ink" />
           <span>{status.message}</span>
         </div>
-      )}
-      {editing && canRun && (
-        <form id={runForm} key={selected.id} onSubmit={(event) => void run(event)}>
-          {!!selected.workflow.inputs?.length && (
-            <fieldset
-              aria-label="Standalone run inputs"
-              className="flex flex-wrap gap-2 border-b border-line py-2 pr-3 pl-14 text-sm md:pl-3"
-              disabled={busy || dirty || running}
-            >
-              {selected.workflow.inputs.map((name) => (
-                <label key={name}>
-                  {name}
-                  <input className={input} name={name} required />
-                </label>
-              ))}
-            </fieldset>
-          )}
-        </form>
       )}
       {catalog !== null ? (
         <section
@@ -739,6 +648,7 @@ export function WorkflowsView() {
                 {workflows.map((entry) => {
                   const { id, name, category, workflow } = entry
                   const counts = workflowCounts(workflow)
+                  const incomplete = incompleteWorkflow(workflow)
                   return (
                     <tr key={id} className={checked.has(id) ? 'bg-raised' : 'hover:bg-raised/40'}>
                       <td className="px-2 py-3 text-center sm:px-4">
@@ -766,6 +676,14 @@ export function WorkflowsView() {
                           className="block px-2 py-3 wrap-anywhere text-fg-strong hover:underline sm:px-4"
                         >
                           {name}
+                          {incomplete && (
+                            <span
+                              title={incomplete.reason}
+                              className={`${PILL} ml-2 bg-amber-soft text-amber-ink ring-amber-edge`}
+                            >
+                              Incomplete
+                            </span>
+                          )}
                         </Link>
                       </th>
                       <td className="px-2 py-3 text-fg-muted sm:px-4">
@@ -877,61 +795,6 @@ export function WorkflowsView() {
               <button className={secondary} type="submit" disabled={busy}>
                 {selected === undefined ? 'Save workflow' : 'Save changes'}
               </button>
-              {canRun && (
-                <button
-                  type="submit"
-                  form={runForm}
-                  className={secondary}
-                  disabled={busy || dirty || running}
-                >
-                  {running ? 'Running...' : 'Run workflow'}
-                </button>
-              )}
-              {canDemo && (
-                <>
-                  <label className="text-sm">
-                    Task repository
-                    <select
-                      className={input}
-                      value={repo}
-                      disabled={busy || dirty}
-                      onChange={(event) => {
-                        setActionRepo(event.target.value)
-                        setDemoTaskId('')
-                      }}
-                    >
-                      <option value="">Select a repository</option>
-                      {repos?.map(({ key, name }) => (
-                        <option key={key} value={key}>
-                          {name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="text-sm">
-                    Task ID
-                    <input
-                      className={input}
-                      value={demoTaskId}
-                      disabled={busy || dirty}
-                      onChange={(event) => setDemoTaskId(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
-                        event.preventDefault()
-                        void demo()
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className={secondary}
-                    disabled={busy || dirty || !repo || !demoTaskId.trim()}
-                    onClick={() => void demo()}
-                  >
-                    Record demo
-                  </button>
-                </>
-              )}
               {selected !== undefined && (
                 <button
                   className={`${secondary} text-red-ink`}
@@ -954,20 +817,7 @@ export function WorkflowsView() {
               }}
               workspace
               standaloneLaunch={category === 'task'}
-            >
-              {output !== undefined && (
-                <div className="text-sm" aria-live="polite">
-                  {output.stdout && (
-                    <pre className="whitespace-pre-wrap break-words">{output.stdout}</pre>
-                  )}
-                  {output.stderr && (
-                    <pre className="whitespace-pre-wrap break-words text-red-ink">
-                      {output.stderr}
-                    </pre>
-                  )}
-                </div>
-              )}
-            </WorkflowGraphEditor>
+            />
           </fieldset>
         </form>
       )}

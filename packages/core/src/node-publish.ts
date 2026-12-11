@@ -43,6 +43,8 @@ type ImportOptions = {
   delta: WorkspaceDelta
   taskId: string
   branch: string
+  /** The caller validated `branch` outside the task's `amagi/<id>-` namespace. */
+  anyBranch?: boolean
   signal: AbortSignal
   assertLive: () => void
 }
@@ -55,6 +57,7 @@ export async function materializeNodeDelta({
   delta,
   taskId,
   branch,
+  anyBranch = false,
   signal,
   assertLive,
 }: ImportOptions): Promise<WorktreeSpec & { release(): Promise<void>; exec: Exec }> {
@@ -62,7 +65,7 @@ export async function materializeNodeDelta({
   if (
     taskId !== pin.taskId ||
     delta.baseCommit !== base ||
-    !branch.startsWith(`amagi/${taskId}-`)
+    (!anyBranch && !branch.startsWith(`amagi/${taskId}-`))
   ) {
     throw new Error('Node delta does not match the pinned publication attempt')
   }
@@ -193,7 +196,23 @@ export async function materializeNodeDelta({
       return readFileSync(source, 'utf8')
     })
     if (tooling.length > 0) throw new Error('Node delta changes protected check tooling')
-    await checked(['switch', '-c', branch], path)
+    const existing = await safe(
+      ['git', 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`],
+      { cwd: repoRoot, signal },
+    )
+    let create = '-c'
+    if (anyBranch && existing.exitCode === 0) {
+      // Resetting the caller's branch loses nothing only when its tip is already on a remote.
+      const pushed = await checked([
+        'for-each-ref',
+        '--count=1',
+        `--contains=${existing.stdout.trim()}`,
+        'refs/remotes',
+      ])
+      if (pushed === '') throw new Error(`${branch} exists on the controller with unpushed commits`)
+      create = '-C'
+    }
+    await checked(['switch', create, branch], path)
     ownsBranch = true
     signal.throwIfAborted()
     assertLive()

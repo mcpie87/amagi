@@ -1,6 +1,7 @@
 import type { ProfileConfig, ProfileGroupConfig } from '@amagi/core/config'
 import {
   DEFAULT_WORKFLOW_NODE_WIDTH,
+  incompleteWorkflow,
   issueWorkflowSteps,
   MAX_WORKFLOW_COORDINATE,
   MAX_WORKFLOW_CUSTOM_STEPS,
@@ -18,7 +19,6 @@ import {
   type WorkflowStepKind,
   workflowAtom,
   workflowBlock,
-  workflowDemoStep,
   workflowNodeKinds,
   workflowRouteChoices,
   workflowRouteTarget,
@@ -101,12 +101,6 @@ const nodes: Record<WorkflowNode, Node> = {
     description: 'The fixer uses the implementation prompt plus the current review findings.',
     next: 'fixed',
   },
-  demo: {
-    title: 'Record demo',
-    prompt: 'demo',
-    description: 'Runs after the runner commits the reviewed work.',
-    next: 'demoDone',
-  },
   pullRequest: {
     title: 'Prepare PR',
     prompt: 'pullRequest',
@@ -171,11 +165,9 @@ const portsFor = (node: Node): readonly Port[] =>
 
 function workflowEditorMode(graph: WorkflowGraph, taskRunner = false) {
   const issueMode = !taskRunner && issueWorkflowSteps(graph) !== undefined
-  const standaloneAction = !taskRunner && workflowDemoStep(graph) !== undefined
   return {
     issueMode,
-    standaloneAction,
-    showBuiltIns: !graph.customOnly && !issueMode && !standaloneAction,
+    showBuiltIns: !graph.customOnly && !issueMode,
   }
 }
 
@@ -346,10 +338,7 @@ export function WorkflowGraphEditor({
   taskRunner?: boolean
   children?: ReactNode
 }) {
-  const { issueMode, standaloneAction, showBuiltIns } = workflowEditorMode(
-    workflow.graph,
-    taskRunner,
-  )
+  const { issueMode, showBuiltIns } = workflowEditorMode(workflow.graph, taskRunner)
   const [selection, setSelected] = useState<Selection>({ id: showBuiltIns ? 'plan' : 'start' })
   const [history, setHistory] = useState<{ current: WorkflowDraft; past: EditorSnapshot[] }>()
   const past = history?.current === workflow ? history.past : []
@@ -445,6 +434,7 @@ export function WorkflowGraphEditor({
   const prompt = custom ? undefined : node.prompt
   const roleNode = WORKFLOW_ROLE_NODES.find((id) => !custom && id === builtIn)
   const group = groups.find(({ group_name }) => group_name === workflow.profileGroup)
+  const incomplete = incompleteWorkflow(workflow)
   const roleField = (role: string | undefined, change: (role: string | undefined) => void) => (
     <div className="text-sm">
       <label htmlFor={`${marker}-role`}>Role</label>
@@ -454,7 +444,7 @@ export function WorkflowGraphEditor({
         value={role ?? ''}
         onChange={(event) => change(event.target.value || undefined)}
       >
-        <option value="">None (repository harness)</option>
+        <option value="">None</option>
         {role !== undefined && !roles.includes(role) && (
           <option value={role}>{role} (missing)</option>
         )}
@@ -466,15 +456,15 @@ export function WorkflowGraphEditor({
       </select>
       <p
         className={
-          group !== undefined && role !== undefined && group.roles[role] === undefined
+          role === undefined || (group !== undefined && group.roles[role] === undefined)
             ? 'text-red-ink'
             : 'text-fg-muted'
         }
       >
-        {group === undefined
-          ? 'Roles apply once Start selects a profile group.'
-          : role === undefined
-            ? 'Runs on the repository harness.'
+        {role === undefined
+          ? 'Select a role; the workflow cannot start without one.'
+          : group === undefined
+            ? 'Roles apply once Start selects a profile group.'
             : group.roles[role] === undefined
               ? `${group.group_name} has no profile for ${role}; the run will stop here.`
               : `Runs on ${group.roles[role]} in ${group.group_name}. Node runs use their Worker.`}
@@ -634,22 +624,18 @@ export function WorkflowGraphEditor({
     custom && insertConnection !== undefined ? wiringOutcome(custom, insertConnection) : undefined
   const insertAfter = selectedItem && insertPort ? targetFor(selectedItem, insertPort) : undefined
   const useAsBase = graph.customOnly && insertRoute === 'start' && steps.length === 0
-  const insertDemo =
-    insertRoute === 'clean' && (insertAfter === 'demo' || insertAfter === 'pullRequest')
   const insertSteps =
-    !standaloneAction &&
-    (insertOutcome !== undefined || (insertRoute !== undefined && supportsCustomSteps(insertRoute)))
+    insertOutcome !== undefined || (insertRoute !== undefined && supportsCustomSteps(insertRoute))
   const blocks =
-    !taskRunner && insertPort && (useAsBase || insertDemo || insertSteps)
+    !taskRunner && insertPort && (useAsBase || insertSteps)
       ? library?.filter(
           ({ id, workflow: block }) =>
             id !== workflowId &&
-            ((insertDemo && workflowDemoStep(block.graph) !== undefined) ||
-              (block.graph.steps?.every(({ kind }) => isEditableStepKind(kind)) !== false &&
-                (useAsBase ||
-                  (insertSteps &&
-                    (issueMode || !usesIssueWorkflowFeatures(block)) &&
-                    issueWorkflowSteps(block.graph) !== undefined)))),
+            block.graph.steps?.every(({ kind }) => isEditableStepKind(kind)) !== false &&
+            (useAsBase ||
+              (insertSteps &&
+                (issueMode || !usesIssueWorkflowFeatures(block)) &&
+                issueWorkflowSteps(block.graph) !== undefined)),
         )
       : undefined
   const selectSource = (id: string) => {
@@ -685,15 +671,6 @@ export function WorkflowGraphEditor({
   const insert = (block: TaskWorkflow) => {
     if (useAsBase) {
       editWorkflow(block)
-      return
-    }
-    const demo = insertDemo ? workflowDemoStep(block.graph) : undefined
-    if (demo !== undefined) {
-      editWorkflow({
-        ...workflow,
-        demo: demo.prompt,
-        graph: { ...graph, routes: { ...routes, clean: 'demo' } },
-      })
       return
     }
     if (!selectedItem) return
@@ -1147,6 +1124,10 @@ export function WorkflowGraphEditor({
                 const pill = kind === 'entry' || (kind === 'terminal' && !portRows)
                 const shape = pill ? 'rounded-full' : 'rounded-lg'
                 const resizeBar = pill ? 'after:inset-y-3' : 'after:inset-y-1'
+                const needs =
+                  id === 'start'
+                    ? incomplete?.profileGroup && 'Needs a profile group'
+                    : incomplete?.steps.includes(id) && 'Needs a role'
                 return (
                   <div
                     key={id}
@@ -1165,9 +1146,11 @@ export function WorkflowGraphEditor({
                         ? 'border-sky-ink'
                         : selectedId === id
                           ? 'border-amber-ink'
-                          : item.builtIn && portRows
-                            ? 'border-amber-edge'
-                            : 'border-line-strong'
+                          : needs
+                            ? 'border-red-ink'
+                            : item.builtIn && portRows
+                              ? 'border-amber-edge'
+                              : 'border-line-strong'
                     }`}
                   >
                     <span
@@ -1233,15 +1216,21 @@ export function WorkflowGraphEditor({
                     )}
                     <button
                       type="button"
-                      aria-label={
+                      aria-label={`${
                         item.custom?.sandboxImage
                           ? `${title} (Runs in sandbox)`
                           : discussion
                             ? `${title} (Discussion)`
                             : title
-                      }
+                      }${needs ? ` (${needs})` : ''}`}
                       aria-pressed={selectedId === id && selectedPort === undefined}
-                      title={connectable ? `Connect ${selectedPort?.label} to ${title}` : title}
+                      title={
+                        connectable
+                          ? `Connect ${selectedPort?.label} to ${title}`
+                          : needs
+                            ? `${title} (${needs})`
+                            : title
+                      }
                       className={`flex w-full cursor-grab flex-col items-center justify-center ${shape} px-1 text-sm font-medium text-fg-strong hover:bg-raised-strong active:cursor-grabbing ${
                         portRows ? 'h-[38px]' : 'h-[60px]'
                       }`}
@@ -1457,7 +1446,7 @@ export function WorkflowGraphEditor({
                   editWorkflow({ ...workflow, profileGroup: event.target.value || undefined })
                 }
               >
-                <option value="">None (repository harness)</option>
+                <option value="">None</option>
                 {workflow.profileGroup !== undefined && group === undefined && (
                   <option value={workflow.profileGroup}>{workflow.profileGroup} (missing)</option>
                 )}
@@ -1467,8 +1456,9 @@ export function WorkflowGraphEditor({
                   </option>
                 ))}
               </select>
-              <span className="text-fg-muted">
+              <span className={incomplete?.profileGroup ? 'text-red-ink' : 'text-fg-muted'}>
                 Agent steps run on the profile their role maps to in this group.
+                {incomplete?.profileGroup && ' The workflow cannot start without one.'}
               </span>
             </label>
           )}
@@ -1542,11 +1532,9 @@ export function WorkflowGraphEditor({
                 </div>
               )
             })}
-            {custom.kind !== 'recordDemo' && (
-              <button type="button" className={secondary} onClick={() => addConnection(custom)}>
-                Add connection
-              </button>
-            )}
+            <button type="button" className={secondary} onClick={() => addConnection(custom)}>
+              Add connection
+            </button>
           </fieldset>
         ) : selectedItem && selectedItem.ports.length > 0 ? (
           <fieldset className="space-y-2">
@@ -1726,9 +1714,7 @@ export function WorkflowGraphEditor({
                 updateStep(custom.id, { profile: next === '' ? undefined : next })
               }}
             >
-              <option value="">
-                {group === undefined ? 'Default (repository harness)' : 'From role'}
-              </option>
+              <option value="">From role</option>
               {custom.profile !== undefined &&
                 !profiles.some(({ profile_name }) => profile_name === custom.profile) && (
                   <option value={custom.profile}>{custom.profile} (missing)</option>
@@ -1783,13 +1769,7 @@ export function WorkflowGraphEditor({
         {custom?.kind === 'closeIssue' && (
           <p className="text-sm text-fg-muted">Close the Beads issue that started this workflow.</p>
         )}
-        {custom?.kind === 'recordDemo' && (
-          <p className="text-sm text-fg-muted">Record on a task with a clean worktree.</p>
-        )}
-        {(custom?.kind === 'agent' ||
-          custom?.kind === 'human' ||
-          custom?.kind === 'recordDemo' ||
-          prompt !== undefined) && (
+        {(custom?.kind === 'agent' || custom?.kind === 'human' || prompt !== undefined) && (
           <label className="flex grow flex-col text-sm">
             {custom?.kind === 'human' ? 'Instructions for operator' : 'Agent instructions'}
             <textarea

@@ -62,16 +62,7 @@ export function registryPath(): string {
   return join(stateHome(), 'amagi', 'registry.json')
 }
 
-/**
- * Per-run scratch dir under the state home. The git shim appends rejected
- * agent calls to `rejected-git.jsonl` here; the channel task drains that into
- * task events.
- */
+/** Per-run scratch dir under the state home. */
 export function runStateDir(taskId: string): string {
   return join(stateHome(), 'amagi-agent', 'runs', taskId)
-}
-
-/** The git shim's rejected-call log for one task's run, drained by the runner. */
-export function rejectedGitLogPath(taskId: string): string {
-  return join(runStateDir(taskId), 'rejected-git.jsonl')
 }

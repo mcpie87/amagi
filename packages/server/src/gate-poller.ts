@@ -1,4 +1,5 @@
 import { errMsg, type Store, type Tracker } from '@amagi/core'
+import { recordAnswer } from '@amagi/core/questions'
 import { startPoller } from './poller.ts'
 
 export type GatePollerOptions = {
@@ -38,20 +39,7 @@ export function startGatePoller({
         if (!resolved) continue
         // The web answer handler resolves the gate right after recording the real answer.
         if (!store.unansweredQuestions().some((q) => q.id === question.id)) continue
-        store.append(question.taskId, {
-          type: 'question.answered',
-          questionId: question.id,
-          answer: '',
-          via: 'gate',
-        })
-        const task = store.task(question.taskId)
-        if (task?.state === 'awaiting_answer') {
-          store.append(question.taskId, {
-            type: 'task.state',
-            from: 'awaiting_answer',
-            to: 'implementing',
-          })
-        }
+        recordAnswer(store, question, '', 'gate')
       } catch (err) {
         console.warn(`gate poll ${question.id}: ${errMsg(err)}`)
       }

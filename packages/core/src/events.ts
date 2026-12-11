@@ -346,6 +346,8 @@ export const EventBody = z.discriminatedUnion('type', [
     stepSeq: z.number().int(),
     outcome: z.string(),
     message: z.string().optional(),
+    /** What the step added to later steps' context, so a resumed run can replay it. */
+    output: z.string().optional(),
   }),
   z.object({
     type: z.literal('workflow.finished'),
@@ -460,11 +462,6 @@ export const EventBody = z.discriminatedUnion('type', [
     url: z.string().nullable(),
   }),
   z.object({ type: z.literal('commit.created'), sha: z.string(), subject: z.string() }),
-  /** Demo videos the demo agent recorded; `url` is the forge upload, null when it failed or is unsupported. */
-  z.object({
-    type: z.literal('demo.recorded'),
-    clips: z.array(z.object({ name: z.string().min(1), url: z.string().nullable() })),
-  }),
   z.object({ type: z.literal('pr.created'), url: z.string(), number: z.number().int() }),
   z.object({ type: z.literal('pr.closed'), reason: z.string() }),
   z.object({ type: z.literal('pr.status'), mergeStatus: MergeStatus }),

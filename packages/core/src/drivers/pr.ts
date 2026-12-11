@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import { basename } from 'node:path'
 import type { Config } from '../config.ts'
 import type { MergeStatus } from '../events.ts'
 import { exec as defaultExec, type Exec, execOk } from '../exec.ts'
@@ -104,11 +103,6 @@ export type PrDriver = {
   removeLabel(cwd: string, number: number, label: string): Promise<void>
   /** Delete a branch on the remote; a branch already gone is not an error. */
   deleteBranch(cwd: string, remote: string, branch: string): Promise<void>
-  /**
-   * Upload a file to the repository before any PR exists and return a URL a
-   * PR description can link. Absent on forges without such an API.
-   */
-  uploadFile?: ((cwd: string, path: string) => Promise<string>) | undefined
 }
 
 /**
@@ -974,20 +968,6 @@ function gitlabPr(exec: Exec, forgeRemote: string): PrDriver {
     },
     async deleteBranch(cwd, remote, branch) {
       await deleteRemoteBranch(exec, cwd, remote, branch, 'gitlab')
-    },
-    async uploadFile(cwd, path) {
-      const form = new FormData()
-      // Bun ignores the filename argument for a Bun.file blob and sends its full path.
-      form.append('file', new File([await Bun.file(path).arrayBuffer()], basename(path)))
-      const endpoint = await forge(cwd)
-      const uploaded = (await endpoint.json(
-        'POST',
-        `projects/${encodeURIComponent(endpoint.ownerRepo)}/uploads`,
-        form,
-      )) as Record<string, unknown>
-      // full_path is host-absolute; older GitLab answers only the project-relative url.
-      const fullPath = text(uploaded.full_path)
-      return fullPath === '' ? text(uploaded.url) : `${endpoint.base}${fullPath}`
     },
   }
 }

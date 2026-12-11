@@ -1,5 +1,5 @@
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
 import * as z from 'zod'
 import { matchForgeRemote } from './drivers/forge-cred.ts'
@@ -67,8 +67,6 @@ export const HarnessConfig = z.object({
 })
 
 export const ReviewConfig = z.object({
-  enabled: z.boolean().default(false),
-  harness: HarnessConfig.optional(),
   maxRounds: z.number().int().min(1).default(3),
   threshold: FindingSeverity.default('major'),
   finalPass: z.boolean().default(false),
@@ -88,18 +86,10 @@ export function resolveHarnessKind(
     : HarnessConfig.parse({ kind })
 }
 
-/**
- * The profile a workflow role runs on; undefined for no role, which runs on the repository harness.
- * Throws when the group is gone or does not map the role: there is no fallback profile.
- */
-export function resolveGroupProfile(
-  config: Config,
-  group: string,
-  role: string | undefined,
-): ProfileConfig | undefined {
+/** The profile a group maps a role to. Throws when the group is gone or does not map the role: there is no fallback profile. */
+export function resolveGroupProfile(config: Config, group: string, role: string): ProfileConfig {
   const entry = config.profile_groups.find(({ group_name }) => group_name === group)
   if (entry === undefined) throw new Error(`unknown profile group ${group}`)
-  if (role === undefined) return undefined
   const target = entry.roles[role]
   if (target === undefined)
     throw new Error(`profile group ${group} has no profile for role ${role}`)
@@ -327,45 +317,6 @@ export const Config = z
     })
   })
 export type Config = z.infer<typeof Config>
-
-function harnessInstalled(kind: z.infer<typeof HarnessKind>): boolean {
-  const path = process.env.PATH ?? ''
-  return path.split(delimiter).some((dir) => {
-    try {
-      accessSync(join(dir, kind), constants.X_OK)
-      return true
-    } catch {
-      return false
-    }
-  })
-}
-
-function defaultReviewerKind(
-  implementKind: z.infer<typeof HarnessKind>,
-): z.infer<typeof HarnessKind> | undefined {
-  return HarnessKind.options.find(
-    (candidate) => candidate !== implementKind && harnessInstalled(candidate),
-  )
-}
-
-/** Resolve the review harness, choosing an installed kind other than implement by default. */
-export function reviewerHarnessConfig(config: Config): Config['harness']['implement'] {
-  const configured = config.review.harness
-  if (configured) return configured
-  const kind = defaultReviewerKind(config.harness.implement.kind)
-  if (!kind) {
-    throw new Error(
-      `review.enabled is true but no reviewer harness is configured or installed with a kind different from ${config.harness.implement.kind}`,
-    )
-  }
-  return HarnessConfig.parse({ kind })
-}
-
-/** The repository must enable review. */
-export function activeReviewerConfig(config: Config): Config['harness']['implement'] | undefined {
-  if (!config.review.enabled) return undefined
-  return reviewerHarnessConfig(config)
-}
 
 type Json = Record<string, unknown>
 

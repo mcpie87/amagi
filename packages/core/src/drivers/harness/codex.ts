@@ -53,7 +53,7 @@ type RolloutLine = {
 /** Input context of a thread's latest model request, or null when unknown. */
 export type CodexContextReader = (threadId: string) => number | null
 
-const codexHome = (): string => process.env.CODEX_HOME ?? join(homedir(), '.codex')
+export const codexHome = (): string => process.env.CODEX_HOME ?? join(homedir(), '.codex')
 
 /**
  * Tails codex's rollout file ($CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<thread

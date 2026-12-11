@@ -196,6 +196,7 @@ function runnerStatus(): RunnerStatus {
     tasks,
     startedAt,
     resources: {},
+    queued: [],
     totalSeats: 1,
     busySeats: 0,
     fleet: [],
@@ -305,7 +306,6 @@ Bun.serve({
             name: nodeTitle,
             category: 'task',
             workflow: TaskWorkflow.parse({
-              demo: 'Demo',
               pullRequest: 'Open a merge request',
               maxReviewRounds: 1,
               plan: 'Plan',

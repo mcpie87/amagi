@@ -1,15 +1,12 @@
-import { errMsg } from '@amagi/core/errors'
 import { fmtBytes, fmtDuration } from '@amagi/core/format'
-import { type NodeFleetEntry, nodeWorkerChoices } from '@amagi/core/node-operator-api'
-import { Link, useNavigate } from '@tanstack/react-router'
-import { Download, Eye, EyeOff, Play, Plus, RefreshCw, RotateCcw } from 'lucide-react'
-import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
+import type { NodeFleetEntry } from '@amagi/core/node-operator-api'
+import { Link } from '@tanstack/react-router'
+import { Download, Eye, EyeOff, Plus, RefreshCw, RotateCcw } from 'lucide-react'
+import { useEffect, useId, useState } from 'react'
 import { apiBase } from '../api.ts'
 import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
 import { Checkbox } from '../components/ui/checkbox.tsx'
-import { pollOk, usePoll } from '../hub-client.ts'
 import { EmptyState, Icon, Time } from '../ui.tsx'
-import { getWorkflows, type SavedWorkflow, startWorkflowTask } from '../workflows-api.ts'
 import {
   createExecutionNode,
   deleteExecutionNode,
@@ -581,11 +578,7 @@ function OverviewTab({ node, fleet }: { node: NodeFleetEntry; fleet: NodeFleet }
                 </div>
                 <span
                   className={`wn-pill ${
-                    assignment.state === 'active'
-                      ? 'wn-tone-ready'
-                      : assignment.state === 'offered'
-                        ? 'wn-tone-busy'
-                        : 'wn-tone-error'
+                    assignment.state === 'active' ? 'wn-tone-ready' : 'wn-tone-error'
                   }`}
                 >
                   {assignment.state}
@@ -736,203 +729,6 @@ function OverviewTab({ node, fleet }: { node: NodeFleetEntry; fleet: NodeFleet }
   )
 }
 
-function StartWorkflowDialog({
-  node,
-  fleet,
-  onClose,
-  onStarted,
-}: {
-  node: NodeFleetEntry
-  fleet: NodeFleet
-  onClose: () => void
-  onStarted: (repo: string, id: string) => void
-}) {
-  const id = useId()
-  const dialog = useRef<HTMLDialogElement>(null)
-  const allowedRepos = node.allowedRepos.map((key) => ({
-    key,
-    name: fleet.repos.find((entry) => entry.key === key)?.name ?? key,
-  }))
-  const [repo, setRepo] = useState(allowedRepos[0]?.key ?? '')
-  const [workflows, setWorkflows] = useState<SavedWorkflow[] | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [workflowId, setWorkflowId] = useState('')
-  const [starting, setStarting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    dialog.current?.showModal()
-  }, [])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void getWorkflows(controller.signal).then(
-      (entries) => {
-        if (controller.signal.aborted) return
-        const standalone = entries
-          .filter(({ category, workflow }) => category === 'task' && workflow.graph.customOnly)
-          .sort((a, b) => a.name.localeCompare(b.name))
-        setWorkflows(standalone)
-        setWorkflowId((current) =>
-          current !== '' && standalone.some((entry) => entry.id === current)
-            ? current
-            : (standalone[0]?.id ?? ''),
-        )
-      },
-      (cause: unknown) => {
-        if (!controller.signal.aborted) setLoadError(errMsg(cause))
-      },
-    )
-    return () => controller.abort()
-  }, [])
-
-  const selectedWorkflow = workflows?.find((entry) => entry.id === workflowId)
-  const nodePoll = usePoll(
-    repo !== '' && selectedWorkflow !== undefined
-      ? `${apiBase}/api/repos/${encodeURIComponent(repo)}/node-workers?workflowId=${encodeURIComponent(selectedWorkflow.id)}&standalone=1`
-      : null,
-    4000,
-  )
-  const choices = pollOk(nodePoll)
-    ? (nodeWorkerChoices.safeParse(nodePoll.body).data?.choices ?? []).filter(
-        (choice) => choice.nodeId === node.id,
-      )
-    : []
-  const readyChoice = choices.find((choice) => choice.reason === null)
-  const unavailableReason =
-    nodePoll !== undefined && readyChoice === undefined
-      ? (choices.find((choice) => choice.reason !== null)?.reason ??
-        'No ready worker profile on this node.')
-      : null
-  const canStart =
-    !starting && repo !== '' && selectedWorkflow !== undefined && readyChoice !== undefined
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!canStart) return
-    setError(null)
-    setStarting(true)
-    const inputs = Object.fromEntries(
-      (selectedWorkflow.workflow.inputs ?? []).map((name) => [name, '']),
-    )
-    try {
-      const { id: taskId } = await startWorkflowTask(repo, selectedWorkflow.id, inputs, {
-        assignment: { nodeId: node.id, workerId: readyChoice.workerId },
-      })
-      onStarted(repo, taskId)
-    } catch (cause) {
-      setError(errMsg(cause))
-      setStarting(false)
-    }
-  }
-
-  return (
-    <dialog
-      ref={dialog}
-      aria-labelledby={`${id}-title`}
-      onCancel={(event) => {
-        event.preventDefault()
-        if (!starting) onClose()
-      }}
-      className="m-auto w-[calc(100%-2rem)] max-w-md rounded-xl border border-line-strong bg-surface p-0 text-fg shadow-xl backdrop:bg-black/60"
-    >
-      <form onSubmit={(event) => void submit(event)}>
-        <div className="border-b border-line px-5 py-4">
-          <h2 id={`${id}-title`} className="text-base font-semibold text-fg-strong">
-            Start workflow on {node.id}
-          </h2>
-        </div>
-        <fieldset disabled={starting} className="min-w-0 space-y-4 p-5">
-          <label className="block text-sm text-fg-muted">
-            Repository
-            <select
-              className="mt-1 w-full rounded border border-line-strong bg-sunken px-3 py-2 text-sm text-fg-strong"
-              value={repo}
-              onChange={(event) => {
-                setRepo(event.target.value)
-                setError(null)
-              }}
-              required
-            >
-              {allowedRepos.length === 0 ? (
-                <option value="">No repositories allowed on this node</option>
-              ) : (
-                allowedRepos.map((entry) => (
-                  <option key={entry.key} value={entry.key}>
-                    {entry.name}
-                  </option>
-                ))
-              )}
-            </select>
-          </label>
-
-          <label className="block text-sm text-fg-muted">
-            Workflow
-            <select
-              className="mt-1 w-full rounded border border-line-strong bg-sunken px-3 py-2 text-sm text-fg-strong"
-              value={workflowId}
-              onChange={(event) => {
-                setWorkflowId(event.target.value)
-                setError(null)
-              }}
-              required
-            >
-              {workflows === null ? (
-                <option value="">Loading workflows...</option>
-              ) : workflows.length === 0 ? (
-                <option value="">No standalone Task workflows</option>
-              ) : (
-                workflows.map((entry) => (
-                  <option key={entry.id} value={entry.id}>
-                    {entry.name}
-                  </option>
-                ))
-              )}
-            </select>
-          </label>
-
-          {loadError !== null && (
-            <p role="alert" className="text-sm text-red-ink">
-              Could not load workflows: {loadError}
-            </p>
-          )}
-
-          {workflows !== null && workflows.length === 0 && (
-            <p className="text-sm text-fg-muted">
-              Create a standalone Task workflow in{' '}
-              <Link to="/workflows" className="text-sky-ink underline" onClick={onClose}>
-                Workflows
-              </Link>
-              .
-            </p>
-          )}
-
-          {unavailableReason !== null && (
-            <p role="status" className="text-sm text-red-ink">
-              {unavailableReason}
-            </p>
-          )}
-
-          {error !== null && (
-            <p role="alert" className="text-sm text-red-ink">
-              {error}
-            </p>
-          )}
-        </fieldset>
-        <div className="flex justify-end gap-2 border-t border-line bg-sunken/40 px-5 py-3">
-          <button type="button" className="wn-btn" disabled={starting} onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="wn-btn wn-btn-primary" disabled={!canStart}>
-            <Play className="size-3.5" />
-            {starting ? 'Starting...' : 'Start workflow'}
-          </button>
-        </div>
-      </form>
-    </dialog>
-  )
-}
-
 function NodeInspector({
   node,
   fleet,
@@ -944,7 +740,6 @@ function NodeInspector({
   onSaved,
   onRevoke,
   onDelete,
-  onStartWorkflow,
 }: {
   node: NodeFleetEntry
   fleet: NodeFleet
@@ -956,7 +751,6 @@ function NodeInspector({
   onSaved: () => void
   onRevoke: () => void
   onDelete: () => void
-  onStartWorkflow: () => void
 }) {
   const [tab, setTab] = useState<DetailTab>(initialTab)
   const { health, status } = node
@@ -1000,29 +794,6 @@ function NodeInspector({
           </div>
           {status !== 'Revoked' ? (
             <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                className="wn-btn wn-btn-primary"
-                disabled={
-                  busy ||
-                  !isOnlineStatus(status) ||
-                  status === 'Draining' ||
-                  node.allowedRepos.length === 0
-                }
-                title={
-                  !isOnlineStatus(status)
-                    ? 'Node is offline'
-                    : status === 'Draining'
-                      ? 'Node is draining'
-                      : node.allowedRepos.length === 0
-                        ? 'Allow a repository in Setup before starting a workflow'
-                        : undefined
-                }
-                onClick={onStartWorkflow}
-              >
-                <Play className="size-3.5" />
-                Start workflow
-              </button>
               <button
                 type="button"
                 className="wn-btn wn-btn-danger"
@@ -1165,7 +936,6 @@ function NodeInspector({
 }
 
 export function WorkerNodesView() {
-  const navigate = useNavigate()
   const { confirm } = useAlertDialog()
   const { fleet, loadError, refresh } = useNodeFleet()
   const [filter, setFilter] = useState<NodeFilter>('all')
@@ -1173,7 +943,6 @@ export function WorkerNodesView() {
   const [initialDetailTab, setInitialDetailTab] = useState<DetailTab>('overview')
   const [actionError, setActionError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [startingWorkflowOn, setStartingWorkflowOn] = useState<string | null>(null)
   const [registeredNotice, setRegisteredNotice] = useState<{
     id: string
     token: string | null
@@ -1419,30 +1188,10 @@ export function WorkerNodesView() {
               onSaved={refresh}
               onRevoke={() => void handleRevoke(selectedNode)}
               onDelete={() => void handleDelete(selectedNode)}
-              onStartWorkflow={() => setStartingWorkflowOn(selectedNode.id)}
             />
           )}
         </div>
       )}
-      {fleet !== null &&
-        startingWorkflowOn !== null &&
-        (() => {
-          const target = nodes.find((entry) => entry.id === startingWorkflowOn)
-          if (target === undefined || target.status === 'Revoked') return null
-          return (
-            <StartWorkflowDialog
-              key={target.id}
-              node={target}
-              fleet={fleet}
-              onClose={() => setStartingWorkflowOn(null)}
-              onStarted={(repo, id) => {
-                setStartingWorkflowOn(null)
-                refresh()
-                void navigate({ to: '/tasks/$id', params: { id }, search: { repo } })
-              }}
-            />
-          )
-        })()}
     </div>
   )
 }

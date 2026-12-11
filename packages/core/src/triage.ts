@@ -304,7 +304,7 @@ export class Triage {
   ): Promise<string> {
     switch (decision.action) {
       case 'implement':
-        return `Start implementation manually: amagi run ${issue.id} --harness <kind> --model <model> --workflow <file>`
+        return `Start implementation manually: amagi run ${issue.id} --workflow <file>`
       case 'decompose':
         return this.actionDecompose(issue, decision)
       case 'close':

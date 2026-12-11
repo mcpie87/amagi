@@ -16,7 +16,14 @@ import {
   writeGlobalConfig,
 } from '@amagi/core'
 import { NODE_LEASE_TTL_MS, NodeRegistry } from '@amagi/core/node-registry'
-import { TaskWorkflow, WORKFLOW_PLAN_QUESTION_PREFIX } from '@amagi/core/workflow'
+import { NODE_QUESTION_PREFIX } from '@amagi/core/questions'
+import {
+  TaskWorkflow,
+  WORKFLOW_HUMAN_QUESTION_PREFIX,
+  WORKFLOW_PLAN_QUESTION_PREFIX,
+  WORKFLOW_ROLE_NODES,
+  type WorkflowCustomStep,
+} from '@amagi/core/workflow'
 import { createApp } from './app.ts'
 import { testWorkspaces } from './test-util.ts'
 import { workflowLibraryPath, writeWorkflowLibrary } from './workflow-library.ts'
@@ -24,6 +31,7 @@ import { workflowLibraryPath, writeWorkflowLibrary } from './workflow-library.ts
 const secret = 'fixture-operator-session'
 const nodeId = 'fixture-node'
 const workerId = 'fixture-worker'
+const reviewerId = 'fixture-reviewer'
 const repo = 'project'
 const task: TrackerTask = {
   id: 'bd-1',
@@ -40,10 +48,69 @@ const graph = TaskWorkflow.parse({
   implement: 'Make the change',
   review: 'Review the edit',
   maxReviewRounds: 1,
-  demo: 'Do not record a demo',
   pullRequest: 'Summarize the update',
+  profileGroup: 'fixture',
+  roles: Object.fromEntries(
+    WORKFLOW_ROLE_NODES.map((node) => [node, node === 'review' ? 'Reviewer' : 'Implementer']),
+  ),
 })
+const profiles = [workerId, reviewerId].map((profile_name) => ({
+  profile_name,
+  harness: 'codex' as const,
+  model: 'fixture-model',
+  effort: 'medium' as const,
+}))
 const workflow = { ...graph, graph: { ...graph.graph, routes: { clean: 'pullRequest' as const } } }
+const step = (
+  kind: WorkflowCustomStep['kind'],
+  title: string,
+  next?: string,
+  more: Partial<WorkflowCustomStep> = {},
+): WorkflowCustomStep => ({
+  id: crypto.randomUUID(),
+  kind,
+  title,
+  prompt: `${title} for the fixture`,
+  position: { x: 0, y: 0 },
+  ...(next === undefined ? {} : { next }),
+  ...more,
+})
+// A human step, then an agent step pinned to the reviewer's profile, before the built-in plan.
+const survey = step('agent', 'Survey', 'plan', { role: 'Implementer', profile: reviewerId })
+const confirm = step('human', 'Confirm scope', survey.id)
+const stepsWorkflow = TaskWorkflow.parse({
+  ...workflow,
+  graph: {
+    ...workflow.graph,
+    routes: { ...workflow.graph.routes, start: confirm.id },
+    steps: [confirm, survey],
+  },
+})
+// An operator discussion before the built-in plan.
+const discuss = step('agent', 'Discuss scope', 'plan', {
+  role: 'Implementer',
+  discussion: 'read-only',
+})
+const discussionWorkflow = TaskWorkflow.parse({
+  ...workflow,
+  graph: {
+    ...workflow.graph,
+    routes: { ...workflow.graph.routes, start: discuss.id },
+    steps: [discuss],
+  },
+})
+const closeIssue = step('closeIssue', 'Close issue')
+const openMergeRequest = step('openMergeRequest', 'Open merge request', closeIssue.id)
+const check = step('terminal', 'Check branch', openMergeRequest.id, { command: 'fixture-check' })
+const issueWorkflow = TaskWorkflow.parse({
+  ...graph,
+  inputs: ['BRANCH'],
+  graph: {
+    ...graph.graph,
+    routes: { start: check.id },
+    steps: [check, openMergeRequest, closeIssue],
+  },
+})
 const fixtureFile = fileURLToPath(new URL('./node-workflow-fixture.ts', import.meta.url))
 
 async function waitFor<T>(
@@ -64,12 +131,16 @@ const cases = [
   ['apply', 'pr_open', 'gitlab'],
   ['apply', 'pr_open', 'github'],
   ['apply', 'pr_open', 'forgejo'],
+  ['question', 'pr_open', 'gitlab'],
   ['checks', 'needs_human', 'gitlab'],
   ['reject', 'needs_human', 'gitlab'],
   ['empty', 'no_pr', 'gitlab'],
   ['unsafe', 'needs_human', 'gitlab'],
   ['stop', 'cancelled', 'gitlab'],
-  ['disconnect', 'needs_human', 'gitlab'],
+  ['disconnect', 'pr_open', 'gitlab'],
+  ['steps', 'pr_open', 'gitlab'],
+  ['discussion', 'pr_open', 'gitlab'],
+  ['issue', 'done', 'gitlab'],
 ] as const satisfies readonly (readonly [string, TaskState, Config['forge']['kind']])[]
 
 test.each(cases)(
@@ -87,6 +158,7 @@ test.each(cases)(
     let claimed = false
     let claims = 0
     let released = false
+    let closed: string | undefined
     const tracker: Tracker = {
       kind: 'fixture',
       leaseTtlMs: 300_000,
@@ -117,7 +189,9 @@ test.each(cases)(
       async release() {
         released = true
       },
-      async close() {},
+      async close(_id, reason) {
+        closed = reason
+      },
       async openGate() {
         return { id: 'fixture-gate', advisory: true }
       },
@@ -138,13 +212,24 @@ test.each(cases)(
         return null
       },
       async createPr(opts: CreatePrOptions) {
+        publications.push(opts)
+        if (scenario === 'issue') {
+          // An issue workflow's merge request carries what its terminal step changed on the node.
+          expect(opts).toMatchObject({
+            branch: 'topic',
+            base: 'main',
+            labels: ['amagi', 'amagi/task'],
+          })
+          expect(opts.cwd.startsWith(`${worktreeRoot}/`)).toBe(true)
+          expect(readFileSync(join(opts.cwd, 'topic.txt'), 'utf8')).toBe('Topic change\n')
+          return { number: 7, url: 'https://example.invalid/project/publication/7' }
+        }
         opts.beforeWrite?.()
         expect(opts.cwd.startsWith(`${worktreeRoot}/`)).toBe(true)
         expect(opts.cwd.startsWith(`${nodeRoot}/`)).toBe(false)
         expect(process.env.GITLAB_TOKEN).toBe('controller-only-fixture-token')
         expect(readFileSync(join(opts.cwd, 'README.md'), 'utf8')).toBe('Updated on the node\n')
         expect(readFileSync(join(opts.cwd, 'binary.data'))).toEqual(Buffer.from([0, 0xff, 1, 0]))
-        publications.push(opts)
         return { number: 7, url: 'https://example.invalid/project/publication/7' }
       },
     }
@@ -157,14 +242,9 @@ test.each(cases)(
     const config = Config.parse({
       repo: { baseBranch: 'main', worktreeRoot },
       forge: { kind },
-      review: { enabled: true },
-      profiles: [
-        {
-          profile_name: workerId,
-          harness: 'codex',
-          model: 'fixture-model',
-          effort: 'medium',
-        },
+      profiles,
+      profile_groups: [
+        { group_name: 'fixture', roles: { Implementer: workerId, Reviewer: reviewerId } },
       ],
     })
     const runner = new RunService({
@@ -177,9 +257,6 @@ test.each(cases)(
       forge,
       nodes,
       seats: nodes.seats,
-      makeHarness() {
-        throw new Error('Explicit node run reached the local harness')
-      },
     })
     const app = createApp({ workspaces: ws.workspaces, runner, runnerRepo: repo, nodes, secret })
     let replayed = false
@@ -234,18 +311,9 @@ test.each(cases)(
       mkdirSync(nodeRoot, { recursive: true })
       await git('clone', '--quiet', '--mirror', workspace.root, mirror)
       const tokenFile = join(nodeRoot, 'token')
-      const enrollment = { id: nodeId, repos: [repo], workers: [workerId] }
+      const enrollment = { id: nodeId, repos: [repo], workers: [workerId, reviewerId] }
       if (scenario === 'apply') {
-        writeGlobalConfig({
-          profiles: [
-            {
-              profile_name: workerId,
-              harness: 'codex',
-              model: 'fixture-model',
-              effort: 'medium',
-            },
-          ],
-        })
+        writeGlobalConfig({ profiles })
         ws.workspaces.refreshConfig(new Set(['profiles']), repo)
         expect((await post('/api/fleet/nodes', { ...enrollment, repos: ['unknown'] })).status).toBe(
           400,
@@ -270,7 +338,10 @@ test.each(cases)(
           nodes: [
             { id: nodeId, token, status: 'Offline', allowedRepos: [repo], lastHeartbeat: null },
           ],
-          workers: [{ id: workerId, seat: '', repos: [repo] }],
+          workers: [
+            { id: reviewerId, seat: '', repos: [repo] },
+            { id: workerId, seat: '', repos: [repo] },
+          ],
         })
         writeFileSync(tokenFile, `${token}\n`, { flag: 'wx', mode: 0o600 })
       } else {
@@ -290,6 +361,7 @@ repos:
   ${repo}: ${JSON.stringify(mirror)}
 workers:
   ${workerId}: fixture-profile
+  ${reviewerId}: fixture-profile
 profiles:
   fixture-profile:
     kind: codex
@@ -307,7 +379,19 @@ limits:
       )
       const workflowId = crypto.randomUUID()
       writeWorkflowLibrary(workflowLibraryPath(), [
-        { id: workflowId, name: 'Fixture coding workflow', category: 'task', workflow },
+        {
+          id: workflowId,
+          name: 'Fixture coding workflow',
+          category: 'task',
+          workflow:
+            scenario === 'steps'
+              ? stepsWorkflow
+              : scenario === 'discussion'
+                ? discussionWorkflow
+                : scenario === 'issue'
+                  ? issueWorkflow
+                  : workflow,
+        },
       ])
       node = startNode()
       await waitFor('node readiness', () => {
@@ -318,70 +402,125 @@ limits:
           throw new Error(await new Response(node.stderr).text(), { cause: error })
         throw error
       })
-      if (scenario === 'apply') {
-        const path = `/api/repos/${repo}/node-workers?workflowId=${workflowId}`
-        const response = await operator(path, 'GET')
-        expect(response.status).toBe(200)
-        expect(await response.json()).toEqual({
-          choices: [{ nodeId, workerId, name: workerId, seat: null, reason: null }],
-        })
-      }
       const started = await post(`/api/repos/${repo}/runs`, {
         taskId: task.id,
         workflowId,
-        assignment: { nodeId, workerId },
+        ...(scenario === 'issue' ? { inputs: { BRANCH: 'topic' } } : {}),
       })
       expect({ status: started.status, body: await started.json() }).toEqual({
         status: 201,
         body: { taskId: task.id },
       })
-      const plan = await waitFor('operator plan approval', () =>
-        store.openQuestions(task.id).find(({ id }) => id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)),
-      )
-      expect(plan.question).toContain('Update the enclosed fixture.')
-      expect(store.task(task.id)?.executionNode).toMatchObject({
-        nodeId,
-        workerId,
-        seat: 'codex',
-      })
-      expect(publications).toHaveLength(0)
-      if (scenario === 'apply') {
-        const response = await operator('/api/fleet/nodes', 'GET')
-        expect(await response.json()).toMatchObject({
-          nodes: [
-            {
-              id: nodeId,
-              status: 'Busy',
-              slots: 1,
-              lastHeartbeat: expect.any(Number),
-              health: {
-                hostname: hostname(),
-                reportedAt: expect.any(Number),
-                cpu: { cores: expect.any(Number) },
-                memory: { totalBytes: expect.any(Number), usedBytes: expect.any(Number) },
-                storage: { totalBytes: expect.any(Number), usedBytes: expect.any(Number) },
-              },
-              assignments: [{ repo, taskId: task.id, workerId, seat: 'codex' }],
-            },
-          ],
-        })
-      }
-
-      if (scenario === 'stop') {
-        expect((await post(`/api/repos/${repo}/runs/${task.id}/stop`)).status).toBe(200)
-        expect(released).toBe(true)
-      } else if (scenario === 'disconnect') {
-        node.kill('SIGKILL')
-        await node.exited
-        offset = NODE_LEASE_TTL_MS + 1_000
-      } else {
+      if (scenario === 'steps') {
+        const human = await waitFor('workflow human step', () =>
+          store
+            .openQuestions(task.id)
+            .find(({ id }) => id.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX)),
+        )
+        expect(human.question).toContain('Confirm scope for the fixture')
         const answer = await post(
-          `/api/repos/${repo}/tasks/${task.id}/questions/${plan.id}/answer`,
-          {
-            answer: scenario === 'reject' ? 'Reject' : 'Approve',
-          },
+          `/api/repos/${repo}/tasks/${task.id}/questions/${human.id}/answer`,
+          { answer: 'Keep it to the README' },
         )
         expect(answer.status).toBe(200)
+      }
+      if (scenario === 'discussion') {
+        // The node reports the waiting discussion on its renewals and applies replies from them.
+        const discussed = async (
+          state: 'waitingForOpening' | 'waitingForReply',
+          action: 'reply' | 'finishDiscussion',
+          message: string,
+        ) => {
+          const waiting = await waitFor(state, async () => {
+            const active = (await runner.status()).tasks[task.id]?.activeStep
+            return active?.state === state ? active : null
+          })
+          const response = await post(`/api/repos/${repo}/runs/${task.id}/intervention`, {
+            action,
+            stepId: waiting.id,
+            message,
+          })
+          expect(response.status).toBe(202)
+        }
+        await discussed('waitingForOpening', 'reply', 'Which file changes?')
+        await discussed('waitingForReply', 'finishDiscussion', 'Only the README changes')
+      }
+      if (scenario !== 'issue') {
+        const plan = await waitFor('operator plan approval', () =>
+          store
+            .openQuestions(task.id)
+            .find(({ id }) => id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)),
+        )
+        expect(plan.question).toContain('Update the enclosed fixture.')
+        expect(store.task(task.id)?.executionNode).toMatchObject({
+          nodeId,
+          workerId,
+          seat: 'codex',
+        })
+        expect(publications).toHaveLength(0)
+        if (scenario === 'apply') {
+          const response = await operator('/api/fleet/nodes', 'GET')
+          expect(await response.json()).toMatchObject({
+            nodes: [
+              {
+                id: nodeId,
+                status: 'Busy',
+                slots: 1,
+                lastHeartbeat: expect.any(Number),
+                health: {
+                  hostname: hostname(),
+                  reportedAt: expect.any(Number),
+                  cpu: { cores: expect.any(Number) },
+                  memory: { totalBytes: expect.any(Number), usedBytes: expect.any(Number) },
+                  storage: { totalBytes: expect.any(Number), usedBytes: expect.any(Number) },
+                },
+                assignments: [{ repo, taskId: task.id, workerId, seat: 'codex' }],
+              },
+            ],
+          })
+        }
+
+        if (scenario === 'stop') {
+          expect((await post(`/api/repos/${repo}/runs/${task.id}/stop`)).status).toBe(200)
+          expect(released).toBe(true)
+        } else if (scenario === 'disconnect') {
+          node.kill('SIGKILL')
+          await node.exited
+          offset = NODE_LEASE_TTL_MS + 1_000
+        } else {
+          const answer = await post(
+            `/api/repos/${repo}/tasks/${task.id}/questions/${plan.id}/answer`,
+            {
+              answer: scenario === 'reject' ? 'Reject' : 'Approve',
+            },
+          )
+          expect(answer.status).toBe(200)
+        }
+        if (scenario === 'disconnect') {
+          // The lost lease requeued the task; a restarted node claims the next epoch,
+          // restores the snapshot and asks for plan approval again.
+          node = startNode()
+          const resumedPlan = await waitFor('resumed plan approval', () =>
+            store
+              .openQuestions(task.id)
+              .find(({ id }) => id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX) && id !== plan.id),
+          )
+          const answer = await post(
+            `/api/repos/${repo}/tasks/${task.id}/questions/${resumedPlan.id}/answer`,
+            { answer: 'Approve' },
+          )
+          expect(answer.status).toBe(200)
+        }
+        if (scenario === 'question') {
+          const asked = await waitFor('node question', () =>
+            store.openQuestions(task.id).find(({ id }) => id.startsWith(NODE_QUESTION_PREFIX)),
+          )
+          const answer = await post(
+            `/api/repos/${repo}/tasks/${task.id}/questions/${asked.id}/answer`,
+            { answer: 'Name it beta' },
+          )
+          expect(answer.status).toBe(200)
+        }
       }
 
       const result = await waitFor(expected, () => {
@@ -392,7 +531,56 @@ limits:
       await waitFor('runner cleanup', async () =>
         (await runner.status()).running.length === 0 ? true : null,
       )
-      if (scenario === 'apply') {
+      const agents = store
+        .events({ taskId: task.id })
+        .flatMap((event) => (event.type === 'agent.started' ? [event] : []))
+      // Each step runs on the profile its role maps to through the group.
+      if (expected === 'pr_open')
+        expect(new Set(agents.map(({ role, profile }) => `${role}:${profile}`))).toEqual(
+          new Set([
+            `verify:${workerId}`,
+            `implement:${workerId}`,
+            `review:${reviewerId}`,
+            // The pinned step runs on its pinned profile instead of its role's.
+            ...(scenario === 'steps' ? [`verify:${reviewerId}`] : []),
+          ]),
+        )
+      if (scenario === 'issue') {
+        expect(agents).toEqual([])
+        expect(publications).toHaveLength(1)
+        expect(result.prNumber).toBe(7)
+        expect(closed).toBe('Workflow opened https://example.invalid/project/publication/7')
+        expect(
+          store
+            .events({ taskId: task.id })
+            .some(
+              (event) => event.type === 'checks.output' && event.text.includes('Fixture check'),
+            ),
+        ).toBe(true)
+      } else if (scenario === 'question' || scenario === 'steps' || scenario === 'disconnect') {
+        expect(publications).toHaveLength(1)
+      } else if (scenario === 'discussion') {
+        expect(publications).toHaveLength(1)
+        expect(
+          store
+            .events({ taskId: task.id })
+            .flatMap((event) =>
+              event.type === 'workflow.discussion.message'
+                ? [`${event.author}: ${event.text}`]
+                : [],
+            ),
+        ).toEqual([
+          'operator: Which file changes?',
+          'agent: Fixture result.',
+          'summary: Only the README changes',
+        ])
+      }
+      if (scenario === 'question') {
+        // The answer resumes the session that asked, on the same node workspace.
+        expect(
+          agents.filter(({ role }) => role === 'implement').map(({ resumed }) => resumed),
+        ).toEqual([false, true])
+      } else if (scenario === 'apply') {
         expect(publications).toHaveLength(1)
         expect(result.prNumber).toBe(7)
         expect(replayed).toBe(true)
@@ -413,27 +601,21 @@ limits:
           (
             await operator(`/api/fleet/nodes/${nodeId}/permissions`, 'PUT', {
               repos: [repo],
-              workers: [workerId],
+              workers: [workerId, reviewerId],
             })
           ).status,
         ).toBe(204)
         expect((await operator(`/api/fleet/nodes/${nodeId}`, 'DELETE')).status).toBe(204)
         expect((await post('/api/fleet/nodes', enrollment)).status).toBe(409)
-      } else {
+      } else if (expected !== 'pr_open' && scenario !== 'issue') {
         expect(publications).toHaveLength(0)
         expect(result.prNumber).toBeNull()
       }
       if (scenario === 'checks') expect(result.checksOk).toBe(false)
       if (scenario === 'unsafe') expect(result.statusReason).toContain('protected path')
       if (scenario === 'disconnect') {
-        expect(result.statusReason).toContain('lost its lease: expired')
-        expect(nodes.listAssignments()[0]?.state).toBe('quarantined')
-        node = startNode()
-        await waitFor('reconnected node cleanup', () =>
-          nodes.listAssignments().length === 0 ? true : null,
-        )
         expect(claims).toBe(1)
-        expect(publications).toHaveLength(0)
+        expect(nodes.listAssignments()).toHaveLength(0)
       }
     } finally {
       await runner.dispose()

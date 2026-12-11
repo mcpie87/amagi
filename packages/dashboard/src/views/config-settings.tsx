@@ -97,13 +97,6 @@ const FIELDS: Record<EditableSettingPath, Field> = {
     label: 'Max cost per task, USD (0 = unbounded)',
     kind: 'number',
   },
-  'review.harness': {
-    group: 'Review',
-    label: 'Reviewer harness',
-    help: 'Unset picks a reviewer worker or an installed harness other than the implementer.',
-    kind: 'harness',
-    optional: true,
-  },
   'review.threshold': {
     group: 'Review',
     label: 'Blocking severity',

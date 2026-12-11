@@ -3,12 +3,17 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createCommitBundle } from '@amagi/core/node-checkout'
 import {
   NodeProtocolError,
+  nodeCompletion,
   nodeEvents,
   nodeHello,
   nodeId,
+  nodeLeaseRequest,
   nodePoll,
-  nodeStopCompletion,
+  nodePublish,
+  nodeSnapshotFile,
   nodeToken,
+  nodeTrackerCall,
+  nodeUpload,
 } from '@amagi/core/node-protocol'
 import type { NodeRegistry } from '@amagi/core/node-registry'
 import { type Context, Hono } from 'hono'
@@ -22,6 +27,7 @@ export type NodeRouteEnv = {
 }
 
 const MAX_BODY_BYTES = 1024 * 1024
+const MAX_PUBLISH_BYTES = 18 * 1024 * 1024
 const POLL_TICK_MS = 250
 const BEARER = /^Bearer (\S+)$/i
 const utf8 = new TextDecoder('utf-8', { fatal: true })
@@ -49,8 +55,8 @@ export function loopbackNodeBindings(
   return bindings
 }
 
-async function jsonBody(req: Request): Promise<unknown> {
-  if (Number(req.headers.get('content-length')) > MAX_BODY_BYTES) {
+async function jsonBody(req: Request, maxBytes: number): Promise<unknown> {
+  if (Number(req.headers.get('content-length')) > maxBytes) {
     throw new BodyTooLarge()
   }
   if (req.body === null) throw new SyntaxError('missing body')
@@ -62,7 +68,7 @@ async function jsonBody(req: Request): Promise<unknown> {
       const { done, value } = await reader.read()
       if (done) break
       bytes += value.byteLength
-      if (bytes > MAX_BODY_BYTES) {
+      if (bytes > maxBytes) {
         void reader.cancel().catch(() => undefined)
         throw new BodyTooLarge()
       }
@@ -83,7 +89,10 @@ async function jsonBody(req: Request): Promise<unknown> {
 
 class BodyTooLarge extends Error {}
 
-const nodeBundleRequest = z.strictObject({ leaseId: nodeToken })
+const nodeBundleRequest = z.strictObject({
+  leaseId: nodeToken,
+  snapshot: nodeSnapshotFile.optional(),
+})
 
 export function createNodeRoutes(
   nodes: NodeRegistry | undefined,
@@ -99,6 +108,7 @@ export function createNodeRoutes(
         input: output<S>,
         c: NodeContext,
       ) => Response | Promise<Response>,
+      maxBytes = MAX_BODY_BYTES,
     ) =>
     async (c: NodeContext) => {
       c.header('Cache-Control', 'no-store')
@@ -111,7 +121,7 @@ export function createNodeRoutes(
       }
       let body: unknown
       try {
-        body = await jsonBody(c.req.raw)
+        body = await jsonBody(c.req.raw, maxBytes)
       } catch (err) {
         if (err instanceof BodyTooLarge) return c.json({ error: 'node request too large' }, 413)
         return c.json({ error: 'invalid node JSON' }, 400)
@@ -154,17 +164,59 @@ export function createNodeRoutes(
     )
     .post(
       '/v1/:node/complete',
-      post(nodeStopCompletion, (registry, id, input, c) => c.json(registry.complete(id, input))),
+      post(nodeCompletion, (registry, id, input, c) => c.json(registry.complete(id, input))),
+    )
+    .post(
+      '/v1/:node/spec',
+      post(nodeLeaseRequest, (registry, id, input, c) => c.json(registry.spec(id, input.leaseId))),
+    )
+    .post(
+      '/v1/:node/park',
+      post(nodeLeaseRequest, (registry, id, input, c) =>
+        c.json(registry.parkOwned(id, input.leaseId)),
+      ),
+    )
+    .post(
+      '/v1/:node/publish',
+      post(
+        nodePublish,
+        async (registry, id, input, c) =>
+          c.json(await registry.publish(id, input, c.req.raw.signal)),
+        MAX_PUBLISH_BYTES,
+      ),
+    )
+    .post(
+      '/v1/:node/upload',
+      post(
+        nodeUpload,
+        async (registry, id, input, c) =>
+          c.json(await registry.upload(id, input, c.req.raw.signal)),
+        MAX_PUBLISH_BYTES,
+      ),
+    )
+    .post(
+      '/v1/:node/tracker',
+      post(
+        nodeTrackerCall,
+        async (registry, id, input, c) =>
+          c.json(await registry.tracker(id, input, c.req.raw.signal)),
+        // An openMergeRequest call carries the node's patch.
+        MAX_PUBLISH_BYTES,
+      ),
     )
     .post(
       '/v1/:node/bundle',
       post(nodeBundleRequest, async (registry, id, input, c) => {
         const lease = registry.activeLease(id, input.leaseId)
         const repoPath = repoPathFor?.(lease.repo)
-        if (repoPath === undefined) {
+        let bundle: Uint8Array
+        if (input.snapshot !== undefined) {
+          bundle = registry.snapshot(id, input.leaseId, input.snapshot)
+        } else if (repoPath === undefined) {
           return c.json({ error: 'repository not available on controller' }, 404)
+        } else {
+          bundle = await createCommitBundle(repoPath, lease.base, c.req.raw.signal)
         }
-        const bundle = await createCommitBundle(repoPath, lease.base, c.req.raw.signal)
         return new Response(Buffer.from(bundle), {
           status: 200,
           headers: {

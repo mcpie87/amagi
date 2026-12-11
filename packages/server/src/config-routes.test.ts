@@ -34,6 +34,7 @@ const runner = (running: string[]): RunServiceApi => ({
     running,
     startedAt: {},
     resources: {},
+    queued: [],
     tasks: {},
     autoQueue: false,
   }),
@@ -71,7 +72,6 @@ test('reads every editable setting, the server bind and the persona names', asyn
   expect(body.values['loop.maxRunMinutes']).toBe(0)
   expect('loop.maxCheckRounds' in body.values).toBe(false)
   expect(Object.keys(body.values).some((key) => key.startsWith('checks.'))).toBe(false)
-  expect(body.values['review.harness']).toBeNull()
   expect(body.server).toEqual({ host: '127.0.0.1', port: 7777 })
   expect(body.personas).toEqual(['bot'])
 })

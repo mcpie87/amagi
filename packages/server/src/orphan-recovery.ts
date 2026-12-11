@@ -5,8 +5,6 @@ import {
   isTerminal,
   killTree,
   Lease,
-  type LiveRun,
-  loadLiveRuns,
   pidAlive,
   type Store,
   type TaskState,
@@ -30,7 +28,6 @@ const STALLED_STATES: readonly TaskState[] = [
 export type OrphanRecoveryOptions = {
   /** How often a surviving agent is checked for exit. */
   pollMs?: number
-  liveRuns?: () => LiveRun[]
   exec?: Exec
 }
 
@@ -47,8 +44,7 @@ const DEFAULT_POLL_MS = 5_000
  * can start the tasks again in their preserved worktrees. Only safe on a fresh
  * server, which owns no runs yet.
  *
- * Tasks of a live `amagi run` CLI process are left alone. So is a task whose
- * agent outlived the previous server: reclaiming it would start a second agent
+ * A task whose agent outlived the previous server: reclaiming it would start a second agent
  * in the same worktree while the first keeps working and holds its seat.
  * Recovery keeps that task's lease alive until the agent exits, then reclaims
  * it for a manual restart. A task taken out of the
@@ -56,7 +52,7 @@ const DEFAULT_POLL_MS = 5_000
  */
 export function recoverOrphanedRuns(
   workspace: { key: string; store: Store; tracker: Tracker },
-  { pollMs = DEFAULT_POLL_MS, liveRuns = loadLiveRuns, exec }: OrphanRecoveryOptions = {},
+  { pollMs = DEFAULT_POLL_MS, exec }: OrphanRecoveryOptions = {},
 ): OrphanRecovery {
   const { store, tracker } = workspace
   const watched = new Map<string, { agent: UnfinishedAgent; lease: Lease }>()
@@ -139,14 +135,8 @@ export function recoverOrphanedRuns(
   }
 
   const ready = (async () => {
-    const live = new Set(
-      liveRuns()
-        .filter((run) => run.repoKey === workspace.key && pidAlive(run.pid))
-        .map((run) => run.taskId),
-    )
     for (const task of store.stalledTasks(STALLED_STATES, Number.MAX_SAFE_INTEGER)) {
       if (stopped) return
-      if (live.has(task.id)) continue
       if (store.task(task.id)?.executionNode !== undefined) {
         await reclaim(task.id, 'the controller restarted')
         continue

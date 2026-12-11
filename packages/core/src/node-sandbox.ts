@@ -44,7 +44,13 @@ export type NodeSandbox = {
   label: string
   run(
     command: string,
-    opts?: { readOnly?: boolean; env?: Record<string, string>; signal?: AbortSignal },
+    opts?: {
+      readOnly?: boolean
+      env?: Record<string, string>
+      signal?: AbortSignal
+      /** A local Podman image to run in instead of the node's tools image. */
+      image?: string
+    },
   ): Promise<ExecResult>
   stop(): Promise<void>
 }
@@ -385,12 +391,9 @@ class Attempt implements NodeSandbox {
     }
   }
 
-  run(
-    command: string,
-    opts: { readOnly?: boolean; env?: Record<string, string>; signal?: AbortSignal } = {},
-  ): Promise<ExecResult> {
+  run(command: string, opts: Parameters<NodeSandbox['run']>[1] = {}): Promise<ExecResult> {
     const pending = this.tail.then(() =>
-      this.execute(command, opts.readOnly ?? false, opts.env, opts.signal),
+      this.execute(command, opts.readOnly ?? false, opts.env, opts.signal, opts.image),
     )
     this.tail = pending.catch(() => undefined)
     return pending
@@ -401,6 +404,7 @@ class Attempt implements NodeSandbox {
     readOnly: boolean,
     env?: Record<string, string>,
     requested?: AbortSignal,
+    image?: string,
   ): Promise<ExecResult> {
     const closing = this.closing.signal
     const signal = requested ? AbortSignal.any([closing, requested]) : closing
@@ -429,7 +433,7 @@ class Attempt implements NodeSandbox {
       bind(this.git(), '/workspace/.git', true),
       '--entrypoint=/bin/sh',
       '--',
-      this.image,
+      image === undefined ? this.image : await localImage(this.podman, image),
       '-c',
       command,
     ])

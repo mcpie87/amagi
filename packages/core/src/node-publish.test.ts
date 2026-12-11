@@ -42,7 +42,7 @@ beforeEach(async () => {
 
 afterEach(() => rmSync(root, { force: true, recursive: true }))
 
-async function materialize(patch: string) {
+async function materialize(patch: string, target = branch) {
   const pin: NodeLease = {
     nodeId: 'node-test',
     repo: 'repo-one',
@@ -55,6 +55,7 @@ async function materialize(patch: string) {
     leaseId: 'x'.repeat(43),
     base,
     expiresAt: Date.now() + 60_000,
+    epoch: 1,
   }
   return materializeNodeDelta({
     repoRoot: cwd,
@@ -62,7 +63,8 @@ async function materialize(patch: string) {
     pin,
     delta: { baseCommit: base, patch },
     taskId: pin.taskId,
-    branch,
+    branch: target,
+    anyBranch: target !== branch,
     signal: new AbortController().signal,
     assertLive() {},
   })
@@ -91,6 +93,24 @@ test('imports binary additions and deletions at the pinned base without running 
     await published.release()
   }
   expect(existsSync(published.path)).toBe(false)
+})
+
+test('reuses an existing BRANCH only when its tip is already on a remote', async () => {
+  writeFileSync(join(cwd, 'story.txt'), 'after\n')
+  await git('add', '--all')
+  const patch = await git('diff', '--cached', '--binary', '--no-renames')
+  await git('reset', '-q', '--hard')
+  await git('commit', '-q', '--allow-empty', '-m', 'Local only')
+  await git('branch', 'feature', 'HEAD')
+  await git('reset', '-q', '--hard', base)
+  await expect(materialize(patch, 'feature')).rejects.toThrow('unpushed commits')
+  await git('update-ref', 'refs/remotes/origin/feature', 'feature')
+  const published = await materialize(patch, 'feature')
+  try {
+    expect(readFileSync(join(published.path, 'story.txt'), 'utf8')).toBe('after\n')
+  } finally {
+    await published.release()
+  }
 })
 
 test.each(['attributes', 'symlink'] as const)(

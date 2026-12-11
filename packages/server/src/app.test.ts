@@ -38,7 +38,6 @@ import {
   HARDCODED_EFFORTS,
   HARDCODED_MODELS,
   HarnessKind,
-  killTree,
   loadConfig,
   prForgeRouter,
   repoConfigPath,
@@ -50,12 +49,13 @@ import {
   TaskWorkflow,
   WORKFLOW_HUMAN_QUESTION_PREFIX,
   WORKFLOW_PLAN_QUESTION_PREFIX,
+  WORKFLOW_ROLE_NODES,
 } from '@amagi/core/workflow'
 import { WorktreePool } from '@amagi/core/worktree-pool'
 import { hc } from 'hono/client'
 import { type AppType, createApp, type ServerDeps } from './app.ts'
 import { type TestWorkspaces, testWorkspaces } from './test-util.ts'
-import { createWorkflowAutomation, runWorkflowCommand } from './workflow-automation.ts'
+import { createWorkflowAutomation } from './workflow-automation.ts'
 
 let ws: TestWorkspaces
 let store: Store
@@ -826,8 +826,9 @@ describe('issue mutations', () => {
         implement: 'Implement the approved plan',
         review: 'Review the patch',
         maxReviewRounds: 1,
-        demo: 'Demonstrate the change',
         pullRequest: 'Summarize the change',
+        profileGroup: 'default',
+        roles: Object.fromEntries(WORKFLOW_ROLE_NODES.map((node) => [node, 'Implementer'])),
       })
       const binding = { workflowId: crypto.randomUUID(), label: 'amagi:implement' }
       writeFileSync(
@@ -848,19 +849,6 @@ describe('issue mutations', () => {
                 labels: task.labels ?? [],
                 inputs: task.workflowInputs ?? {},
               })),
-            async claim(id) {
-              const task = await tracker.get(id)
-              if (!task) return null
-              return { ...task, labels: task.labels ?? [], inputs: task.workflowInputs ?? {} }
-            },
-            release: (id) => tracker.release(id),
-            runCommand: runWorkflowCommand,
-            openMergeRequest: async () => {
-              throw new Error('Not an issue workflow')
-            },
-            closeIssue: async () => {
-              throw new Error('Not an issue workflow')
-            },
             async startTask(id) {
               started.push(id)
               return { ok: true, taskId: id }
@@ -924,12 +912,6 @@ describe('issue mutations', () => {
       const terminalIssue = await submit({ queue: { ...binding, inputs: { GREETING } } })
       expect(terminalIssue.status).toBe(201)
       expect(tracker.created).toHaveLength(3)
-      await automation.tick()
-      expect(automation.state().runs[0]).toMatchObject({
-        issueId: ((await terminalIssue.json()) as BeadsIssue).id,
-        status: 'succeeded',
-        stdout: GREETING,
-      })
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -1208,6 +1190,7 @@ describe('POST /api/repos/:repo/tasks/:id/reclaim', () => {
           running: ['bd-1'],
           startedAt: {},
           resources: {},
+          queued: [],
           tasks: {},
           autoQueue: false,
         }),
@@ -1606,6 +1589,7 @@ describe('POST /api/repos/:repo/tasks/:id/retry', () => {
           running: ['bd-1'],
           startedAt: {},
           resources: {},
+          queued: [],
           tasks: {},
           autoQueue: false,
         }),
@@ -1899,6 +1883,7 @@ describe('POST /api/repos/:repo/tasks/:id/close', () => {
           running: ['bd-1'],
           startedAt: { 'bd-1': 1720000000000 },
           resources: {},
+          queued: [],
           tasks: {},
           autoQueue: false,
         }),
@@ -1954,6 +1939,7 @@ describe('POST /api/repos/:repo/tasks/:id/close', () => {
           running: ['bd-1'],
           startedAt: {},
           resources: {},
+          queued: [],
           tasks: {},
           autoQueue: false,
         }),
@@ -2295,15 +2281,12 @@ describe('POST /api/repos/:repo/tasks/:id/chat', () => {
 describe('runner endpoints', () => {
   const manualRun = {
     taskId: 'bd-1',
-    harness: 'codex',
-    model: 'gpt-5.6-luna',
     workflow: {
       plan: 'Propose the smallest change.',
       planReview: 'Check the plan for regressions.',
       implement: 'Implement the approved plan.',
       review: 'Review the patch.',
       maxReviewRounds: 2,
-      demo: 'Demonstrate the change.',
       pullRequest: 'Summarize what changed.',
     },
   } as const
@@ -2318,6 +2301,7 @@ describe('runner endpoints', () => {
       running: [],
       startedAt: {},
       resources: {},
+      queued: [],
       tasks: {},
       autoQueue: false,
     }),
@@ -2352,6 +2336,7 @@ describe('runner endpoints', () => {
           running: ['bd-1'],
           startedAt: { 'bd-1': 1720000000000 },
           resources: { 'bd-1': { processes: 3, rssBytes: 1048576, cpuMs: 4200 } },
+          queued: [],
           tasks: {},
           autoQueue: false,
         }),
@@ -2368,56 +2353,10 @@ describe('runner endpoints', () => {
       running: ['bd-1'],
       startedAt: { 'bd-1': 1720000000000 },
       resources: { 'bd-1': { processes: 3, rssBytes: 1048576, cpuMs: 4200 } },
+      queued: [],
       tasks: {},
       autoQueue: false,
     })
-  })
-
-  test('GET /api/runner merges a live foreground worker into the slots', async () => {
-    const proc = Bun.spawn(['sleep', '30'], { stdout: 'ignore' })
-    try {
-      app = operatorApp({
-        workspaces: ws.workspaces,
-        runner: stubRunner(),
-        liveRuns: () => [
-          {
-            pid: proc.pid,
-            repoKey: 'repo1',
-            repoName: 'repo1',
-            taskId: 'bd-9',
-            title: 'just-run worker',
-            harness: 'claude',
-            model: 'sonnet',
-            effort: null,
-            startedAt: 1720000000000,
-          },
-        ],
-      })
-      const res = await app.request('/api/repos/repo1/runner')
-      expect(res.status).toBe(200)
-      const body = (await res.json()) as {
-        running: string[]
-        startedAt: Record<string, number>
-        tasks: Record<string, unknown>
-        resources: Record<string, unknown>
-      }
-      expect(body.running).toEqual(['bd-9'])
-      expect(body.startedAt['bd-9']).toBe(1720000000000)
-      expect(body.tasks['bd-9']).toEqual({
-        title: 'just-run worker',
-        harness: 'claude',
-        model: 'sonnet',
-        effort: null,
-        workerId: null,
-        workerName: null,
-        seat: 'claude',
-        waitingOnSeat: false,
-        adHoc: true,
-      })
-      expect(body.resources['bd-9']).toBeDefined()
-    } finally {
-      await killTree(proc.pid, { graceMs: 50 })
-    }
   })
 
   test('runner endpoints are 501 without a runner service', async () => {
@@ -2440,10 +2379,7 @@ describe('runner endpoints', () => {
     for (const body of [
       {},
       { ...manualRun, taskId: undefined },
-      { ...manualRun, harness: undefined },
-      { ...manualRun, harness: 'not-a-harness' },
-      { ...manualRun, model: undefined },
-      { ...manualRun, model: ' ' },
+      { ...manualRun, harness: 'codex' },
       { ...manualRun, workflow: undefined },
       { ...manualRun, workflow: { ...manualRun.workflow, planReview: ' ' } },
       {
@@ -2452,7 +2388,7 @@ describe('runner endpoints', () => {
           ...manualRun.workflow,
           graph: {
             ...TaskWorkflow.parse(manualRun.workflow).graph,
-            routes: { approved: 'publish', clean: 'demo', canRetry: 'fix' },
+            routes: { approved: 'publish', clean: 'pullRequest', canRetry: 'fix' },
           },
         },
       },
@@ -2462,18 +2398,11 @@ describe('runner endpoints', () => {
     }
     expect(launches).toEqual([])
 
-    const { taskId, ...opts } = manualRun
-    const normalized = { ...opts, workflow: TaskWorkflow.parse(opts.workflow) }
-    for (const effort of [{}, { effort: 'high' }]) {
-      const body = { ...manualRun, ...effort }
-      const res = await post('/api/repos/repo1/runs', JSON.stringify(body))
-      expect(res.status).toBe(201)
-      expect(await res.json()).toEqual({ taskId })
-    }
-    expect(launches).toEqual([
-      { taskId, opts: normalized },
-      { taskId, opts: { ...normalized, effort: 'high' } },
-    ])
+    const { taskId, workflow } = manualRun
+    const res = await post('/api/repos/repo1/runs', JSON.stringify(manualRun))
+    expect(res.status).toBe(201)
+    expect(await res.json()).toEqual({ taskId })
+    expect(launches).toEqual([{ taskId, opts: { workflow: TaskWorkflow.parse(workflow) } }])
   })
 
   test('POST /api/runs resolves a saved workflow and rejects a stale or ambiguous selection', async () => {
@@ -2523,113 +2452,7 @@ describe('runner endpoints', () => {
     }
   })
 
-  test('runs a saved issue workflow with inputs and records each terminal and tracker step', async () => {
-    const savedState = process.env.XDG_STATE_HOME
-    const state = mkdtempSync(join(tmpdir(), 'amagi-state-'))
-    process.env.XDG_STATE_HOME = state
-    const { taskId, workflow: base } = manualRun
-    const task: TrackerTask = {
-      id: taskId,
-      title: 'Print greeting then close',
-      description: '',
-      status: 'open',
-      priority: null,
-      type: null,
-      url: null,
-    }
-    const tracker = new FakeGateTracker()
-    tracker.ready = async () => [task]
-    let claims = 0
-    tracker.claim = async () => {
-      claims++
-      return task
-    }
-    const local = testWorkspaces(['repo1'], { trackerFor: () => tracker, forgeFor: () => null })
-    const events = local.store('repo1')
-    const finished = Promise.withResolvers<void>()
-    const unsubscribe = events.subscribe((event) => {
-      if (event.type === 'workflow.finished') finished.resolve()
-    })
-    try {
-      const workflowId = crypto.randomUUID()
-      const command = crypto.randomUUID()
-      const close = crypto.randomUUID()
-      const workflow = TaskWorkflow.parse({
-        ...base,
-        inputs: ['MESSAGE'],
-        graph: {
-          ...TaskWorkflow.parse(base).graph,
-          routes: { start: command },
-          steps: [
-            {
-              id: command,
-              title: 'Print',
-              kind: 'terminal',
-              prompt: 'Print the input.',
-              command: `printf '%s\\n' "$MESSAGE"`,
-              next: close,
-              position: { x: 120, y: 120 },
-            },
-            {
-              id: close,
-              title: 'Close',
-              kind: 'closeIssue',
-              prompt: 'Close the issue.',
-              position: { x: 240, y: 120 },
-            },
-          ],
-        },
-      })
-      mkdirSync(join(state, 'amagi'))
-      writeFileSync(
-        join(state, 'amagi', 'workflows.json'),
-        JSON.stringify([{ id: workflowId, name: 'Print and close', workflow }]),
-      )
-      app = operatorApp({ workspaces: local.workspaces })
-      const start = (inputs: Record<string, string>) =>
-        post('/api/repos/repo1/runs', JSON.stringify({ taskId, workflowId, inputs }))
-      expect((await start({})).status).toBe(409)
-      expect((await start({ MESSAGE: 'hi', EXTRA: 'no' })).status).toBe(409)
-      expect(claims).toBe(0)
-      const res = await start({ MESSAGE: 'hello $(not a shell command)' })
-      expect(res.status).toBe(201)
-      await finished.promise
-      const history = events.events({ taskId })
-      const startSeq = history.find((event) => event.type === 'workflow.started')?.seq
-      if (startSeq === undefined) throw new Error('missing workflow start')
-      const visits = history.filter((event) => event.type === 'workflow.step.started')
-      expect(visits.map(({ nodeId, kind }) => [nodeId, kind])).toEqual([
-        ['start', 'entry'],
-        [command, 'terminal'],
-        [close, 'closeIssue'],
-      ])
-      expect(visits.map(({ runSeq }) => runSeq)).toEqual([startSeq, startSeq, startSeq])
-      const output = history.find(
-        (event) =>
-          event.type === 'checks.output' && event.text === 'hello $(not a shell command)\n',
-      )
-      expect(output?.seq).toBeGreaterThan(visits[1]?.seq ?? 0)
-      expect(output?.seq).toBeLessThan(visits[2]?.seq ?? 0)
-      expect(history.at(-1)).toMatchObject({ type: 'workflow.finished', status: 'completed' })
-      expect(tracker.closed.map(({ id }) => id)).toEqual([taskId])
-      expect(events.task(taskId)?.state).toBe('done')
-    } finally {
-      unsubscribe()
-      local.cleanup()
-      if (savedState === undefined) delete process.env.XDG_STATE_HOME
-      else process.env.XDG_STATE_HOME = savedState
-      rmSync(state, { recursive: true, force: true })
-    }
-  })
-
-  test('GET /api/runner/options exposes the repository profile for standalone workflows', async () => {
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('repo1 workspace missing')
-    Object.assign(workspace.config.harness.implement, {
-      kind: 'codex',
-      model: 'discussion-model',
-      effort: 'low',
-    })
+  test('GET /api/runner/options lists the harness choices', async () => {
     const res = await app.request('/api/repos/repo1/runner/options')
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({
@@ -2637,7 +2460,6 @@ describe('runner endpoints', () => {
       models: HARDCODED_MODELS,
       efforts: HARDCODED_EFFORTS,
       default: null,
-      workflowDefault: { harness: 'codex', model: 'discussion-model', effort: 'low' },
     })
   })
 
@@ -2779,7 +2601,6 @@ describe('repo settings endpoints', () => {
       ntfyTopic: null,
       ntfyServer: 'https://ntfy.sh',
       desktopFailureAlerts: false,
-      reviewEnabled: false,
       reviewMaxRounds: 3,
       staleMaxParallel: false,
       forgeKind: 'github',
@@ -2880,7 +2701,6 @@ describe('repo settings endpoints', () => {
       ntfyTopic: 'queue-alerts',
       ntfyServer: 'https://ntfy.example',
       desktopFailureAlerts: false,
-      reviewEnabled: false,
       reviewMaxRounds: 3,
       forgeKind: 'github',
       forgeRemote: 'origin',
@@ -2918,23 +2738,6 @@ describe('repo settings endpoints', () => {
     expect(await (await app.request('/api/repos/repo1/settings')).json()).toMatchObject({
       desktopFailureAlerts: true,
     })
-  })
-
-  test('PATCH persists review enablement independently for each repository', async () => {
-    const workspace = ws.workspaces.get('repo1')
-    if (workspace === null) throw new Error('repo1 missing')
-    const res = await patch('repo1', JSON.stringify({ reviewEnabled: true, reviewMaxRounds: 5 }))
-    expect(res.status).toBe(200)
-    expect(await res.json()).toMatchObject({ reviewEnabled: true, reviewMaxRounds: 5 })
-    expect(workspace.config.review.enabled).toBe(true)
-    expect(loadConfig(workspace.root).config.review).toMatchObject({ enabled: true, maxRounds: 5 })
-    expect(ws.workspaces.get('repo2')?.config.review.enabled).toBe(false)
-    expect((await patch('repo1', JSON.stringify({ reviewEnabled: false }))).status).toBe(200)
-    expect(loadConfig(workspace.root).config.review).toMatchObject({ enabled: false, maxRounds: 5 })
-    expect(await (await app.request('/api/repos/repo1/settings')).json()).toMatchObject({
-      reviewEnabled: false,
-    })
-    expect((await patch('repo1', JSON.stringify({ reviewEnabled: 'true' }))).status).toBe(400)
   })
 
   test('PATCH persists the maximum review rounds and updates the workspace config', async () => {
@@ -3052,6 +2855,7 @@ describe('repo settings endpoints', () => {
           running: [],
           startedAt: {},
           resources: {},
+          queued: [],
           tasks: {},
           autoQueue: false,
         }),
@@ -3138,6 +2942,7 @@ describe('fleet endpoints', () => {
           running: [],
           startedAt: {},
           resources: {},
+          queued: [],
           tasks: {},
           autoQueue: false,
           fleet: [],

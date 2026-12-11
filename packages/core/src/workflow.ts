@@ -19,7 +19,6 @@ const WorkflowNode = z.enum([
   'checks',
   'review',
   'fix',
-  'demo',
   'pullRequest',
   'publish',
   'parkPlan',
@@ -35,10 +34,25 @@ export const WORKFLOW_ROLE_NODES = [
   'implement',
   'review',
   'fix',
-  'demo',
   'pullRequest',
 ] as const
 export type WorkflowRoleNode = (typeof WORKFLOW_ROLE_NODES)[number]
+
+export const workflowTitles: Record<WorkflowNode, string> = {
+  start: 'Start',
+  plan: 'Draft plan',
+  planReview: 'Review plan',
+  approval: 'Approve plan?',
+  implement: 'Implement',
+  checks: 'Worktree safety',
+  review: 'Review code',
+  fix: 'Fix findings',
+  pullRequest: 'Prepare PR',
+  publish: 'Publish PR',
+  parkPlan: 'Park plan',
+  parkChecks: 'Park worktree',
+  parkReview: 'Park review',
+}
 
 export const workflowNodeKinds = {
   start: 'entry',
@@ -49,7 +63,6 @@ export const workflowNodeKinds = {
   checks: 'terminal',
   review: 'agent',
   fix: 'agent',
-  demo: 'agent',
   pullRequest: 'agent',
   publish: 'terminal',
   parkPlan: 'terminal',
@@ -63,7 +76,6 @@ const WorkflowCustomStepKind = z.enum([
   'terminal',
   'openMergeRequest',
   'closeIssue',
-  'recordDemo',
   'workflow',
   'atom',
 ])
@@ -141,7 +153,7 @@ const WorkflowStepFields = z
   )
 
 const WorkflowBlockStep = WorkflowStepFields.safeExtend({
-  kind: WorkflowCustomStepKind.exclude(['workflow', 'atom', 'recordDemo']).default('agent'),
+  kind: WorkflowCustomStepKind.exclude(['workflow', 'atom']).default('agent'),
 })
 const maxBlockSteps = MAX_WORKFLOW_CUSTOM_STEPS ** 2
 const WorkflowBlock = z
@@ -201,7 +213,6 @@ const WorkflowCustomStep = WorkflowStepFields.safeExtend({
   )
 export type WorkflowBlock = z.infer<typeof WorkflowBlock>
 export type WorkflowCustomStep = Omit<z.infer<typeof WorkflowCustomStep>, 'slot'>
-const isStartAction = (kind: WorkflowCustomStep['kind']) => kind === 'recordDemo'
 
 const defaultPositions = {
   start: { x: 24, y: 58 },
@@ -212,7 +223,6 @@ const defaultPositions = {
   checks: { x: 668, y: 193 },
   review: { x: 507, y: 335 },
   fix: { x: 346, y: 242 },
-  demo: { x: 346, y: 458 },
   pullRequest: { x: 185, y: 365 },
   publish: { x: 24, y: 365 },
   parkPlan: { x: 507, y: 172 },
@@ -229,11 +239,10 @@ const defaultTargets = {
   implemented: 'checks',
   checksPassed: 'review',
   checksFailed: 'parkChecks',
-  clean: 'demo',
+  clean: 'pullRequest',
   canRetry: 'fix',
   reviewBlocked: 'parkReview',
   fixed: 'checks',
-  demoDone: 'pullRequest',
   prPrepared: 'publish',
 } as const satisfies Record<string, WorkflowNode>
 export type WorkflowRoute = keyof typeof defaultTargets
@@ -295,7 +304,7 @@ export type WorkflowGraph = z.infer<typeof WorkflowGraph>
 function routeExits(route: WorkflowRoute): readonly string[] {
   const normal = defaultTargets[route]
   if (isWorkflowPark(normal)) return Park.options
-  return [normal, ...(route === 'clean' ? ['pullRequest'] : []), ...Park.options]
+  return [normal, ...Park.options]
 }
 
 export function workflowRouteChoices(
@@ -305,11 +314,7 @@ export function workflowRouteChoices(
   if (graph.customOnly && route !== 'start') return []
   return [
     ...(graph.customOnly ? [] : routeExits(route)),
-    ...(supportsCustomSteps(route)
-      ? (graph.steps
-          ?.filter(({ kind }) => route === 'start' || !isStartAction(kind))
-          .map(({ id }) => id) ?? [])
-      : []),
+    ...(supportsCustomSteps(route) ? (graph.steps?.map(({ id }) => id) ?? []) : []),
   ]
 }
 
@@ -359,7 +364,7 @@ export function expandWorkflowGraph(graph: WorkflowGraph): WorkflowGraph {
 
 export function workflowBlock(name: string, workflow: TaskWorkflow): WorkflowBlock | undefined {
   const graph = expandWorkflowGraph(workflow.graph)
-  const steps = reachableSteps(graph, (step) => step.kind !== 'recordDemo')
+  const steps = reachableSteps(graph, () => true)
   if (steps === undefined || graph.routes.start === undefined || steps.size > maxBlockSteps)
     return undefined
   const result = WorkflowBlock.safeParse({
@@ -414,11 +419,6 @@ export function directWorkflowSteps(graph: WorkflowGraph) {
   return steps && [...steps.values()].every((step) => step.kind === 'terminal') ? steps : undefined
 }
 
-export function workflowDemoStep(graph: WorkflowGraph) {
-  const start = graph.routes.start
-  return graph.steps?.find(({ id, kind }) => id === start && kind === 'recordDemo')
-}
-
 function reaches(
   graph: WorkflowGraph,
   from: string,
@@ -440,11 +440,8 @@ export function workflowStepChoices(
   step: WorkflowCustomStep,
   failed: boolean,
 ): readonly string[] {
-  if (isStartAction(step.kind)) return []
   return [
-    ...(graph.steps
-      ?.filter(({ id, kind }) => !isStartAction(kind) && !reaches(graph, id, step.id))
-      .map(({ id }) => id) ?? []),
+    ...(graph.steps?.filter(({ id }) => !reaches(graph, id, step.id)).map(({ id }) => id) ?? []),
     ...(failed || graph.customOnly
       ? []
       : [...new Set(customRoutes.map(workflowRouteDefault).filter((id) => !isWorkflowPark(id)))]),
@@ -458,7 +455,7 @@ export function isWorkflowPark(target: string): target is z.infer<typeof Park> {
 
 const defaultGraph: WorkflowGraph = {
   positions: defaultPositions,
-  routes: { approved: 'implement', clean: 'demo', canRetry: 'fix' },
+  routes: { approved: 'implement', clean: 'pullRequest', canRetry: 'fix' },
 }
 
 const reservedInput =
@@ -480,7 +477,6 @@ const workflowFields = z.strictObject({
   /** Global profile group every agent in a local run resolves its profile from. */
   profileGroup: prompt.optional(),
   roles: z.partialRecord(z.enum(WORKFLOW_ROLE_NODES), prompt).optional(),
-  demo: prompt,
   pullRequest: prompt,
   inputs: z
     .array(workflowInputName)
@@ -568,25 +564,7 @@ const workflowFields = z.strictObject({
   }).default(defaultGraph),
 })
 
-export const TaskWorkflow = workflowFields.superRefine(({ graph, inputs }, ctx) => {
-  const action = graph.steps?.find(({ kind }) => kind === 'recordDemo')
-  if (action !== undefined) {
-    if (
-      action.id !== graph.routes.start ||
-      graph.steps?.length !== 1 ||
-      action.next !== undefined ||
-      action.failed !== undefined ||
-      Object.keys(action.connectionNames ?? {}).length > 0 ||
-      (inputs?.length ?? 0) > 0
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['graph', 'routes', 'start'],
-        message:
-          'A demo recording must be the only step, connected directly to Start, without inputs or outcomes',
-      })
-    }
-  }
+const taskWorkflow = workflowFields.superRefine(({ graph, inputs }, ctx) => {
   const steps = issueWorkflowSteps(graph)
   if (!graph.customOnly && steps === undefined && usesIssueWorkflowFeatures({ graph, inputs })) {
     ctx.addIssue({
@@ -607,7 +585,72 @@ export const TaskWorkflow = workflowFields.superRefine(({ graph, inputs }, ctx) 
     })
   }
 })
-export type TaskWorkflow = z.infer<typeof TaskWorkflow>
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/**
+ * Workflows saved before demo recording was removed may still carry its prompt,
+ * node, routes and standalone recording step. Drop them so old files load as
+ * ordinary workflows: a clean review that pointed at the demo node goes where
+ * the demo outcome pointed, or to PR preparation.
+ */
+function stripRemovedDemo(input: unknown): unknown {
+  if (!isRecord(input)) return input
+  const workflow = { ...input }
+  delete workflow.demo
+  if (isRecord(workflow.roles)) {
+    const roles = { ...workflow.roles }
+    delete roles.demo
+    workflow.roles = roles
+  }
+  if (!isRecord(workflow.graph)) return workflow
+  const graph = { ...workflow.graph }
+  for (const key of ['positions', 'titles', 'widths'] as const) {
+    const section = graph[key]
+    if (!isRecord(section)) continue
+    const copy = { ...section }
+    delete copy.demo
+    graph[key] = copy
+  }
+  const removedSteps = new Set<string>()
+  if (Array.isArray(graph.steps)) {
+    const steps: unknown[] = []
+    for (const step of graph.steps) {
+      if (isRecord(step) && step.kind === 'recordDemo') {
+        if (typeof step.id === 'string') removedSteps.add(step.id)
+        continue
+      }
+      if (isRecord(step)) {
+        const copy = { ...step }
+        for (const key of ['next', 'failed'] as const)
+          if (copy[key] === 'demo') copy[key] = 'pullRequest'
+        steps.push(copy)
+      } else steps.push(step)
+    }
+    graph.steps = steps
+  }
+  if (isRecord(graph.routes)) {
+    const routes = { ...graph.routes }
+    const demoDone = routes.demoDone
+    delete routes.demoDone
+    for (const [route, target] of Object.entries(routes)) {
+      if (target === 'demo') routes[route] = typeof demoDone === 'string' ? demoDone : 'pullRequest'
+      else if (typeof target === 'string' && removedSteps.has(target)) delete routes[route]
+    }
+    graph.routes = routes
+  }
+  workflow.graph = graph
+  return workflow
+}
+
+export type TaskWorkflow = z.infer<typeof taskWorkflow>
+// The cast keeps the public input type the clean output type; at runtime the
+// preprocess above still strips the removed demo fields from older saves.
+export const TaskWorkflow = z.preprocess(stripRemovedDemo, taskWorkflow) as unknown as z.ZodType<
+  TaskWorkflow,
+  TaskWorkflow
+>
 
 export function usesIssueWorkflowFeatures({
   graph,
@@ -625,6 +668,45 @@ export function usesIssueWorkflowFeatures({
         block?.steps.some(({ kind }) => kind === 'openMergeRequest' || kind === 'closeIssue'),
     ) === true
   )
+}
+
+/**
+ * Why a workflow with agent steps cannot start: no profile group, or agent steps without a role
+ * (built-in node ids or top-level step ids; a nested workflow stands for its own agent steps).
+ * Null when it can start. Derived from the workflow, never stored.
+ */
+export function incompleteWorkflow(
+  workflow: Pick<TaskWorkflow, 'graph' | 'profileGroup' | 'roles'>,
+): { profileGroup: boolean; steps: string[]; reason: string } | null {
+  const { graph, profileGroup, roles } = workflow
+  const builtIns = !graph.customOnly && issueWorkflowSteps(graph) === undefined
+  const steps = graph.steps ?? []
+  const agents = (step: Pick<WorkflowCustomStep, 'kind'>) => step.kind === 'agent'
+  if (!builtIns && !steps.some((step) => agents(step) || step.block?.steps.some(agents)))
+    return null
+  const roleless = (step: Pick<WorkflowCustomStep, 'kind' | 'role'>) =>
+    agents(step) && step.role === undefined
+  const missing = [
+    ...(builtIns
+      ? WORKFLOW_ROLE_NODES.filter((node) => roles?.[node] === undefined).map((id) => ({
+          id,
+          title: graph.titles?.[id] ?? workflowTitles[id],
+        }))
+      : []),
+    ...steps.filter((step) => roleless(step) || step.block?.steps.some(roleless)),
+  ]
+  if (profileGroup !== undefined && missing.length === 0) return null
+  const reason = [
+    profileGroup === undefined ? 'select a profile group' : '',
+    missing.length > 0 ? `select a role for ${missing.map(({ title }) => title).join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join(' and ')
+  return {
+    profileGroup: profileGroup === undefined,
+    steps: missing.map(({ id }) => id),
+    reason: `Incomplete workflow: ${reason}`,
+  }
 }
 
 export const WorkflowIntervention = z.discriminatedUnion('action', [

@@ -46,7 +46,6 @@ const stepTypeLabel: Record<WorkflowStepKind, string> = {
   terminal: 'Terminal',
   openMergeRequest: 'Open PR',
   closeIssue: 'Close issue',
-  recordDemo: 'Record demo',
   workflow: 'Workflow',
   atom: 'Atom',
 }
@@ -193,8 +192,6 @@ function logText(event: StoredEvent, streamedChecks: boolean): string {
       return `Commit ${event.sha}: ${event.subject}`
     case 'pr.created':
       return `PR #${event.number}: ${event.url}`
-    case 'demo.recorded':
-      return `Recorded: ${event.clips.map(({ name }) => name).join(', ')}`
     case 'review.failed':
       return `Review failed: ${event.reason}`
     case 'error':

@@ -2,16 +2,6 @@ import { z } from 'zod'
 import { nodeHealth } from './node-health.ts'
 
 const assignment = z.object({ nodeId: z.string(), workerId: z.string() })
-export const nodeWorkerChoices = z.object({
-  choices: z.array(
-    assignment.extend({
-      name: z.string(),
-      seat: z.string().nullable(),
-      reason: z.string().nullable(),
-    }),
-  ),
-})
-
 const nodeFleetEntry = z.object({
   id: z.string(),
   token: z.string().nullable().default(null),
@@ -43,7 +33,7 @@ const nodeFleetEntry = z.object({
       taskId: z.string(),
       attempt: z.number().int(),
       seat: z.string(),
-      state: z.enum(['offered', 'active', 'quarantined']),
+      state: z.enum(['active', 'quarantined']),
     }),
   ),
 })

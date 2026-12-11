@@ -60,7 +60,7 @@ export async function cleanTerminalWorktrees(
 ): Promise<CleanPlan[]> {
   const plans: CleanPlan[] = []
 
-  // `cancelled` tasks keep their worktree: `amagi continue` resumes in it, so
+  // `cancelled` tasks keep their worktree for inspection and reclaim, so
   // a stop must not be undone by a routine clean.
   const cleanable = TERMINAL_STATES.filter((s) => s !== 'cancelled')
   for (const task of store.tasks({ states: cleanable, limit: 10_000 })) {

@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
+import { availableParallelism, totalmem } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { z } from 'zod'
 import { nodeId, nodeToken } from './node-protocol.ts'
@@ -72,6 +73,8 @@ const nodeYaml = z.strictObject({
   allow_http: z.boolean().default(true),
   token_file: localPath,
   slots: z.number().int().min(1).max(128).default(1),
+  /** Parked workspaces kept on disk; at this count the node takes no new tasks. */
+  max_parked: z.number().int().min(0).max(1024).default(4),
   state_dir: localPath.default(DEFAULT_STATE_DIR),
   image: image.default(DEFAULT_TOOLS_IMAGE),
   repos: z.record(repoKey, localPath).default({}),
@@ -100,6 +103,7 @@ export type NodeConfig = {
   controller: string
   tokenFile: string
   slots: number
+  maxParked: number
   stateDir: string
   image: string
   repos: Record<string, string>
@@ -211,6 +215,7 @@ export function loadNodeConfig(path: string): NodeConfig {
     controller: controllerOrigin(config.controller, config.allow_http),
     tokenFile: relative(config.token_file),
     slots: config.slots,
+    maxParked: config.max_parked,
     stateDir: relative(config.state_dir),
     image: config.image,
     repos: Object.fromEntries(repos.map(([key, path]) => [key, relative(path)])),
@@ -223,6 +228,19 @@ export function loadNodeConfig(path: string): NodeConfig {
       pids: config.limits.pids,
     },
   }
+}
+
+/** The slots the host can run: configured slots capped by CPUs and RAM, each slot needing its `limits`. */
+export function hostSlots(
+  config: Pick<NodeConfig, 'slots' | 'limits'>,
+  cpus = availableParallelism(),
+  memoryBytes = totalmem(),
+): number {
+  return Math.min(
+    config.slots,
+    Math.floor(cpus / config.limits.cpu),
+    Math.floor(memoryBytes / (config.limits.memoryMiB * 1024 * 1024)),
+  )
 }
 
 export function readNodeToken(path: string): string {

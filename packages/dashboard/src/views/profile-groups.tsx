@@ -218,8 +218,8 @@ export function ProfileGroupsSection({ profiles }: { profiles: readonly ProfileC
           </button>
         </div>
         <p className="text-sm text-fg-muted">
-          Agent steps run on the profile mapped to their role. Steps without a role use the
-          repository harness.
+          Agent steps run on the profile mapped to their role. A workflow cannot start until every
+          Agent step has a role.
         </p>
         {groupError !== null && (
           <p role="alert" className="text-sm text-red-ink">

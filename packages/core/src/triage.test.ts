@@ -240,9 +240,7 @@ describe('Triage', () => {
     )
     const result = await triage.triageOnce()
     expect(result?.action).toBe('implement')
-    expect(result?.result).toContain(
-      'amagi run t1 --harness <kind> --model <model> --workflow <file>',
-    )
+    expect(result?.result).toContain('amagi run t1 --workflow <file>')
     expect(tracker.issues.get('t1')?.status).toBe('open')
     expect(await triage.triageOnce()).toBeNull()
   })

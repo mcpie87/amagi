@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Exec, ExecResult } from '../exec.ts'
@@ -1263,35 +1263,6 @@ describe('gitlabPr', () => {
       },
     ])
     expect(pr).toEqual({ number: 7, url: mr().web_url })
-  })
-
-  test('uploads a file as multipart and answers its host-absolute url', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'amagi-upload-'))
-    const file = join(dir, '01-demo.webm')
-    writeFileSync(file, 'video')
-    const requests: { url: string; init: RequestInit }[] = []
-    const original = globalThis.fetch
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests.push({ url: String(input), init: init ?? {} })
-      return new Response(
-        JSON.stringify({
-          url: '/uploads/abc/01-demo.webm',
-          full_path: '/-/project/42/uploads/abc/01-demo.webm',
-        }),
-        { status: 201 },
-      )
-    }) as typeof fetch
-    try {
-      const url = await makePrDriver('gitlab', 'origin', remote().exec).uploadFile?.('/wt', file)
-      expect(url).toBe('https://gitlab.com/-/project/42/uploads/abc/01-demo.webm')
-      expect(requests[0]?.url).toBe(`https://gitlab.com/api/v4/${project}/uploads`)
-      const form = requests[0]?.init.body as FormData
-      expect((form.get('file') as File).name).toBe('01-demo.webm')
-      expect(new Headers(requests[0]?.init.headers).get('content-type')).toBeNull()
-    } finally {
-      globalThis.fetch = original
-      rmSync(dir, { recursive: true, force: true })
-    }
   })
 
   test('lists open merge requests across pages in the shared shape', async () => {

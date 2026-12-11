@@ -86,8 +86,7 @@ bun run packages/cli/src/index.ts <command>
 
 | Command | Description |
 | --- | --- |
-| `run <task-id>` | Start a named task with `--harness`, `--model` and `--workflow <file>`. Optionally set `--effort`. See [Workflows](#workflows). |
-| `continue <task-id>` | Start the named task in its recorded worktree with the same required flags as `run`. |
+| `run <task-id>` | Queue a named task with `--workflow <file>` on the running server; an execution node runs it. See [Workflows](#workflows). |
 | `new` | Draft a Beads issue with an agent. Review it before filing it, filing and queueing it, or canceling. |
 | `triage` | Inspect an unclaimed task and recommend what to do. Does not start implementation. |
 | `stop <task-id>` | Interrupt a running task: park it in `cancelled` so its agent process is killed, then `continue` it (see [Interrupting and restarting a task](#interrupting-and-restarting-a-task)) |
@@ -129,8 +128,6 @@ server's repo-scoped routes by that key.
 
 The runner needs write access to create git worktrees next to the repo (`repo.worktreeRoot`, `~/.cache/amagi/worktrees` by default). Forge access is token-only: add the bot's token once under Settings, Repositories, Forge tokens, or export it into the Amagi process environment (`GH_TOKEN`/`GITHUB_TOKEN` for `github`, `GITLAB_TOKEN` for `gitlab`, `FORGEJO_TOKEN` for `forgejo`). Dashboard tokens are shared by every repository: a repo uses the token it picked under Forge for pull requests, else the only token for its forge, else the env var, so rotating a token reaches every repo using it. Dashboard tokens live in `$XDG_STATE_HOME/amagi/forge/tokens.json` (mode 0600), never in the repo config. Amagi uses the token for `gh`, `glab`, `tea` and the unattended `git push`/`fetch` with no `gh auth login`, `glab auth login` or `tea login` step. Harness agents never inherit forge credentials: token env vars are stripped and their `gh`/`glab`/`tea` are pointed at empty Amagi-owned config dirs, so an agent that reaches for the forge fails closed instead of using the operator's stored login.
 
-For a GitLab [fine-grained personal access token](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/), also grant **Work Item: Write** (`write_work_item`) at the project boundary. Amagi uses this permission to upload demo videos through GitLab's [`POST /projects/:id/uploads`](https://docs.gitlab.com/api/project_markdown_uploads/) Markdown uploads API and link them in the merge request description. Without it, demo videos cannot be attached.
-
 ## The task state machine
 
 Every task moves through a fixed set of states (`packages/core/src/events.ts`), recorded as `task.state` events in the store. Any state can fall to a terminal state (an unrecoverable error), so only forward progress is listed below:
@@ -151,7 +148,7 @@ Every task moves through a fixed set of states (`packages/core/src/events.ts`), 
 | `no_pr` | Terminal: the agent produced no changes, so the task looks already done or needs no PR. The reason is the agent's own explanation (asked of it when it left none), so the operator knows why. Surfaced to the user and **not closed until a human verifies and closes it explicitly** | — |
 | `needs_human` | Terminal: stuck, needs manual attention (failed workflow step, unresolved review, PR creation failure, agent crash, etc.) | - |
 | `abandoned` | Terminal: the operator explicitly withdrew the task | - |
-| `cancelled` | Terminal: the operator interrupted the run (`amagi stop` or the dashboard's stop action); the agent process was killed, the tracker lease released, and the worktree preserved for the reclaim path (`amagi continue`) | — |
+| `cancelled` | Terminal: the operator interrupted the run (`amagi stop` or the dashboard's stop action); the agent process was killed, the tracker lease released, and the worktree preserved for the reclaim path | — |
 
 The runner stops before publishing when a required workflow step fails, protected tooling changes, or blocking review findings remain unresolved. It leaves the tracker task open if a run produces no change or if its PR closes unmerged. An unmerged PR normally leaves the worktree intact for manual rework. Apply `amagi/rework` before closing the PR to discard the worktree and branch and return the task to the ready queue.
 
@@ -311,9 +308,9 @@ Google documents [streamed JSON and cached login](https://antigravity.google/doc
 
 ### Assign a task
 
-In the controller dashboard, open a ready tracker issue and choose a saved coding Task workflow under **Start task**. Choose the node and Worker under **Execution location**. The Worker supplies the harness, model, effort and seat. The run request is `POST /api/repos/:repo/runs` with `taskId`, `workflowId` and `assignment: { nodeId, workerId }`. Inspect eligibility with `GET /api/repos/:repo/node-workers?workflowId=<id>`. There is no CLI node assignment flag. With no node selected, the dashboard uses the controller; a rejected node assignment never silently falls back to local execution. Ready-issue triggers do not dispatch to nodes.
+In the controller dashboard, open a ready tracker issue and choose a saved coding Task workflow under **Start task**. The task waits in the controller's queue until a qualified execution node takes it; the controller never runs it locally. The node's Worker supplies the harness, model, effort and seat. The run request is `POST /api/repos/:repo/runs` with `taskId` and `workflowId` (or a one-off `workflow`). `GET /api/repos/:repo/runner` lists queued tasks with the reason each is waiting. Ready-issue triggers and `amagi run` use the same queue.
 
-Use the built-in coding stages and route clean review directly to **Pull request** for publication, or to a supported park step without publication. Node runs do not support workflow inputs, one-off workflows, custom steps, Discussion or demo recording, bypass permissions or extra harness arguments. The controller requires an enrolled, online, non-draining node allowed to use the repository and enabled implementation Worker, a matching ready native profile, an advertised base and matching setup, a free node slot and seat, and no active usage hold. It rechecks before claiming the issue. Review and approve the plan on the controller as usual. The implementation agent can ask a blocking question through the private tools; answer it in the task page or Inbox. The controller relays the answer only to the matching live agent and applies the configured question timeout. The slot and seat stay reserved while waiting.
+Node runs support workflow inputs, custom steps including Discussion, edited routes, step profile pins (a pinned profile is a qualification requirement), step sandbox images and issue workflows. An issue workflow's terminal steps run on the node. Its merge request step sends the node workspace's changes against the pinned base (commits included) to the controller, which commits them as one publication commit, pushes them to `BRANCH` and opens the merge request; the controller also closes the issue. Node runs do not support bypass permissions or extra harness arguments. A queued task keeps its tracker claim alive and leaves the queue if the claim is lost. The controller requires an enrolled, online, non-draining node allowed to use the repository and enabled implementation Worker, a matching ready native profile, an advertised base and matching setup, a free node slot and seat, and no active usage hold. It rechecks before claiming the issue. Review and approve the plan on the controller as usual. The implementation agent can ask a blocking question through the private tools; answer it in the task page or Inbox. The controller relays the answer only to the matching live agent and applies the configured question timeout. The slot and seat stay reserved while waiting.
 
 Node requests use a node-scoped bearer token and a separate `/api/node/v1/:node/` API. A lease binds the node, repository, task attempt, Worker, seat, base and workspace. Presence and leases each expire after 60 seconds without renewal. Stop, disconnection, permission removal, revocation or controller restart can fence an active lease. Once fenced, the controller accepts no further work or publication from it. An offered lease that never started can free its reservation; an active lease retains the seat in quarantine until the node cleans up and acknowledges stop. A reconnect or restart of the node with its original state can finish cleanup, not resume the old attempt. Do not share that seat elsewhere to bypass quarantine. Stop the foreground service with `SIGTERM` or `Ctrl-C`. To retire it, stop it cleanly and run `amagi node revoke linux-1` on the controller, or revoke it in Fleet. Revocation does not make the ID available for reuse.
 
@@ -609,7 +606,7 @@ Use **+ Add step** to create a node with no outgoing connections. It appears to 
 
 Choose **Atom** for a built-in or saved atom, or **Workflow** for a saved workflow. The Atom picker uses the same categories as the Atoms view. Both step types save a copy of the source as one node and add its required inputs to Start. Later edits to the source do not change the copy. Connect the node's outcomes to continue when the copied steps finish or fail. The Run tab records the steps it actually executes.
 
-Workflows that need their own built-in task pipeline or demo action cannot be nested. One-off coding workflows cannot use sources that require inputs or issue actions.
+Workflows that need their own built-in task pipeline cannot be nested. One-off coding workflows cannot use sources that require inputs or issue actions.
 
 **Add connection** adds a name field. The node previews the name as you type. Double-click a connection label or click the pencil on its right to edit the name in the inspector. Click **Save** beside **Remove**, or press **Enter** in the field, to apply that name. Click an output and then its destination, or drag an output to the destination's input. Wires determine execution order.
 
@@ -627,11 +624,11 @@ Output from steps between **Approve** and **Implement** gives the implementer co
 
 To run tests or lint, add a **Terminal** step after **Implement**, with its successful output connected to **Worktree safety**. Connect **Fix findings** to the same step to run it after review fixes. Connect Start to a Terminal step that leads to **Draft plan** for a baseline command. A nonzero exit follows the step's failure connection or parks the task when it is unwired. A Terminal step reached from Start can also end a standalone workflow by leaving its completed outcome unwired.
 
-To print an input, declare `XYZ` on Start, connect Start to a Terminal step, and set its command to `printf '%s\n' "$XYZ"`. Leave the Terminal step's outputs unwired and save. **Run workflow** lets you supply the values for a standalone terminal workflow and displays its output. Amagi passes values as environment variables without inserting them into the command text. Each run is limited to 30 seconds and 64 KiB of combined output.
+To print an input, declare `XYZ` on Start, connect Start to a Terminal step, and set its command to `printf '%s\n' "$XYZ"`. Leave the Terminal step's outputs unwired and save. Amagi passes values as environment variables without inserting them into the command text.
 
 Saving preserves step instructions, positions and connections. You can keep editing while a workflow runs. Switching workflows or leaving with unsaved edits asks whether to discard them.
 
-Workflows are shared across repositories. Open **Start task** on a ready task and pick a saved workflow or customize one. Coding workflows require a harness and model, and still stop for plan approval. Saved workflows with inputs or issue actions run without an agent; supply any declared inputs before starting. Their Terminal steps run in the repository checkout, not a coding worktree.
+Workflows are shared across repositories. Open **Start task** on a ready task and pick a saved workflow or customize one. The task waits for a qualified execution node, which supplies the harness and model. Coding workflows still stop for plan approval.
 
 The task's **Run** tab follows the steps actually taken, including repeated visits after review fixes. Select a visit to read its own output while the run continues. Step outcomes and logs remain available after the run ends or the page reloads.
 
@@ -641,7 +638,7 @@ Discussion is read-only unless you choose the writable mode in a standalone task
 
 #### Start a standalone task
 
-Open **Tasks → New task**, select a repository and a saved Task workflow, then click **Start task**. Connect Start to the first step before launching. The task runs the connected Agent, Human and Terminal steps in the selected checkout. To isolate changes in a new Git worktree, enable **Create a separate worktree** on Start in the workflow editor. The **Execution profile** fields use the repository's harness, model, and effort by default. Override them before starting if needed. When choosing a different harness, leave model or effort blank to use that harness's defaults. A Discussion keeps the launch profile across replies.
+Open **Tasks → New task**, select a repository and a saved Task workflow, then click **Start task**. Connect Start to the first step before launching. The task waits for a qualified execution node and runs the connected steps in an isolated checkout there. The node's Worker supplies the harness, model and effort.
 
 If the workflow declares a `TOPIC` input, the launch form shows it as an optional **Title**.
 Leave it blank to use the first six words of `DESCRIPTION`, if provided, or the workflow name.
@@ -680,19 +677,13 @@ Use a routing label only if everyone who can apply it is trusted to queue work f
 
 Use **Tasks → New task → File an issue instead** to file and queue a Beads issue. Choose **File issue** to leave the issue unqueued or **File and queue** to apply the trigger label in the same Beads create. The worker starts the saved workflow once Beads marks the issue ready. Coding workflows still wait for plan approval before implementation.
 
-If the workflow declares inputs on Start, **File and queue** asks for their values. **File issue** does not require or save them. Amagi stores the values as Beads metadata in the same create call as the routing label. Do not put secrets in workflow inputs.
-
-To queue an issue outside Amagi, include the required label and `workflowInputs` metadata:
+To queue an issue outside Amagi, include the trigger label:
 
 ```bash
-bd create "Print a greeting" --labels amagi:implement --metadata '{"workflowInputs":{"XYZ":"hello"}}'
+bd create "Tidy the settings page" --labels amagi:implement
 ```
 
-If a required input is missing or invalid, `GET /api/workflows/triggers` reports the issue ID and input name. The issue stays unclaimed while other queued issues can run. Correct its `workflowInputs` with `bd update <id> --metadata <json>` (include any other existing metadata keys). The worker picks it up on a later poll.
-
-For an existing workflow with **Open merge request**, declare `BRANCH` on Start and set it to the name of a prepared local branch. The action requires changes against the repository's configured base and publishes without force-pushing. If the workflow also has **Close issue**, wire it after **Open merge request** to close the Beads issue once the MR opens and record its URL. If the run opens no MR and does not close the issue, the worker releases its claim. The worker does not replay a recorded issue automatically.
-
-Live standalone commands run in the Amagi server's working directory. Issue-triggered terminal commands run in the registered checkout. Run only trusted commands.
+A trigger claims each matching issue and queues it for an execution node, like a manual start. It does not replay a recorded issue automatically. Triggers accept coding workflows only.
 
 #### Try workflows locally
 
@@ -702,20 +693,16 @@ Run this from the Amagi checkout on Linux with bubblewrap (`bwrap`) and user nam
 just workflow-lab
 ```
 
-Open the login URL it prints. The lab starts on a separate loopback port with a temporary Git repository, mock issues, and mock merge requests. It uses no registered repositories, tracker credentials, or agents. Terminal steps run inside the mock repository without network access or the host home directory.
-
-1. Save a workflow and enable a trigger through the API using `workflow-lab` as the repository key. For API requests, send the operator key printed by the lab in the `X-Amagi-Secret` header.
-2. Send `POST /api/workflows/triggers/workflow-lab/test` with `{"title":"Test run","label":"amagi:implement","inputs":{}}`, using your trigger label and any required inputs. Find the result in `runs` from `GET /api/workflows/triggers`.
-3. For an MR workflow, use `demo/change` to open a mock MR with a real Git diff, or `main` to test the empty-diff failure. Click the mock MR link to inspect the diff.
+Open the login URL it prints. The lab starts on a separate loopback port with a temporary Git repository and mock issues, and no registered repositories, tracker credentials, or agents. Use it to edit and save workflows. It has no execution node, so triggers cannot start tasks there.
 
 Ctrl+C stops the lab and deletes its repository, saved workflows, and run history.
 
 #### Run from the CLI
 
-The CLI still accepts a prompt-only JSON file. Prompt-only files and older saved workflows get the same default layout and routes: an approved plan goes to implementation, retryable findings go to the fixer, and a clean review goes to the demo. To use edited routes on the CLI, pass the saved workflow object's `workflow` value, including its `graph`, in the JSON file.
+`amagi run` queues the task on the running server, like **Start task** in the dashboard, and returns. An execution node runs it. The CLI accepts a prompt-only JSON file. Prompt-only files and older saved workflows get the same default layout and routes: an approved plan goes to implementation, retryable findings go to the fixer, and a clean review goes to PR preparation. To use edited routes on the CLI, pass the saved workflow object's `workflow` value, including its `graph`, in the JSON file.
 
 ```bash
-amagi run bd-1234 --harness codex --model MODEL --workflow workflow.json
+amagi run bd-1234 --workflow workflow.json
 ```
 
 ```json
@@ -725,25 +712,17 @@ amagi run bd-1234 --harness codex --model MODEL --workflow workflow.json
   "implement": "Implement the approved plan. Keep existing behavior outside its scope.",
   "review": "Check the change against the approved plan and report blocking findings.",
   "maxReviewRounds": 3,
-  "demo": "Record a short demo of the acceptance checks.",
   "pullRequest": "Describe what changed and how to verify it."
 }
 ```
 
-Planning and plan review are read-only. Read the proposal and select **Approve** or **Reject** before implementation starts. For a standalone CLI run, approve at the terminal prompt. For a server run, approve in the dashboard or use `amagi answer` with the question ID shown by `amagi status`.
+Planning and plan review are read-only. Read the proposal and select **Approve** or **Reject** before implementation starts. Approve in the dashboard or use `amagi answer` with the question ID shown by `amagi status`.
 
-The runner follows the workflow's outcomes and enforces approval, worktree safety, and review limits. A workflow may park an approved plan, park a clean review or retryable findings, or skip the demo after a clean review. If the demo runs, Amagi includes demo notes and links any clips the forge accepts. A failed demo parks the task without discarding its work. Amagi owns the commit, push and PR or MR creation. It does not merge the request.
+The runner follows the workflow's outcomes and enforces approval, worktree safety, and review limits. A workflow may park an approved plan, park a clean review or retryable findings. Amagi owns the commit, push and PR or MR creation. It does not merge the request.
 
 ### Interrupting and restarting a task
 
 On a running dashboard workflow, select **Pause step** while the agent is active. Wait for **Paused**, then enter guidance and select **Resume step**. Amagi stops the agent before accepting guidance, keeps the worktree and completed steps, and resumes the same step in the existing session when available. It starts a fresh session in that worktree if the prior session is unavailable. The paused run retains its slot. Pause is for a live server run; it does not survive a server restart.
-
-Stop and start again to reuse the task's worktree. The new start requires an explicit harness, model and workflow:
-
-```bash
-amagi stop bd-1234
-amagi continue bd-1234 --harness codex --model MODEL --workflow workflow.json
-```
 
 In the dashboard, Reclaim releases the task for a new manual start, while Reset also discards its worktree. Both ask for confirmation before changing the task. Closing a task or its PR requires a reason. No restart skips plan approval.
 
@@ -766,7 +745,7 @@ Three ways to attach:
 
 In the worktree, attachments live under `.amagi-attachments/<name>`, read-only (0444), excluded from git through the repo-local `info/exclude` (like `.amagi-tmp`), and never committed.
 
-The implement, viability-check, review, and mention fix-PR prompts point the agent at them, including when the task names a same-named file elsewhere (e.g. `../docs/x.html`). Conflict resolution, pointless-PR, demo and redo-PR flows do not get attachments.
+The plan, implement, review, and mention fix-PR prompts point the agent at them, including when the task names a same-named file elsewhere (e.g. `../docs/x.html`). Conflict resolution, pointless-PR and redo-PR flows do not get attachments.
 
 ## Packages
 

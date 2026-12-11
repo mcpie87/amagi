@@ -1,18 +1,15 @@
 import { errMsg } from '@amagi/core/errors'
-import { nodeWorkerChoices } from '@amagi/core/node-operator-api'
-import type { NodeAssignment } from '@amagi/core/run-service'
 import { Link, useLocation, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
-import { pollOk, refreshPoll, usePoll } from '../hub-client.ts'
+import { refreshPoll } from '../hub-client.ts'
 import { tasksRoute } from '../routes.tsx'
-import { type RepoInfo, type RunOptionsInfo, useDashboard } from '../store.tsx'
+import { type RepoInfo, useDashboard } from '../store.tsx'
 import { getWorkflows, type SavedWorkflow, startWorkflowTask } from '../workflows-api.ts'
 import { IssueForm } from './issue-form.tsx'
 import { input, secondary } from './settings-ui.tsx'
 
 const panel = 'rounded-lg border border-line bg-surface p-4 sm:p-6'
-const choiceId = ({ nodeId, workerId }: NodeAssignment) => `${nodeId}/${workerId}`
 
 export function NewTaskView() {
   const { repos, selected, selectRepo } = useDashboard()
@@ -130,37 +127,11 @@ function WorkflowPicker({
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
-  const [harness, setHarness] = useState<RunOptionsInfo['workflowDefault']['harness']>()
-  const [nodeSelection, setNodeSelection] = useState('')
   const launch = useRef<AbortController | null>(null)
   const canFile = repos.some(({ key }) => key === repo)
   const selectedWorkflow = workflows?.find(({ id }) => id === workflowId)
   const profileGroup = selectedWorkflow?.workflow.profileGroup
   const canDraft = selectedWorkflow !== undefined
-  const nodePoll = usePoll(
-    canFile && selectedWorkflow !== undefined
-      ? `${apiBase}/api/repos/${encodeURIComponent(repo)}/node-workers?workflowId=${encodeURIComponent(selectedWorkflow.id)}&standalone=1`
-      : null,
-    4000,
-  )
-  const choices = pollOk(nodePoll)
-    ? (nodeWorkerChoices.safeParse(nodePoll.body).data?.choices ?? [])
-    : []
-  const selectedNode = choices.find((choice) => choiceId(choice) === nodeSelection)
-  const nodeProblem =
-    nodeSelection === ''
-      ? null
-      : selectedNode === undefined
-        ? 'The selected execution node is no longer available.'
-        : selectedNode.reason
-  const optionsPoll = usePoll(
-    canFile ? `${apiBase}/api/repos/${encodeURIComponent(repo)}/runner/options` : null,
-    60_000,
-  )
-  const options = pollOk(optionsPoll) ? (optionsPoll.body as RunOptionsInfo) : null
-  const repoDefault = options?.workflowDefault
-  const selectedHarness = harness ?? repoDefault?.harness
-  const defaultProfile = selectedHarness === repoDefault?.harness ? repoDefault : undefined
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry reloads the workflow library.
   useEffect(() => {
     const controller = new AbortController()
@@ -184,30 +155,12 @@ function WorkflowPicker({
   const start = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (launch.current !== null || !canFile || !canDraft || !workflowId) return
-    if (nodeSelection !== '' && (selectedNode === undefined || nodeProblem !== null)) return
-    const form = new FormData(event.currentTarget)
-    const model = String(form.get('model') ?? '').trim()
-    const effort = String(form.get('effort') ?? '').trim()
     const controller = new AbortController()
     launch.current = controller
     setError(null)
     setStarting(true)
     try {
-      const { id } = await startWorkflowTask(
-        repo,
-        workflowId,
-        values,
-        nodeSelection !== '' && selectedNode !== undefined
-          ? { assignment: { nodeId: selectedNode.nodeId, workerId: selectedNode.workerId } }
-          : profileGroup !== undefined
-            ? {}
-            : {
-                ...(harness === undefined ? {} : { harness }),
-                ...(model === '' ? {} : { model }),
-                ...(effort === '' ? {} : { effort }),
-              },
-        controller.signal,
-      )
+      const { id } = await startWorkflowTask(repo, workflowId, values, controller.signal)
       if (!controller.signal.aborted) await onStarted(repo, id)
     } catch (cause) {
       if (!controller.signal.aborted) setError(errMsg(cause))
@@ -231,8 +184,6 @@ function WorkflowPicker({
           required
           onChange={(event) => {
             setRepo(event.target.value)
-            setHarness(undefined)
-            setNodeSelection('')
           }}
         >
           <option value="" disabled>
@@ -292,7 +243,6 @@ function WorkflowPicker({
                 onChange={() => {
                   setWorkflowId(id)
                   setValues({})
-                  setNodeSelection('')
                   setError(null)
                 }}
                 className="accent-accent"
@@ -304,11 +254,7 @@ function WorkflowPicker({
       </fieldset>
       {selectedWorkflow !== undefined && (
         <p className="text-sm text-fg-muted">
-          {nodeSelection !== ''
-            ? 'This workflow runs in an isolated checkout on the selected worker node.'
-            : selectedWorkflow.workflow.graph.createWorktree
-              ? 'This workflow creates a separate worktree.'
-              : 'This workflow uses the selected checkout. Writable steps can change files there.'}
+          This workflow waits for a qualified execution node and runs in an isolated checkout there.
         </p>
       )}
       {selectedWorkflow?.workflow.inputs?.map((name) => (
@@ -327,120 +273,11 @@ function WorkflowPicker({
           />
         </label>
       ))}
-      {canDraft && canFile && (choices.length > 0 || nodeSelection !== '') && (
-        <div className="space-y-2">
-          <label className="block text-sm font-medium">
-            Execution location
-            <select
-              className={`${input} mt-1`}
-              value={nodeSelection}
-              disabled={starting}
-              onChange={(event) => setNodeSelection(event.target.value)}
-            >
-              <option value="">This controller (local)</option>
-              {nodeSelection !== '' && selectedNode === undefined && (
-                <option value={nodeSelection}>{nodeSelection} (unavailable)</option>
-              )}
-              {choices.map((choice) => (
-                <option
-                  key={choiceId(choice)}
-                  value={choiceId(choice)}
-                  disabled={choice.reason !== null}
-                >
-                  {choice.name} on {choice.nodeId}
-                </option>
-              ))}
-            </select>
-          </label>
-          {choices.some((choice) => choice.reason !== null) && (
-            <details className="text-sm text-fg-muted">
-              <summary className="cursor-pointer">Unavailable node profiles</summary>
-              <ul>
-                {choices
-                  .filter((choice) => choice.reason !== null)
-                  .map((choice) => (
-                    <li key={choiceId(choice)}>
-                      {choice.name} on {choice.nodeId}: {choice.reason}
-                    </li>
-                  ))}
-              </ul>
-            </details>
-          )}
-          {nodeProblem !== null && (
-            <p role="status" className="text-sm text-red-ink">
-              {nodeProblem}
-            </p>
-          )}
-        </div>
-      )}
-      {canDraft && canFile && nodeSelection === '' && profileGroup !== undefined && (
+      {canDraft && canFile && profileGroup !== undefined && (
         <p className="text-sm text-fg-muted">
           Agents run on the profiles of group{' '}
           <span className="font-mono text-fg">{profileGroup}</span>, set on this workflow.
         </p>
-      )}
-      {canDraft && canFile && nodeSelection === '' && profileGroup === undefined && (
-        <fieldset disabled={starting} className="space-y-2">
-          <legend className="text-sm font-medium">Execution profile</legend>
-          {options === null && (
-            <p role="status" className="text-sm text-fg-muted">
-              {optionsPoll === undefined
-                ? 'Loading the repository execution profile…'
-                : 'Could not load execution options. Starting uses the repository profile.'}
-            </p>
-          )}
-          {options !== null && (
-            <div className="grid gap-3 sm:grid-cols-3">
-              <label className="block text-sm">
-                Harness
-                <select
-                  className={input}
-                  value={harness ?? ''}
-                  onChange={(event) =>
-                    setHarness(
-                      options.harnesses.find(({ kind }) => kind === event.target.value)?.kind,
-                    )
-                  }
-                >
-                  <option value="">Repository default ({repoDefault?.harness})</option>
-                  {options.harnesses.map(({ name, kind }) => (
-                    <option key={kind} value={kind}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label key={`model/${repo}/${selectedHarness}`} className="block text-sm">
-                Model
-                <input
-                  name="model"
-                  className={input}
-                  placeholder={defaultProfile?.model || 'Harness default'}
-                  list="workflow-launch-models"
-                />
-                <datalist id="workflow-launch-models">
-                  {(options.models[selectedHarness ?? ''] ?? []).map((model) => (
-                    <option key={model} value={model} />
-                  ))}
-                </datalist>
-              </label>
-              <label key={`effort/${repo}/${selectedHarness}`} className="block text-sm">
-                Effort
-                <input
-                  name="effort"
-                  className={input}
-                  placeholder={defaultProfile?.effort || 'Harness default'}
-                  list="workflow-launch-efforts"
-                />
-                <datalist id="workflow-launch-efforts">
-                  {(options.efforts[selectedHarness ?? ''] ?? []).map((effort) => (
-                    <option key={effort} value={effort} />
-                  ))}
-                </datalist>
-              </label>
-            </div>
-          )}
-        </fieldset>
       )}
       {error !== null && (
         <p role="alert" className="text-sm text-red-ink">
@@ -450,7 +287,7 @@ function WorkflowPicker({
       <div className="flex flex-wrap gap-2">
         <button
           type="submit"
-          disabled={starting || !canFile || !canDraft || nodeProblem !== null}
+          disabled={starting || !canFile || !canDraft}
           className="rounded bg-accent px-3 py-1 text-sm font-medium text-on-solid hover:bg-accent/90 disabled:opacity-50"
         >
           {starting ? 'Starting task…' : 'Start task'}

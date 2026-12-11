@@ -19,7 +19,7 @@ Where a task sits on its path from backlog to merged pull request, derived from 
 _Avoid_: column, status, state
 
 **Workflow**:
-An operator-defined graph of steps and outcome connections, with optional named inputs. A coding workflow includes plan approval, implementation, and review. Terminal steps let a workflow set its own verification. An issue workflow can run terminal commands, open a merge request from a prepared branch and close the issue.
+An operator-defined graph of steps and outcome connections, with optional named inputs. A coding workflow includes plan approval, implementation, and review. Terminal steps let a workflow set its own verification. An issue workflow can run terminal commands, open a merge request from the work its steps did and close the issue.
 
 **Issue trigger**:
 A binding between a Beads repository, a required issue label, and a saved workflow. The server worker starts the workflow for ready issues it can claim that carry the exact label.
@@ -43,19 +43,19 @@ A named combination of harness, model and reasoning effort, shortened to profile
 _Avoid_: worker, seat, harness definition
 
 **Role**:
-A name an agent step carries, such as Implementer or Reviewer, so a workflow says what an agent is for without naming a harness. A step without a role runs on the repository harness.
+A name an agent step carries, such as Implementer or Reviewer, so a workflow says what an agent is for without naming a harness. Every agent step carries a role, and the workflow's profile group decides which profile runs it.
 _Avoid_: agent type, persona
 
 **Profile group**:
-A named mapping from roles to profiles, one profile per mapped role. A workflow selects one group for its local runs. A role the group does not map stops the run, and a busy profile is waited on: neither falls back to another profile.
+A named mapping from roles to profiles, one profile per mapped role. A workflow carries at most one group, and needs one as soon as it has an agent step. A role the group does not map stops the run, and a busy profile is waited on: neither falls back to another profile.
 _Avoid_: team, lineup, pool
 
 **Worker**:
-A named fleet definition carrying one harness, model, effort and seat. A local manual launch does not select a Worker. A node assignment names one explicitly.
+A named fleet definition carrying one harness, model, effort and seat.
 _Avoid_: slot, runner, thread
 
 **Runner**:
-Drives a coding workflow for one task from claim through pull request, owning its worktree while it runs.
+Drives one task's workflow on an execution node, from lease through the result it reports to the controller, owning its worktree while it runs.
 _Avoid_: worker, task worker
 
 **Watcher**:
@@ -63,11 +63,11 @@ A long-lived poller that sweeps forge state on a fixed tick and dispatches work 
 _Avoid_: worker, daemon, dedicated worker
 
 **Seat**:
-The credential an agent authenticates as, such as a single Claude subscription. Agent processes using a seat take turns. A node assignment reserves the seat for the attempt, including operator waits. Chat replies ignore seats but wait on the host-wide harness process cap.
+The credential an agent authenticates as, such as a single Claude subscription. Agent processes using a seat take turns. A node lease reserves the seat for the attempt while it runs. Chat replies ignore seats but wait on the host-wide harness process cap.
 _Avoid_: account, subscription, credential, lane
 
 **Fleet**:
-The Workers and Watchers managed by a controller across repositories, and the enrolled execution nodes that can run assigned work.
+The Workers and Watchers managed by a controller across repositories, and the enrolled execution nodes that take queued tasks.
 _Avoid_: pool, roster, worker list
 
 **Agent**:
@@ -82,16 +82,31 @@ _Avoid_: git command, agent commit
 Amagi's own process, as distinct from the agents it spawns. Sole holder of forge credentials and sole author of every forge write.
 
 **Controller**:
-The Amagi server that owns tracker claims, workflow state, operator questions and forge credentials. For a node run, only the controller can import a patch and publish it to the forge.
+The Amagi server that owns tracker claims, workflow state, operator questions and forge credentials. It does not run tasks: execution nodes take them. Only the controller can import a patch and publish it to the forge.
 
 **Execution node**:
-An enrolled Linux host that polls the controller and runs an assigned workspace and native subscription agents. Repository commands and provider credentials live in separate containers. The node holds no controller forge credentials.
+An enrolled Linux host, on a separate machine from the controller, that polls the controller and takes any queued task it is qualified for, up to its slots. It runs the task's whole workflow: workspace, terminal steps and native subscription agents. Repository commands and provider credentials live in separate containers. The node holds no controller forge credentials.
+_Avoid_: worker node (Worker means a fleet definition)
 
-**Node assignment**:
-An explicit choice of execution node and Worker for a ready tracker issue and a compatible saved coding Task workflow. It is not a trigger or a fallback to local execution.
+**Qualified**:
+An execution node is qualified for a task when it meets what the task's workflow requires, such as a ready profile for every role its agent steps use (mapped through its profile group) and every profile pinned on a step. The workflow is the only source of these requirements. The node's own harness skills and tools are not part of qualification.
+
+**Slot**:
+One task an execution node can run at a time. A node's slot count is capped by its RAM and CPU.
+_Avoid_: seat (a seat is a credential, not capacity)
+
+**Parked task**:
+A task waiting on a human: a plan approval, a Human step or an agent question. The controller holds the question and relays the reply from chat or the dashboard back to the node. A parked task frees its slot but keeps its workspace on the node, and resumes ahead of new work once answered.
+
+**Incomplete workflow**:
+A workflow with an agent step that has no profile group, or an agent step without a role. Derived when the workflow loads, never stored. An incomplete workflow cannot start.
+
+**Snapshot**:
+The task's worktree and harness session as last sent by its node to the controller: after each agent turn that changed files, at each step end and on park. When a node is lost, another qualified node continues the task from the latest snapshot.
+_Avoid_: checkpoint, backup
 
 **Node lease**:
-An expiring authorization for one pinned task attempt, workspace, base commit, Worker and seat on an execution node. An active lease that loses authorization enters quarantine and keeps its seat reserved until the node acknowledges cleanup.
+An expiring authorization for one task attempt, workspace, base commit, Worker and seat on an execution node. Each lease carries an epoch; the controller rejects snapshots and results from an older one. An active lease that loses authorization enters quarantine and keeps its seat reserved until the node acknowledges cleanup.
 
 **Node question**:
 A blocking implementation question sent through the node's private tool bridge. The controller records it and returns the operator's answer or timeout to the matching agent in the live lease.

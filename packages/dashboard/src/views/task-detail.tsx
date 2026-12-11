@@ -42,7 +42,6 @@ import {
   isPlanApproval,
   RecheckPrButton,
   ReclaimButton,
-  RecordDemoButton,
   RedoPrButton,
   ResetButton,
   RetryNowButton,
@@ -595,7 +594,6 @@ function RepositoryTaskDetail({
             <RetryNowButton repo={repo} taskId={task.id} state={task.state} />
             <RecheckPrButton repo={repo} taskId={task.id} state={task.state} />
             <RedoPrButton repo={repo} taskId={task.id} state={task.state} />
-            <RecordDemoButton repo={repo} taskId={task.id} worktree={task.worktree} />
             <FullTriageButton repo={repo} taskId={task.id} state={task.state} />
             <CloseButtons repo={repo} taskId={task.id} state={task.state} />
           </>
@@ -631,7 +629,6 @@ function RepositoryTaskDetail({
         <TaskWorkflowForm
           key={`${repo}:${id}:${attempt}:${lifecycleEvent?.seq ?? 0}`}
           taskId={id}
-          repo={repo}
           {...(taskWorkflow === undefined ? {} : { initialWorkflowId: taskWorkflow })}
           onStarted={() => setTab('run')}
         />
@@ -870,42 +867,6 @@ function RepositoryTaskDetail({
                 />
               )}
             </dl>
-            {task.demo.length > 0 && (
-              <>
-                <h2 className="mb-2 mt-6 text-sm font-semibold uppercase tracking-wide text-fg-muted">
-                  Demo
-                </h2>
-                <div className="grid gap-4">
-                  {task.demo.map((clip) => (
-                    <figure key={clip.name} className="space-y-1">
-                      <figcaption className="text-sm text-fg-muted">
-                        {clip.name}
-                        {clip.url !== null && (
-                          <>
-                            {' · '}
-                            <a
-                              href={clip.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="underline"
-                            >
-                              uploaded to PR
-                            </a>
-                          </>
-                        )}
-                      </figcaption>
-                      {/* biome-ignore lint/a11y/useMediaCaption: demo clips are silent screen recordings */}
-                      <video
-                        controls
-                        preload="metadata"
-                        className="w-full rounded-lg border border-line"
-                        src={`${apiBase}/api/repos/${encodeURIComponent(repo)}/tasks/${encodeURIComponent(id)}/demo/${encodeURIComponent(clip.name)}`}
-                      />
-                    </figure>
-                  ))}
-                </div>
-              </>
-            )}
             <h2 className="mb-2 mt-6 text-sm font-semibold uppercase tracking-wide text-fg-muted">
               Worktree verification
             </h2>

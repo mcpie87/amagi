@@ -1,12 +1,9 @@
 import { z } from 'zod'
-import { AgentEvent, AgentRole, CheckResult } from './events.ts'
+import { AgentRole } from './events.ts'
 import { MAX_WORKSPACE_DELTA_BYTES, type WorkspaceAgentRequest } from './task-workspace.ts'
 
 export const NODE_MAX_COMMAND_BYTES = 23 * 1024 * 1024
-export const NODE_MAX_PENDING_COMMANDS = 16
 export const NODE_MAX_INLINE_BYTES = 64 * 1024
-export const NODE_MAX_CHUNK_BYTES = 64 * 1024
-export const NODE_MAX_RESULT_BYTES = 2 * MAX_WORKSPACE_DELTA_BYTES
 
 export const nodeCommit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\s\S])/)
 const commandId = z
@@ -94,6 +91,7 @@ const request = z
     phase: singleLine.max(128),
     permissions: z.enum(['read-only', 'workspace-write']),
     outputSchema: jsonSchema.optional(),
+    profile: singleLine.max(128).optional(),
   })
   .transform((value) => value as WorkspaceAgentRequest)
 
@@ -163,6 +161,11 @@ export const workspaceCommand = z
             .refine((value) => !value.includes('\0')),
         )
         .optional(),
+      image: z
+        .string()
+        .max(255)
+        .regex(/^[a-zA-Z0-9][a-zA-Z0-9./_:@-]*$/)
+        .optional(),
     }),
     z.strictObject({ kind: z.literal('review'), previousSnapshot: nodeCommit.optional() }),
     z.strictObject({ kind: z.literal('replies.prepare'), round, schema: jsonSchema }),
@@ -199,88 +202,3 @@ export const workspaceCommand = z
   .refine((command) => jsonBytes(command) <= NODE_MAX_COMMAND_BYTES)
 
 export type WorkspaceCommand = z.infer<typeof workspaceCommand>
-export const nodeCommand = z.strictObject({ id: commandId, command: workspaceCommand })
-
-export const nodeSetupReport = z.strictObject({
-  command: z.string(),
-  exitCode: z.number().int(),
-  durationMs: z.number().nonnegative(),
-  output: z.string(),
-})
-const observationValue = z
-  .union([AgentEvent, nodeSetupReport, nodeInteraction])
-  .refine((value) => nodeJson.safeParse(value).success)
-export const nodeObservation = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('command.event'), commandId, value: observationValue }),
-  z.strictObject({
-    kind: z.literal('command.chunk'),
-    commandId,
-    data: base64(NODE_MAX_CHUNK_BYTES).min(4),
-  }),
-  z.strictObject({ kind: z.literal('command.done'), commandId, value: nodeJson.optional() }),
-  z.strictObject({
-    kind: z.literal('command.failed'),
-    commandId,
-    message: z
-      .string()
-      .min(1)
-      .refine((value) => Buffer.byteLength(value) <= 4096),
-  }),
-])
-export type NodeObservation = z.infer<typeof nodeObservation>
-
-const noResult = z.null().optional()
-const agentOutcome = z.strictObject({
-  exitCode: z.number().int(),
-  ok: z.boolean(),
-  sessionId: resumeId.nullable(),
-  summary: z.string().nullable(),
-  usage: z
-    .strictObject({
-      inputTokens: z.number().int().nonnegative(),
-      outputTokens: z.number().int().nonnegative(),
-      cachedTokens: z.number().int().nonnegative(),
-      costUsd: z.number().nonnegative().nullable(),
-    })
-    .nullable(),
-  stderr: z.string(),
-})
-const resultSchemas = {
-  prepare: noResult,
-  attach: noResult,
-  attachments: z
-    .array(z.string().refine((path) => relativePath.safeParse(path.replace(/\/$/, '')).success))
-    .max(4096),
-  status: z.string(),
-  snapshot: nodeCommit,
-  check: z.array(CheckResult).max(256),
-  terminal: z.strictObject({ exitCode: z.number().int(), output: z.string() }),
-  review: z.strictObject({ diff: z.string(), changedFiles: z.array(z.string()) }),
-  'replies.prepare': z.strictObject({ agentPath: singleLine.max(4096) }),
-  'replies.read': z.string(),
-  'replies.remove': noResult,
-  agent: agentOutcome,
-  'agent.kill': noResult,
-  'task.respond': nodeCommit.or(noResult),
-  delta: z.strictObject({ baseCommit: nodeCommit, patch: z.string() }),
-  git: nodeCommit,
-  release: noResult,
-} satisfies Record<WorkspaceCommand['kind'], z.ZodType>
-
-export function workspaceCommandResult(
-  command:
-    | { kind: Exclude<WorkspaceCommand['kind'], 'delta'> }
-    | Extract<WorkspaceCommand, { kind: 'delta' }>,
-  value: unknown,
-  base: string,
-): boolean {
-  if (command.kind === 'delta') {
-    const delta = resultSchemas.delta.safeParse(value)
-    return (
-      delta.success &&
-      delta.data.baseCommit === base &&
-      Buffer.byteLength(delta.data.patch) <= command.maxBytes
-    )
-  }
-  return resultSchemas[command.kind].safeParse(value).success
-}

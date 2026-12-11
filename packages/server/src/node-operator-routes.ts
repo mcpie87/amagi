@@ -1,11 +1,9 @@
-import { loadGlobalConfig, type RunServiceApi, type Workspaces } from '@amagi/core'
+import { loadGlobalConfig, type Workspaces } from '@amagi/core'
 import { NodeProtocolError, nodeEnrollment, nodeId, randomNodeId } from '@amagi/core/node-protocol'
 import type { NodeRegistry } from '@amagi/core/node-registry'
 import { type Context, Hono, type MiddlewareHandler } from 'hono'
 import * as z from 'zod'
 import { valid } from './route-utils.ts'
-import { RepoParam } from './schemas.ts'
-import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
 
 const nodeParam = z.object({ id: nodeId })
 const permissions = nodeEnrollment.omit({ id: true })
@@ -14,24 +12,14 @@ const nodeCreate = z.strictObject({
   repos: nodeEnrollment.shape.repos.default([]),
   workers: nodeEnrollment.shape.workers.default([]),
 })
-const choiceQuery = z.object({
-  workflowId: z.uuid(),
-  standalone: z.enum(['0', '1']).optional(),
-})
 
 type Options = {
   nodes: NodeRegistry | undefined
   workspaces: Workspaces
-  runnerFor: (repo: string) => RunServiceApi | undefined
   operatorAuthorized: (context: Context) => boolean
 }
 
-export function createNodeOperatorRoutes({
-  nodes,
-  workspaces,
-  runnerFor,
-  operatorAuthorized,
-}: Options) {
+export function createNodeOperatorRoutes({ nodes, workspaces, operatorAuthorized }: Options) {
   function listedWorkers(keys: readonly string[]) {
     const repoKeys = [...keys]
     return loadGlobalConfig()
@@ -142,41 +130,4 @@ export function createNodeOperatorRoutes({
         return c.json({ error: 'Execution node is unknown or already revoked' }, 404)
       return c.body(null, 204)
     })
-    .get(
-      '/api/repos/:repo/node-workers',
-      valid('param', RepoParam),
-      valid('query', choiceQuery),
-      async (c) => {
-        const { repo } = c.req.valid('param')
-        const runner = runnerFor(repo)
-        const choices =
-          nodes?.listCapabilities().filter((node) => node.allowedRepos.includes(repo)) ?? []
-        if (choices.length === 0 || !runner?.nodeRejection) return c.json({ choices: [] })
-        const { workflowId, standalone } = c.req.valid('query')
-        const saved = readWorkflowLibrary(workflowLibraryPath()).find(
-          ({ id, category }) => id === workflowId && category === 'task',
-        )
-        if (!saved) return c.json({ error: 'Select a saved Task workflow for node execution' }, 409)
-        const workers = listedWorkers([repo])
-        const options = choices.flatMap(({ id: nodeId, allowedWorkers }) =>
-          allowedWorkers.map((workerId) => ({ nodeId, workerId })),
-        )
-        const isStandalone = standalone === '1'
-        return c.json({
-          choices: await Promise.all(
-            options.map(async (assignment) => {
-              const worker = workers.find(({ id }) => id === assignment.workerId)
-              const reason =
-                (await runner.nodeRejection?.(assignment, saved.workflow, isStandalone)) ?? null
-              return {
-                ...assignment,
-                name: worker?.name ?? assignment.workerId,
-                seat: null,
-                reason,
-              }
-            }),
-          ),
-        })
-      },
-    )
 }

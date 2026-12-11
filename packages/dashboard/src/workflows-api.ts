@@ -1,5 +1,3 @@
-import type { ExecResult } from '@amagi/core'
-import type { NodeAssignment, WorkflowLaunchOptions } from '@amagi/core/run-service'
 import type { TaskWorkflow } from '@amagi/core/workflow'
 import { apiBase } from './api.ts'
 
@@ -40,47 +38,20 @@ export async function saveWorkflow(input: WorkflowInput, id?: string): Promise<S
   return response.json()
 }
 
-export async function runWorkflow(id: string, inputs: Record<string, string>): Promise<ExecResult> {
-  const response = await fetch(`${endpoint}/${encodeURIComponent(id)}/run`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ inputs }),
-  })
-  await checkResponse(response)
-  return response.json()
-}
-
 export async function startWorkflowTask(
   repo: string,
   workflowId: string,
   inputs: Record<string, string>,
-  options: WorkflowLaunchOptions | { assignment: NodeAssignment },
   signal?: AbortSignal,
 ): Promise<{ id: string }> {
   const response = await fetch(`${apiBase}/api/repos/${encodeURIComponent(repo)}/tasks`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ workflowId, inputs, ...options }),
+    body: JSON.stringify({ workflowId, inputs }),
     ...(signal === undefined ? {} : { signal }),
   })
   await checkResponse(response)
   return response.json()
-}
-
-export async function recordWorkflowDemo(
-  repo: string,
-  taskId: string,
-  workflowId: string,
-): Promise<void> {
-  const response = await fetch(
-    `${apiBase}/api/repos/${encodeURIComponent(repo)}/tasks/${encodeURIComponent(taskId)}/record-demo`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ workflowId }),
-    },
-  )
-  await checkResponse(response)
 }
 
 export async function deleteWorkflow(id: string): Promise<void> {

@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import { basename, join } from 'node:path'
 import {
   CHECKPOINT_COMMIT_SUMMARY,
   type ChatService,
@@ -15,21 +14,15 @@ import {
   HarnessKind,
   HUMAN_ONLY_LABEL,
   isTerminal,
-  type LiveRun,
-  loadLiveRuns,
   mergeBaseForChat,
-  mergeLiveRuns,
   type Notifier,
-  pidAlive,
   prRedoInFlight,
   type Question,
-  Runner,
   type RunServiceApi,
   reconcilePr,
   redoPr,
   removeWorktree,
   runApprovedGitRequest,
-  runStateDir,
   type Store,
   type StoredEvent,
   stageAndCommit,
@@ -37,17 +30,9 @@ import {
   type Workspace,
   type Workspaces,
 } from '@amagi/core'
-import { nodeAssignment } from '@amagi/core/node-protocol'
-import { NODE_QUESTION_PREFIX } from '@amagi/core/remote-task-workspace'
+import { answerQuestion, askQuestion, questionKind } from '@amagi/core/questions'
 import { acquireSeat } from '@amagi/core/seat-lock'
-import {
-  issueWorkflowSteps,
-  usesIssueWorkflowFeatures,
-  WORKFLOW_HUMAN_QUESTION_PREFIX,
-  WORKFLOW_PLAN_QUESTION_PREFIX,
-  WorkflowIntervention,
-  workflowDemoStep,
-} from '@amagi/core/workflow'
+import { WorkflowIntervention } from '@amagi/core/workflow'
 import { WorktreePool } from '@amagi/core/worktree-pool'
 import { type Context, Hono } from 'hono'
 import * as z from 'zod'
@@ -60,7 +45,6 @@ import {
   AwaitQuery,
   ChatBody,
   CloseTaskBody,
-  DemoClipParam,
   GitDecisionBody,
   GitRequestBody,
   RepoGitRequestParam,
@@ -72,43 +56,23 @@ import {
 } from './schemas.ts'
 import { WorkflowValues, workflowEnvironment } from './workflow-automation.ts'
 import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
-import { runIssueWorkflow } from './workflow-repositories.ts'
 
-const RecordDemoBody = z.strictObject({ workflowId: z.uuid() })
-
-/** True while an operator chat or a live worker process is working on the task. */
-function taskBusy(store: Store, repo: string, taskId: string): boolean {
+/** True while an operator chat or a PR redo is working on the task. */
+function taskBusy(store: Store, taskId: string): boolean {
   return (
     store.activeChatAgents().some((agent) => agent.taskId === taskId) ||
-    prRedoInFlight(store, taskId) ||
-    loadLiveRuns().some(
-      (live) => live.repoKey === repo && live.taskId === taskId && pidAlive(live.pid),
-    )
+    prRedoInFlight(store, taskId)
   )
 }
-const CreateTaskBody = z.union([
-  z.strictObject({
-    workflowId: z.uuid(),
-    inputs: WorkflowValues.default({}),
-    harness: HarnessKind.optional(),
-    model: z.string().trim().min(1).optional(),
-    effort: z.string().trim().min(1).optional(),
-  }),
-  z.strictObject({
-    workflowId: z.uuid(),
-    inputs: WorkflowValues.default({}),
-    assignment: z.strictObject({
-      nodeId: nodeAssignment.shape.nodeId,
-      workerId: nodeAssignment.shape.workerId,
-    }),
-  }),
-])
+const CreateTaskBody = z.strictObject({
+  workflowId: z.uuid(),
+  inputs: WorkflowValues.default({}),
+})
 
 export type TaskRouteDeps = {
   workspaces: Workspaces
   notify: Notifier[]
   runnerFor: (repo: string) => RunServiceApi | undefined
-  liveRuns: (() => LiveRun[]) | undefined
   chatFor: (ws: Workspace) => ChatService
   /** The implement harness for agent runs the routes start themselves. */
   harnessFor: (ws: Workspace) => Harness
@@ -134,7 +98,6 @@ export function createTaskRoutes({
   workspaces,
   notify,
   runnerFor,
-  liveRuns,
   chatFor,
   harnessFor,
   liveTaskChats,
@@ -146,14 +109,6 @@ export function createTaskRoutes({
 }: TaskRouteDeps) {
   /** Git requests being carried out, so a double click cannot push or comment twice. */
   const deciding = new Set<string>()
-  const issueRuns = new Map<string, { controller: AbortController; done: Promise<void> }>()
-  const stopIssueRun = async (repo: string, id: string): Promise<boolean> => {
-    const run = issueRuns.get(`${repo}/${id}`)
-    if (run === undefined) return false
-    run.controller.abort()
-    await run.done
-    return true
-  }
 
   /** A chat agent works in the task worktree, so it must be gone before the worktree is. */
   const stopTaskChats = async (ws: Workspace, id: string): Promise<void> => {
@@ -165,7 +120,6 @@ export function createTaskRoutes({
     .post('/api/repos/:repo/tasks/:id/stop', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
-      if (await stopIssueRun(repo, id)) return c.json({ task: ws.store.task(id) })
       const { store } = ws
       const task = store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
@@ -208,27 +162,9 @@ export function createTaskRoutes({
         const extra = Object.keys(inputs).find((name) => !Object.hasOwn(env, name))
         if (extra !== undefined) return c.json({ error: `Unknown workflow input ${extra}` }, 409)
         const runner = runnerFor(repo)
-        if ('assignment' in body) {
-          if (runner?.startWorkflowOnNode === undefined) {
-            return c.json({ error: 'Node execution is unavailable for this repository' }, 409)
-          }
-          const result = await runner.startWorkflowOnNode(
-            saved.name,
-            saved.workflow,
-            env,
-            body.assignment,
-          )
-          if (!result.ok) return c.json({ error: result.error }, result.status)
-          return c.json({ id: result.taskId }, 201)
-        }
         if (runner?.startWorkflow === undefined)
           return c.json({ error: 'runner service is unavailable' }, 501)
-        const { harness, model, effort } = body
-        const result = runner.startWorkflow(saved.name, saved.workflow, env, {
-          harness,
-          model,
-          effort,
-        })
+        const result = await runner.startWorkflow(saved.name, saved.workflow, env)
         if (!result.ok) return c.json({ error: result.error }, result.status)
         return c.json({ id: result.taskId }, 201)
       },
@@ -269,7 +205,6 @@ export function createTaskRoutes({
     .post('/api/repos/:repo/tasks/:id/reclaim', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
-      await stopIssueRun(repo, id)
       const task = ws.store.task(id)
       if (!task) return c.json({ error: `unknown task ${id}` }, 404)
       if (task.tracker === 'amagi')
@@ -314,7 +249,6 @@ export function createTaskRoutes({
       if (!canReset(task.state, task.worktree !== null)) {
         return c.json({ error: `task ${id} cannot be reset from state ${task.state}` }, 409)
       }
-      await stopIssueRun(repo, id)
       const runner = runnerFor(repo)
       if (runner !== undefined) {
         try {
@@ -435,7 +369,7 @@ export function createTaskRoutes({
         return c.json({ error: `task ${id} has no worktree or pull request number to redo` }, 409)
       }
       if (ws.prForge === null) return c.json({ error: `forge driver unavailable for ${repo}` }, 501)
-      if (taskBusy(ws.store, ws.key, id)) {
+      if (taskBusy(ws.store, id)) {
         return c.json({ error: `an agent is already working on ${id}` }, 409)
       }
       const { driver, config } = ws.prForge(task.prUrl)
@@ -453,61 +387,6 @@ export function createTaskRoutes({
       ).catch((err) =>
         ws.store.append(id, { type: 'error', message: `PR redo: ${errMsg(err)}`, fatal: false }),
       )
-      return c.json({ taskId: id }, 202)
-    })
-
-    .get('/api/repos/:repo/tasks/:id/demo/:name', valid('param', DemoClipParam), (c) => {
-      const { id, name } = c.req.valid('param')
-      const file = join(runStateDir(id), 'demo', name)
-      if (basename(name) !== name || !/\.(webm|mp4)$/i.test(name) || !existsSync(file)) {
-        return c.json({ error: `no demo clip ${name} for ${id}` }, 404)
-      }
-      return new Response(Bun.file(file))
-    })
-
-    .post('/api/repos/:repo/tasks/:id/record-demo', valid('param', RepoTaskIdParam), async (c) => {
-      const { repo, id } = c.req.valid('param')
-      const body =
-        c.req.raw.body === null
-          ? undefined
-          : RecordDemoBody.safeParse(await c.req.json().catch(() => undefined))
-      if (body?.success === false) return c.json({ error: 'Expected a saved workflow UUID' }, 400)
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-      if (task.worktree === null || !existsSync(task.worktree)) {
-        return c.json({ error: `task ${id} has no worktree to record in` }, 409)
-      }
-      if (taskBusy(ws.store, ws.key, id)) {
-        return c.json({ error: `an agent is already working on ${id}` }, 409)
-      }
-      if (ws.prForge === null) return c.json({ error: `forge driver unavailable for ${repo}` }, 501)
-      let instructions: string | undefined
-      if (body !== undefined) {
-        const saved = readWorkflowLibrary(workflowLibraryPath()).find(
-          ({ id }) => id === body.data.workflowId,
-        )
-        if (saved === undefined) return c.json({ error: 'Saved workflow not found' }, 404)
-        const step = workflowDemoStep(saved.workflow.graph)
-        if (step === undefined) return c.json({ error: 'Workflow has no demo recording' }, 409)
-        instructions = step.prompt
-      }
-      const { driver } = ws.prForge(task.prUrl)
-      const runner = new Runner({
-        store: ws.store,
-        tracker: ws.tracker,
-        harness: harnessFor(ws),
-        config: ws.config,
-        repoRoot: ws.root,
-        repoName: repo,
-        forge: driver,
-      })
-      // The recording streams into the task log; a failure lands there as an error.
-      void runner
-        .recordDemoNow(id, instructions)
-        .catch((err) =>
-          ws.store.append(id, { type: 'error', message: `demo: ${errMsg(err)}`, fatal: false }),
-        )
       return c.json({ taskId: id }, 202)
     })
 
@@ -700,23 +579,17 @@ export function createTaskRoutes({
       const { repo } = c.req.valid('param')
       const service = runnerFor(repo)
       if (service === undefined) return c.json({ error: 'runner service is unavailable' }, 501)
-      let status = await service.status()
-      if (liveRuns !== undefined) {
-        status = await mergeLiveRuns(status, liveRuns(), undefined, repo)
-      }
-      return c.json(status)
+      return c.json(await service.status())
     })
 
     .get('/api/repos/:repo/runner/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const { kind: harness, model, effort } = ws.config.harness.implement
+      resolveWorkspace(workspaces, repo)
       return c.json({
         harnesses: HarnessKind.options.map((kind) => ({ name: kind, kind })),
         models: HARDCODED_MODELS,
         efforts: HARDCODED_EFFORTS,
         default: null,
-        workflowDefault: { harness, model, effort },
       })
     })
 
@@ -724,8 +597,6 @@ export function createTaskRoutes({
       const { repo } = c.req.valid('param')
       const body = c.req.valid('json')
       const { taskId } = body
-      const key = `${repo}/${taskId}`
-      if (issueRuns.has(key)) return c.json({ error: `task ${taskId} is already running` }, 409)
       const selection =
         'workflow' in body
           ? { workflow: body.workflow }
@@ -736,67 +607,12 @@ export function createTaskRoutes({
           409,
         )
       }
-      if ('assignment' in body) {
-        if (!('category' in selection) || selection.category !== 'task') {
-          return c.json({ error: 'Select a saved Task workflow for node execution' }, 409)
-        }
-        const service = runnerFor(repo)
-        if (service?.startOnNode === undefined) {
-          return c.json({ error: 'Node execution is unavailable for this repository' }, 409)
-        }
-        const result = await service.startOnNode(taskId, {
-          workflow: selection.workflow,
-          workflowName: selection.name,
-          assignment: body.assignment,
-        })
-        if (!result.ok) return c.json({ error: result.error }, result.status)
-        return c.json({ taskId: result.taskId }, 201)
-      }
-      if (workflowDemoStep(selection.workflow.graph)) {
-        return c.json({ error: 'Demo recordings must start from a task with a worktree' }, 409)
-      }
-      if ('inputs' in body) {
-        const ws = resolveWorkspace(workspaces, repo)
-        const { inputs } = body
-        if (!('name' in selection) || !usesIssueWorkflowFeatures(selection.workflow)) {
-          return c.json({ error: 'Select a saved issue workflow' }, 409)
-        }
-        const steps = issueWorkflowSteps(selection.workflow.graph)
-        if (steps === undefined) return c.json({ error: 'This workflow needs an agent' }, 409)
-        const env = workflowEnvironment(selection.workflow, inputs)
-        if (typeof env === 'string') return c.json({ error: env }, 409)
-        const extra = Object.keys(inputs).find((name) => !Object.hasOwn(env, name))
-        if (extra !== undefined) return c.json({ error: `Unknown workflow input ${extra}` }, 409)
-        if (ws.store.task(taskId)?.prNumber != null) {
-          return c.json({ error: `task ${taskId} already has a pull request` }, 409)
-        }
-        const ready = await ws.tracker.ready(0)
-        if (!ready.some(({ id }) => id === taskId)) {
-          return c.json({ error: `task ${taskId} is not ready to run` }, 409)
-        }
-        if (issueRuns.has(key)) return c.json({ error: `task ${taskId} is already running` }, 409)
-        const controller = new AbortController()
-        const claim = ws.tracker.claim(taskId)
-        const done = claim
-          .then(async (task) => {
-            if (task !== null)
-              await runIssueWorkflow(ws, task, selection, steps, env, controller.signal)
-          })
-          .catch((error: unknown) => console.warn(`workflow ${key}: ${errMsg(error)}`))
-          .finally(() => issueRuns.delete(key))
-        issueRuns.set(key, { controller, done })
-        if ((await claim) === null) return c.json({ error: 'no ready task to claim' }, 409)
-        return c.json({ taskId }, 201)
-      }
       const service = runnerFor(repo)
       if (service === undefined) return c.json({ error: 'runner service is unavailable' }, 501)
-      const { harness, model, effort } = body
       const result = await service.start(taskId, {
-        harness,
-        model,
-        ...(effort === undefined ? {} : { effort }),
         workflow: selection.workflow,
         ...('name' in selection ? { workflowName: selection.name } : {}),
+        ...('inputs' in body && body.inputs !== undefined ? { inputs: body.inputs } : {}),
       })
       if (!result.ok) return c.json({ error: result.error }, result.status)
       return c.json({ taskId: result.taskId }, 201)
@@ -804,7 +620,6 @@ export function createTaskRoutes({
 
     .post('/api/repos/:repo/runs/:id/stop', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
-      if (await stopIssueRun(repo, id)) return c.json({ taskId: id })
       const service = runnerFor(repo)
       if (service === undefined) return c.json({ error: 'runner service is unavailable' }, 501)
       const result = await service.stop(id)
@@ -851,12 +666,7 @@ export function createTaskRoutes({
           text: question,
           options,
         })
-        ws.store.append(id, { type: 'question.asked', questionId, question, options, gateRef })
-        ws.store.append(id, {
-          type: 'task.state',
-          from: task.state,
-          to: 'awaiting_answer',
-        })
+        askQuestion(ws.store, id, { id: questionId, text: question, options, gateRef })
         void notifyChannels(
           notify,
           ws.store,
@@ -881,12 +691,7 @@ export function createTaskRoutes({
         if (question.taskId !== id) {
           return c.json({ error: `question ${questionId} does not belong to task ${id}` }, 404)
         }
-        if (
-          (questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX) ||
-            questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX) ||
-            questionId.startsWith(NODE_QUESTION_PREFIX)) &&
-          !operatorAuthorized(c)
-        ) {
+        if (questionKind(questionId) !== 'agent' && !operatorAuthorized(c)) {
           return c.json({ error: 'operator session required' }, 401)
         }
         if (!authorized(c, ws.store, id)) {
@@ -940,40 +745,8 @@ export function createTaskRoutes({
         if (question.taskId !== id) {
           return c.json({ error: `question ${questionId} does not belong to task ${id}` }, 404)
         }
-        const workflowPlan = questionId.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)
-        const workflowHuman = questionId.startsWith(WORKFLOW_HUMAN_QUESTION_PREFIX)
-        const nodeQuestion = questionId.startsWith(NODE_QUESTION_PREFIX)
-        if ((workflowHuman || nodeQuestion) && !operatorAuthorized(c)) {
-          return c.json({ error: 'operator session required' }, 401)
-        }
-        if (nodeQuestion && (question.resolvedAt !== null || task.state !== 'awaiting_answer')) {
-          return c.json({ error: `Node question ${questionId} is no longer pending` }, 409)
-        }
-        if (nodeQuestion && (answer.trim() === '' || answer.length > 8192)) {
-          return c.json({ error: 'Node answers must contain 1 to 8192 characters' }, 400)
-        }
-        if (workflowPlan) {
-          if (!operatorAuthorized(c)) return c.json({ error: 'operator session required' }, 401)
-          if (question.resolvedAt !== null || task.state !== 'awaiting_answer') {
-            return c.json({ error: `plan approval ${questionId} is no longer pending` }, 409)
-          }
-          if (!question.options.includes(answer)) {
-            return c.json({ error: 'select Approve or Reject' }, 400)
-          }
-        }
-        // Ordinary questions can still be answered after their await times out.
-        if (question.answer !== null) {
-          return c.json({ error: `question ${questionId} already answered` }, 409)
-        }
-        ws.store.append(id, { type: 'question.answered', questionId, answer, via })
-        // Plan approval is handled by the runner, not by the answer route.
-        if (
-          !workflowPlan &&
-          task.state === 'awaiting_answer' &&
-          !ws.store.openQuestions(id).some((q) => q.id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX))
-        ) {
-          ws.store.append(id, { type: 'task.state', from: task.state, to: 'implementing' })
-        }
+        const rejection = answerQuestion(ws.store, question, answer, via, operatorAuthorized(c))
+        if (rejection !== null) return c.json({ error: rejection.error }, rejection.status)
         await resolveQuestionGate(ws.tracker, question.gateRef)
         return c.json({ task: ws.store.task(id), question: ws.store.question(questionId) })
       },

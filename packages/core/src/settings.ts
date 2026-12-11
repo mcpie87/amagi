@@ -1,7 +1,7 @@
 /**
  * The config keys the dashboard edits through the generic settings route, with
  * where each one is written. Keys with their own routes (
- * notify ntfy/desktopFailureAlerts, review enabled/maxRounds,
+ * notify ntfy/desktopFailureAlerts, review maxRounds,
  * forge kind/remote, epicClose, workers, seats, profiles) are
  * not listed here.
  */
@@ -28,7 +28,6 @@ export const EDITABLE_SETTINGS = [
   { path: 'services.stop', layer: 'repo' },
   { path: 'services.ports', layer: 'repo' },
   { path: 'tracker.kind', layer: 'repo', idleOnly: true, restart: true },
-  { path: 'review.harness', layer: 'repo' },
   { path: 'review.threshold', layer: 'repo' },
   { path: 'review.finalPass', layer: 'repo' },
   { path: 'review.maxTokens', layer: 'repo' },

@@ -96,19 +96,6 @@ export const serveCommand = defineCommand({
           repoName: ws.name,
           repoKey: ws.key,
           nodes,
-          readiness: async (implement) => {
-            const checks = await workspaces.readiness(ws.key)
-            const bin = [implement.bin ?? implement.kind].flat()[0] ?? implement.kind
-            const executable = Bun.which(bin)
-            return [
-              ...checks.filter((check) => !check.name.startsWith('harness ')),
-              {
-                name: `harness ${bin}`,
-                ok: executable !== null,
-                detail: executable ?? `${bin} not on PATH`,
-              },
-            ]
-          },
           seats: nodes.seats,
           onTaskFinished: async ({ task }) => {
             if (task.state !== 'pr_open' || task.prUrl === null) return

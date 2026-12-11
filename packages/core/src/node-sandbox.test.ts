@@ -59,6 +59,7 @@ function config(stateDir: string): NodeConfig {
     controller: 'https://controller.example',
     tokenFile: join(stateDir, 'token'),
     slots: 2,
+    maxParked: 4,
     repos: { repo: join(stateDir, 'mirror') },
     workers: {},
     profiles: {},
@@ -98,6 +99,7 @@ function checkout(config: NodeConfig, n = 1): { cwd: string; lease: NodeLease } 
       workspaceId: `workspace-${n}`,
       leaseId: 'b'.repeat(43),
       expiresAt: 0,
+      epoch: 1,
     },
   }
 }
