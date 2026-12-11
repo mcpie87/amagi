@@ -1,27 +1,60 @@
 import { canChatTask, canReset, isTerminal, type TaskState } from '@amagi/core/events'
 import type { ProjectedQuestion } from '@amagi/core/view'
-import {
-  WORKFLOW_PLAN_QUESTION_PREFIX,
-  type WorkflowAgentStep,
-  type WorkflowIntervention,
-} from '@amagi/core/workflow'
+import { WORKFLOW_PLAN_QUESTION_PREFIX } from '@amagi/core/workflow-schema'
 import { Link } from '@tanstack/react-router'
-import { type FormEvent, useState } from 'react'
-import { apiBase } from '../api.ts'
+import { type FormEvent, type ReactNode, useState } from 'react'
 import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
-import { refreshPoll } from '../hub-client.ts'
 import { useDashboard, useRunner } from '../store.tsx'
 import { Icon } from '../ui.tsx'
-import { input, secondary } from './settings-ui.tsx'
+import { postJson, taskPath } from './task-post.ts'
 
-/** Preset reasons offered when marking a task done; '__other' falls back to free text. */
-const TASK_DONE_REASONS = [
-  'completed',
-  'already done elsewhere',
-  'duplicate / superseded',
-  'out of scope',
-  '__other',
-]
+type ConfirmConfig = Parameters<ReturnType<typeof useAlertDialog>['confirm']>[0]
+
+export function PostButton(props: {
+  label: string
+  busyLabel?: string
+  title?: string
+  className: string
+  wrapperClassName?: string
+  errorClassName?: string
+  confirm?: ConfirmConfig
+  run: () => Promise<{ okText?: string; error?: string }>
+  icon?: ReactNode
+}) {
+  const { label, busyLabel, title, className, confirm, run, icon } = props
+  const { wrapperClassName = 'ml-auto', errorClassName = 'mt-1 text-sm text-red-ink' } = props
+  const { confirm: ask } = useAlertDialog()
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
+  const act = async () => {
+    if (confirm !== undefined && !(await ask(confirm))) return
+    setBusy(true)
+    setResult(null)
+    const outcome = await run()
+    if (outcome.error !== undefined) setResult({ kind: 'error', text: outcome.error })
+    else if (outcome.okText !== undefined) setResult({ kind: 'ok', text: outcome.okText })
+    setBusy(false)
+  }
+  return (
+    <div className={wrapperClassName}>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void act()}
+        title={title}
+        className={className}
+      >
+        {icon}
+        {busy ? (busyLabel ?? label) : label}
+      </button>
+      {result !== null && (
+        <p className={result.kind === 'ok' ? 'mt-1 text-sm text-emerald-ink' : errorClassName}>
+          {result.text}
+        </p>
+      )}
+    </div>
+  )
+}
 
 export function isPlanApproval(question: ProjectedQuestion): boolean {
   return question.id.startsWith(WORKFLOW_PLAN_QUESTION_PREFIX)
@@ -48,27 +81,13 @@ export function AnswerBox({
     if (answer.trim() === '' || busy) return
     setBusy(true)
     setError(null)
-    try {
-      const res = await fetch(
-        `${apiBase}/api/repos/${repo}/tasks/${taskId}/questions/${question.id}/answer`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ answer, via: 'web' }),
-        },
-      )
-      if (!res.ok) setError((await res.json())?.error ?? `HTTP ${res.status}`)
-      else setSubmitted(true)
-    } catch {
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
-    void send(text)
+    const res = await postJson(taskPath(repo, taskId, `questions/${question.id}/answer`), {
+      answer,
+      via: 'web',
+    })
+    if (!res.ok) setError(res.error)
+    else setSubmitted(true)
+    setBusy(false)
   }
 
   if (submitted) {
@@ -93,7 +112,13 @@ export function AnswerBox({
         </div>
       )}
       {!planApproval && (
-        <form onSubmit={submit} className="mt-2 flex gap-2">
+        <form
+          onSubmit={(event: FormEvent) => {
+            event.preventDefault()
+            void send(text)
+          }}
+          className="mt-2 flex gap-2"
+        >
           <input
             value={text}
             onChange={(e) => setText(e.target.value)}
@@ -124,62 +149,163 @@ export function ReclaimButton({
   state: TaskState
 }) {
   const { resyncStream } = useDashboard()
-  const { confirm } = useAlertDialog()
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   // A retrying task is still owned by its runner. A queued task has no tracker claim to release.
   if (state === 'done' || state === 'abandoned' || state === 'retrying' || state === 'queued') {
     return null
   }
-
-  const reclaim = async () => {
-    if (
-      !(await confirm({
+  return (
+    <PostButton
+      label="Reclaim"
+      title="release the tracker claim so the task can be started manually"
+      className="rounded border border-red-edge bg-red-soft px-3 py-1 text-sm text-red-ink hover:bg-red-soft-hover disabled:opacity-50"
+      confirm={{
         title: `Reclaim ${taskId}?`,
         description: 'Any active run stops. You can start the task again manually.',
         action: 'Reclaim task',
-      }))
-    )
-      return
-    setBusy(true)
-    setResult(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/reclaim`, {
-        method: 'POST',
-      })
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null
-        setResult({ kind: 'error', text: body?.error ?? `HTTP ${res.status}` })
-        return
-      }
-      resyncStream(repo)
-      setResult({ kind: 'ok', text: 'Reclaimed. Start it manually when ready.' })
-    } catch {
-      setResult({ kind: 'error', text: 'could not reach the amagi server' })
-    } finally {
-      setBusy(false)
-    }
-  }
+      }}
+      run={async () => {
+        const res = await postJson(taskPath(repo, taskId, 'reclaim'))
+        if (!res.ok) return { error: res.error }
+        resyncStream(repo)
+        return { okText: 'Reclaimed. Start it manually when ready.' }
+      }}
+    />
+  )
+}
 
+/**
+ * Prepare a fresh attempt without launching it. The server drops the worktree,
+ * branch and session. The earlier attempt stays browsable from the switcher.
+ */
+export function ResetButton({
+  repo,
+  taskId,
+  state,
+  worktree,
+}: {
+  repo: string
+  taskId: string
+  state: TaskState
+  worktree: string | null
+}) {
+  const { resyncStream } = useDashboard()
+  if (!canReset(state, worktree !== null)) return null
   return (
-    <div className="ml-auto">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void reclaim()}
-        title="release the tracker claim so the task can be started manually"
-        className="rounded border border-red-edge bg-red-soft px-3 py-1 text-sm text-red-ink hover:bg-red-soft-hover disabled:opacity-50"
-      >
-        Reclaim
-      </button>
-      {result !== null && (
-        <p className={`mt-1 text-sm ${result.kind === 'ok' ? 'text-emerald-ink' : 'text-red-ink'}`}>
-          {result.text}
-        </p>
-      )}
+    <PostButton
+      label="Reset"
+      busyLabel="Resetting..."
+      icon={<Icon name="refresh" size={15} />}
+      title={
+        worktree === null
+          ? 'prepare a new attempt without starting it'
+          : 'delete the worktree, branch and agent session without starting a new run'
+      }
+      className="rounded border border-line-strong bg-raised px-3 py-1 text-sm text-fg hover:bg-raised-strong disabled:opacity-50"
+      wrapperClassName="reset-run"
+      errorClassName="reset-error"
+      confirm={{
+        title: `Reset ${taskId} for a new attempt?`,
+        description:
+          worktree === null
+            ? 'This will not start the task.'
+            : 'The worktree and branch are deleted. This will not start the task.',
+        action: 'Reset task',
+        destructive: true,
+      }}
+      run={async () => {
+        const res = await postJson(taskPath(repo, taskId, 'reset'))
+        if (!res.ok) return { error: res.error }
+        resyncStream(repo)
+        return {}
+      }}
+    />
+  )
+}
+
+/** Switch the task detail between the current attempt and earlier, reset ones. */
+export function AttemptSwitcher({
+  current,
+  viewing,
+  onSelect,
+}: {
+  current: number
+  viewing: number
+  onSelect: (attempt: number | null) => void
+}) {
+  if (current < 2) return null
+  return (
+    <div className="detail-tabs mt-3 flex gap-1 border-b border-line">
+      {Array.from({ length: current }, (_, i) => i + 1).map((n) => (
+        <button
+          key={n}
+          type="button"
+          onClick={() => onSelect(n === current ? null : n)}
+          className={`rounded-t px-3 py-1.5 text-sm ${
+            viewing === n
+              ? 'border-b-2 border-accent text-fg-strong'
+              : 'text-fg-muted hover:text-fg'
+          }`}
+        >
+          Attempt #{n}
+          {n === current ? ' (current)' : ''}
+        </button>
+      ))}
     </div>
   )
 }
+
+/** Opens the chat page on a conversation with an agent that carries the task end to end. */
+export function FullTriageButton({
+  repo,
+  taskId,
+  state,
+}: {
+  repo: string
+  taskId: string
+  state: TaskState | null
+}) {
+  if (!canChatTask(state)) return null
+  return (
+    <Link
+      to="/chat"
+      search={{ repo, triage: taskId }}
+      className="rounded border border-sky-edge bg-sky-soft px-3 py-1 text-sm text-sky-ink hover:opacity-85"
+    >
+      Perform Full Triage
+    </Link>
+  )
+}
+
+export function StopButton({
+  taskId,
+  workflowActive,
+}: {
+  taskId: string
+  workflowActive: boolean
+}) {
+  const { status, stop } = useRunner()
+  if (!workflowActive && !status?.running.includes(taskId)) return null
+  return (
+    <PostButton
+      label="Stop"
+      className="stop-button"
+      errorClassName="run-button-error"
+      run={async () => {
+        const res = await stop(taskId)
+        return res.ok ? {} : { error: res.error ?? 'stop failed' }
+      }}
+    />
+  )
+}
+
+/** Preset reasons offered when marking a task done; '__other' falls back to free text. */
+const TASK_DONE_REASONS = [
+  'completed',
+  'already done elsewhere',
+  'duplicate / superseded',
+  'out of scope',
+  '__other',
+]
 
 /** A task the operator can still retire: in flight, parked, or stopped. */
 function closable(state: TaskState): boolean {
@@ -209,27 +335,14 @@ function CloseButton({
   const close = async (finalReason: string) => {
     setBusy(true)
     setError(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/close`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ reason: finalReason, to: target }),
-      })
-      // The state change lands in the store server-side; if the event stream
-      // is stale the completed task keeps its old state until a page refresh,
-      // so force a resync instead of waiting for the operator to reload.
-      resyncStream(repo)
-      if (!res.ok) setError((await res.json())?.error ?? `HTTP ${res.status}`)
-      else setOpen(false)
-    } catch {
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const onMarkDone = () => {
-    setOpen(true)
+    const res = await postJson(taskPath(repo, taskId, 'close'), { reason: finalReason, to: target })
+    // The state change lands in the store server-side; if the event stream
+    // is stale the completed task keeps its old state until a page refresh,
+    // so force a resync instead of waiting for the operator to reload.
+    if (res.status !== 0) resyncStream(repo)
+    if (!res.ok) setError(res.error)
+    else setOpen(false)
+    setBusy(false)
   }
 
   const submit = () => {
@@ -249,7 +362,7 @@ function CloseButton({
         disabled={busy}
         onClick={async () => {
           if (target === 'done') {
-            onMarkDone()
+            setOpen(true)
             return
           }
           const reason = await prompt({
@@ -370,545 +483,5 @@ export function CloseButtons({
       {canMarkDone && <CloseButton repo={repo} taskId={taskId} state={state} target="done" />}
       <CloseButton repo={repo} taskId={taskId} state={state} target="abandoned" />
     </div>
-  )
-}
-
-/**
- * The error-task retry path for a task parked at needs_human: file the recorded
- * error as its own tracker task, block this task on it, and release the claim
- * so it reruns once the error task is resolved. Unlike Reclaim this does
- * not resume the same work blindly; it hands the root cause to a human first.
- */
-export function FileAsErrorButton({
-  repo,
-  taskId,
-  state,
-  statusReason,
-}: {
-  repo: string
-  taskId: string
-  state: TaskState
-  statusReason: string | null
-}) {
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
-  if (state !== 'needs_human' || statusReason === null) return null
-
-  const file = async () => {
-    setBusy(true)
-    setResult(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/filed-as-error`, {
-        method: 'POST',
-      })
-      const body = (await res.json().catch(() => null)) as {
-        error?: string
-        errorTask?: { id: string }
-      } | null
-      if (!res.ok) {
-        setResult({ kind: 'error', text: body?.error ?? `HTTP ${res.status}` })
-        return
-      }
-      setResult({
-        kind: 'ok',
-        text: `filed as ${body?.errorTask?.id ?? 'error task'}; reruns once that task is resolved`,
-      })
-    } catch {
-      setResult({ kind: 'error', text: 'could not reach the amagi server' })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="ml-auto">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void file()}
-        title="files this task's error as its own task, blocks this task on it, and reruns it once the error task is resolved"
-        className="rounded border border-amber-edge bg-amber-soft px-3 py-1 text-sm text-amber-ink hover:bg-amber-soft-hover disabled:opacity-50"
-      >
-        File as error task
-      </button>
-      {result !== null && (
-        <p className={`mt-1 text-sm ${result.kind === 'ok' ? 'text-emerald-ink' : 'text-red-ink'}`}>
-          {result.text}
-        </p>
-      )}
-    </div>
-  )
-}
-
-/**
- * Prepare a fresh attempt without launching it. The server drops the worktree,
- * branch and session. The earlier attempt stays browsable from the switcher.
- */
-export function ResetButton({
-  repo,
-  taskId,
-  state,
-  worktree,
-}: {
-  repo: string
-  taskId: string
-  state: TaskState
-  worktree: string | null
-}) {
-  const { resyncStream } = useDashboard()
-  const { confirm } = useAlertDialog()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  if (!canReset(state, worktree !== null)) return null
-
-  const reset = async () => {
-    if (
-      !(await confirm({
-        title: `Reset ${taskId} for a new attempt?`,
-        description:
-          worktree === null
-            ? 'This will not start the task.'
-            : 'The worktree and branch are deleted. This will not start the task.',
-        action: 'Reset task',
-        destructive: true,
-      }))
-    )
-      return
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/reset`, {
-        method: 'POST',
-      })
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null
-        setError(body?.error ?? `HTTP ${res.status}`)
-        return
-      }
-      resyncStream(repo)
-    } catch {
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="reset-run">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void reset()}
-        title={
-          worktree === null
-            ? 'prepare a new attempt without starting it'
-            : 'delete the worktree, branch and agent session without starting a new run'
-        }
-        className="rounded border border-line-strong bg-raised px-3 py-1 text-sm text-fg hover:bg-raised-strong disabled:opacity-50"
-      >
-        <Icon name="refresh" size={15} />
-        {busy ? 'Resetting...' : 'Reset'}
-      </button>
-      {error !== null && (
-        <p className="reset-error" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
-  )
-}
-
-/** Switch the task detail between the current attempt and earlier, reset ones. */
-export function AttemptSwitcher({
-  current,
-  viewing,
-  onSelect,
-}: {
-  current: number
-  viewing: number
-  onSelect: (attempt: number | null) => void
-}) {
-  if (current < 2) return null
-  return (
-    <div className="detail-tabs mt-3 flex gap-1 border-b border-line">
-      {Array.from({ length: current }, (_, i) => i + 1).map((n) => (
-        <button
-          key={n}
-          type="button"
-          onClick={() => onSelect(n === current ? null : n)}
-          className={`rounded-t px-3 py-1.5 text-sm ${
-            viewing === n
-              ? 'border-b-2 border-accent text-fg-strong'
-              : 'text-fg-muted hover:text-fg'
-          }`}
-        >
-          Attempt #{n}
-          {n === current ? ' (current)' : ''}
-        </button>
-      ))}
-    </div>
-  )
-}
-
-/**
- * Skip a deferred automatic retry's backoff and run it now, only meaningful
- * while the task sits in retrying (the runner owns it and is sleeping).
- */
-export function RetryNowButton({
-  repo,
-  taskId,
-  state,
-}: {
-  repo: string
-  taskId: string
-  state: TaskState
-}) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  if (state !== 'retrying') return null
-
-  const retryNow = async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/retry`, {
-        method: 'POST',
-      })
-      if (!res.ok) setError((await res.json())?.error ?? `HTTP ${res.status}`)
-    } catch {
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="ml-auto">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void retryNow()}
-        className="rounded border border-orange-edge bg-orange-soft px-3 py-1 text-sm text-orange-ink hover:bg-orange-soft-hover disabled:opacity-50"
-      >
-        Retry now
-      </button>
-      {error !== null && <p className="mt-1 text-sm text-red-ink">{error}</p>}
-    </div>
-  )
-}
-
-/** Re-runs the pr reconcile for one parked PR instead of waiting for the sweep. */
-export function RecheckPrButton({
-  repo,
-  taskId,
-  state,
-}: {
-  repo: string
-  taskId: string
-  state: TaskState
-}) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  if (state !== 'pr_open' && state !== 'pr_flagged') return null
-
-  const recheck = async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/recheck`, {
-        method: 'POST',
-      })
-      if (!res.ok) setError((await res.json())?.error ?? `HTTP ${res.status}`)
-    } catch {
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="ml-auto">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void recheck()}
-        className="rounded border border-line-strong bg-surface px-3 py-1 text-sm hover:bg-raised disabled:opacity-50"
-      >
-        {busy ? 'Checking…' : 'Check PR status now'}
-      </button>
-      {error !== null && <p className="mt-1 text-sm text-red-ink">{error}</p>}
-    </div>
-  )
-}
-
-/**
- * Has an agent rewrite an open PR's commit message, title and description over
- * the same code; the branch is squashed and force-pushed. Progress streams into
- * the task log.
- */
-export function RedoPrButton({
-  repo,
-  taskId,
-  state,
-}: {
-  repo: string
-  taskId: string
-  state: TaskState
-}) {
-  const { confirm } = useAlertDialog()
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
-  if (state !== 'pr_open') return null
-
-  const redo = async () => {
-    if (
-      !(await confirm({
-        title: `Redo the PR for ${taskId}?`,
-        description:
-          'An agent rewrites the commit message, title and description. The branch is squashed into one commit and force-pushed. The code stays as it is.',
-        action: 'Redo PR',
-        destructive: true,
-      }))
-    )
-      return
-    setBusy(true)
-    setResult(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/tasks/${taskId}/redo-pr`, {
-        method: 'POST',
-      })
-      if (!res.ok) {
-        setResult({ kind: 'error', text: (await res.json())?.error ?? `HTTP ${res.status}` })
-      } else {
-        setResult({ kind: 'ok', text: 'started: follow it in the task log' })
-      }
-    } catch {
-      setResult({ kind: 'error', text: 'could not reach the amagi server' })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void redo()}
-        className="rounded border border-line-strong bg-surface px-3 py-1 text-sm hover:bg-raised disabled:opacity-50"
-      >
-        {busy ? 'Starting…' : 'Redo PR'}
-      </button>
-      {result !== null && (
-        <p className={`mt-1 text-sm ${result.kind === 'ok' ? 'text-emerald-ink' : 'text-red-ink'}`}>
-          {result.text}
-        </p>
-      )}
-    </div>
-  )
-}
-
-/** Opens the chat page on a conversation with an agent that carries the task end to end. */
-export function FullTriageButton({
-  repo,
-  taskId,
-  state,
-}: {
-  repo: string
-  taskId: string
-  state: TaskState | null
-}) {
-  if (!canChatTask(state)) return null
-  return (
-    <Link
-      to="/chat"
-      search={{ repo, triage: taskId }}
-      className="rounded border border-sky-edge bg-sky-soft px-3 py-1 text-sm text-sky-ink hover:opacity-85"
-    >
-      Perform Full Triage
-    </Link>
-  )
-}
-
-export function StopButton({
-  taskId,
-  workflowActive,
-}: {
-  taskId: string
-  workflowActive: boolean
-}) {
-  const { status, stop } = useRunner()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  if (!workflowActive && !status?.running.includes(taskId)) return null
-
-  const doStop = async () => {
-    setBusy(true)
-    setError(null)
-    const res = await stop(taskId)
-    setBusy(false)
-    if (!res.ok) setError(res.error ?? 'stop failed')
-  }
-
-  return (
-    <div className="ml-auto">
-      <button type="button" className="stop-button" disabled={busy} onClick={() => void doStop()}>
-        Stop
-      </button>
-      {error !== null && <p className="run-button-error">{error}</p>}
-    </div>
-  )
-}
-
-async function postWorkflowIntervention(
-  repo: string,
-  taskId: string,
-  request: WorkflowIntervention,
-) {
-  const repoUrl = `${apiBase}/api/repos/${encodeURIComponent(repo)}`
-  try {
-    const response = await fetch(`${repoUrl}/runs/${encodeURIComponent(taskId)}/intervention`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(request),
-    })
-    if (response.ok) return null
-    const body = (await response.json().catch(() => null)) as { error?: string } | null
-    return { error: body?.error ?? `HTTP ${response.status}`, status: response.status }
-  } catch {
-    return { error: 'Could not reach the Amagi server.', status: 0 }
-  } finally {
-    refreshPoll(`${repoUrl}/runner`)
-  }
-}
-
-type DiscussionRequest = Extract<WorkflowIntervention, { message: string }>
-type DiscussionSubmission = {
-  stepId: string
-  action: DiscussionRequest['action']
-  locked: boolean
-  error: string | null
-}
-
-export type DiscussionIntervention = {
-  submitted: DiscussionSubmission | undefined
-  submit: (request: DiscussionRequest) => Promise<void>
-}
-
-export function useDiscussionIntervention(repo: string, taskId: string): DiscussionIntervention {
-  const [submitted, setSubmitted] = useState<DiscussionSubmission>()
-  const submit = async ({ stepId, action, message }: DiscussionRequest) => {
-    if (submitted?.stepId === stepId && submitted.locked) return
-    setSubmitted({ stepId, action, locked: true, error: null })
-    const result = await postWorkflowIntervention(repo, taskId, { stepId, action, message })
-    if (result !== null) {
-      setSubmitted((current) =>
-        current?.stepId === stepId
-          ? {
-              stepId,
-              action,
-              locked: result.status === 404 || result.status === 409,
-              error: result.error,
-            }
-          : current,
-      )
-    }
-  }
-  return { submitted, submit }
-}
-
-export function WorkflowStepControls({
-  repo,
-  taskId,
-  step,
-}: {
-  repo: string
-  taskId: string
-  step: Exclude<WorkflowAgentStep, { stepSeq: number }> | undefined
-}) {
-  const [guidance, setGuidance] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [requested, setRequested] = useState<Pick<WorkflowIntervention, 'action' | 'stepId'>>()
-  const [error, setError] = useState<string | null>(null)
-  const intervene = async (request: Exclude<WorkflowIntervention, DiscussionRequest>) => {
-    setBusy(true)
-    setError(null)
-    const result = await postWorkflowIntervention(repo, taskId, request)
-    if (result === null) {
-      setRequested({ action: request.action, stepId: request.stepId })
-      if (request.action === 'resume') setGuidance('')
-    } else {
-      setError(result.error)
-    }
-    setBusy(false)
-  }
-
-  if (step === undefined && error === null) return null
-  const pending = requested?.stepId === step?.id ? requested?.action : undefined
-  return (
-    <section
-      aria-label="Workflow agent step"
-      className="mt-4 space-y-2 rounded-lg border border-line bg-surface px-4 py-3"
-    >
-      {step !== undefined && (
-        <>
-          <h2 className="font-medium text-fg-strong">Current agent step: {step.phase}</h2>
-          {step.state === 'paused' ? (
-            pending === 'resume' ? (
-              <p role="status" className="text-sm text-fg-muted">
-                Resuming this step…
-              </p>
-            ) : (
-              <form
-                className="space-y-2"
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  const text = guidance.trim()
-                  if (text !== '') {
-                    void intervene({ action: 'resume', stepId: step.id, guidance: text })
-                  }
-                }}
-              >
-                <p role="status" className="text-sm text-fg-muted">
-                  Paused. The agent has stopped and the worktree is preserved.
-                </p>
-                <label className="block text-sm">
-                  Guidance for this step
-                  <textarea
-                    className={input}
-                    rows={3}
-                    maxLength={8000}
-                    required
-                    value={guidance}
-                    onChange={(event) => setGuidance(event.target.value)}
-                  />
-                </label>
-                <button className={secondary} type="submit" disabled={busy || !guidance.trim()}>
-                  Resume step
-                </button>
-              </form>
-            )
-          ) : step.state === 'pausing' || pending === 'pause' ? (
-            <p role="status" className="text-sm text-fg-muted">
-              Stopping the agent before pausing…
-            </p>
-          ) : (
-            <button
-              className={secondary}
-              type="button"
-              disabled={busy}
-              onClick={() => void intervene({ action: 'pause', stepId: step.id })}
-            >
-              Pause step
-            </button>
-          )}
-        </>
-      )}
-      {error !== null && (
-        <p role="alert" className="text-sm text-red-ink">
-          {error}
-        </p>
-      )}
-    </section>
   )
 }

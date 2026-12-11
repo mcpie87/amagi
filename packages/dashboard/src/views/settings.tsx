@@ -1,326 +1,25 @@
 import { useNavigate, useSearch } from '@tanstack/react-router'
-import { type ChangeEvent, useEffect, useState } from 'react'
-import { apiBase } from '../api.ts'
+import type { ReactNode } from 'react'
+import { useEffect, useState } from 'react'
 import { useAlertDialog } from '../components/ui/alert-dialog.tsx'
-import { setDateFormatPref, useDateFormatPref } from '../date-format.ts'
-import { DEFAULT_DATE_FORMAT, fmtDateTime } from '../format.ts'
 import { settingsRoute } from '../routes.tsx'
 import { useDashboard } from '../store.tsx'
-import {
-  addTheme,
-  createCustomTheme,
-  deleteSelectedTheme,
-  getSelectedThemeForExport,
-  renameSelectedTheme,
-  setSelectedTheme,
-  setThemePref,
-  type ThemePref,
-  updateThemeColor,
-  useAppearance,
-} from '../theme.ts'
-import {
-  exportBase24Theme,
-  exportDtcgTheme,
-  parseThemeImport,
-  THEME_COLOR_ROLES,
-} from '../theme-colors.ts'
 import { ConfigSettings } from './config-settings.tsx'
-import {
-  AddRepository,
-  ForgeCredentials,
-  RepositorySettingsCard,
-  useForgeCredentials,
-} from './repository-settings.tsx'
+import { AddRepository, RepositorySettingsCard } from './repository-settings.tsx'
 import { ProcessCapSettings } from './seats-settings.tsx'
-import { send } from './settings-ui.tsx'
+import { Appearance } from './settings-appearance.tsx'
+import { ForgeCredentials, useForgeCredentials } from './settings-tokens.tsx'
+import { ErrorText, fetchJson, SectionCard, send, sendJson } from './settings-ui.tsx'
 
-const THEME_OPTIONS: { value: ThemePref; label: string }[] = [
-  { value: 'system', label: 'System' },
-  { value: 'light', label: 'Light' },
-  { value: 'dark', label: 'Dark' },
-]
-
-function Appearance() {
-  const appearance = useAppearance()
-  const dateFormat = useDateFormatPref()
-  const [url, setUrl] = useState('')
-  const [importBusy, setImportBusy] = useState(false)
-  const [importResult, setImportResult] = useState<string | null>(null)
-  const selectedTheme = appearance.themes.find(({ id }) => id === appearance.selectedThemeId)
-  const [themeName, setThemeName] = useState(() => selectedTheme?.name ?? '')
-  const colors = appearance.colors
-
-  const importText = (text: string, source?: string) => {
-    const theme = parseThemeImport(text, 'imported', source)
-    addTheme(theme)
-    setThemeName(theme.name)
-    setImportResult(`Imported ${theme.name}`)
-  }
-
-  const importFromUrl = async () => {
-    setImportBusy(true)
-    setImportResult(null)
-    try {
-      let parsedUrl = new URL(url.trim())
-      const githubFile = parsedUrl.href.match(
-        /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/,
-      )
-      if (githubFile) {
-        parsedUrl = new URL(
-          `https://raw.githubusercontent.com/${githubFile[1]}/${githubFile[2]}/${githubFile[3]}/${githubFile[4]}`,
-        )
-      }
-      if (parsedUrl.protocol !== 'https:') throw new Error('Use an HTTPS raw file URL')
-      const response = await fetch(parsedUrl, {
-        mode: 'cors',
-        credentials: 'omit',
-        signal: AbortSignal.timeout(10_000),
-      })
-      if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`)
-      if (Number(response.headers.get('content-length')) > 512_000) {
-        throw new Error('Theme file is larger than 512 KB')
-      }
-      const text = await response.text()
-      importText(text, parsedUrl.href)
-    } catch (error) {
-      setImportResult(error instanceof Error ? error.message : String(error))
-    } finally {
-      setImportBusy(false)
-    }
-  }
-
-  const importFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.currentTarget.files?.[0]
-    event.currentTarget.value = ''
-    if (!file) return
-    setImportResult(null)
-    try {
-      importText(await file.text(), file.name)
-    } catch (error) {
-      setImportResult(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  const downloadTheme = (format: 'dtcg' | 'base24') => {
-    const theme = getSelectedThemeForExport()
-    const baseName = theme.name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-    const content =
-      format === 'dtcg' ? exportDtcgTheme(theme) : exportBase24Theme(theme, appearance.mode)
-    const extension = format === 'dtcg' ? 'tokens.json' : `${appearance.mode}.yaml`
-    const type = format === 'dtcg' ? 'application/json' : 'text/yaml'
-    const objectUrl = URL.createObjectURL(new Blob([content], { type }))
-    const link = document.createElement('a')
-    link.href = objectUrl
-    link.download = `${baseName || 'amagi-theme'}.${extension}`
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
-  }
-
+function Panel({ id, active, children }: { id: string; active: boolean; children: ReactNode }) {
   return (
-    <div className="mt-6 space-y-4">
-      <div className="rounded-lg border border-line bg-surface p-4">
-        <h2 className="mb-1 text-sm text-fg-muted">Color mode</h2>
-        <p className="mb-3 text-sm text-fg-faint">
-          {appearance.modePref === 'system'
-            ? `Following your OS appearance, currently ${appearance.mode}.`
-            : `Using ${appearance.mode} mode.`}
-        </p>
-        <div className="inline-flex gap-1 rounded border border-line-strong p-1">
-          {THEME_OPTIONS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              aria-pressed={appearance.modePref === option.value}
-              onClick={() => setThemePref(option.value)}
-              className={`rounded px-3 py-1 text-sm ${
-                appearance.modePref === option.value
-                  ? 'bg-raised text-fg-strong'
-                  : 'text-fg-muted hover:bg-raised hover:text-fg'
-              }`}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-lg border border-line bg-surface p-4">
-        <h2 className="mb-1 text-sm text-fg-muted">Color theme</h2>
-        <p className="mb-3 text-sm text-fg-faint">
-          Theme choices and custom colors are stored in this browser.
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Color theme"
-            value={appearance.selectedThemeId}
-            onChange={(event) => {
-              const id = event.currentTarget.value
-              setThemeName(appearance.themes.find((theme) => theme.id === id)?.name ?? '')
-              setSelectedTheme(id)
-            }}
-            className="min-w-52 rounded border border-line-strong bg-app px-3 py-2 text-sm text-fg"
-          >
-            <option value="default">Default: Gruvbox dark / Solarized light</option>
-            <option value="neutral">Neutral dark / Solarized light</option>
-            {appearance.themes.map((theme) => (
-              <option key={theme.id} value={theme.id}>
-                {theme.name}
-              </option>
-            ))}
-          </select>
-          {appearance.selectedThemeId === 'default' || appearance.selectedThemeId === 'neutral' ? (
-            <button
-              type="button"
-              onClick={() => {
-                createCustomTheme()
-                setThemeName('Custom theme')
-              }}
-              className="rounded border border-line-strong bg-surface px-3 py-2 text-sm text-fg hover:bg-raised"
-            >
-              Customize theme
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={deleteSelectedTheme}
-              className="rounded border border-line-strong bg-surface px-3 py-2 text-sm text-red-ink hover:bg-raised"
-            >
-              Delete theme
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => downloadTheme('dtcg')}
-            className="rounded border border-line-strong bg-surface px-3 py-2 text-sm text-fg hover:bg-raised"
-          >
-            Export DTCG JSON
-          </button>
-          <button
-            type="button"
-            onClick={() => downloadTheme('base24')}
-            className="rounded border border-line-strong bg-surface px-3 py-2 text-sm text-fg hover:bg-raised"
-          >
-            Export Base24 YAML
-          </button>
-        </div>
-
-        {selectedTheme !== undefined && colors !== null && (
-          <div className="mt-4 border-t border-line pt-4">
-            <label htmlFor="theme-name" className="mb-1 block text-sm text-fg-muted">
-              Theme name
-            </label>
-            <input
-              id="theme-name"
-              type="text"
-              value={themeName}
-              onChange={(event) => {
-                const nextName = event.currentTarget.value
-                setThemeName(nextName)
-                if (nextName.trim() !== '') renameSelectedTheme(nextName)
-              }}
-              className="mb-4 w-full rounded border border-line-strong bg-app px-3 py-2 text-sm text-fg"
-            />
-            {[...new Set(THEME_COLOR_ROLES.map(({ group }) => group))].map((group) => (
-              <fieldset key={group} className="mb-4">
-                <legend className="mb-2 text-sm text-fg-muted">{group}</legend>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {THEME_COLOR_ROLES.filter((role) => role.group === group).map(
-                    ({ key, label }) => (
-                      <label
-                        key={key}
-                        className="flex items-center justify-between gap-3 text-sm text-fg"
-                      >
-                        <span>{label}</span>
-                        <input
-                          aria-label={label}
-                          type="color"
-                          value={colors[key]}
-                          onChange={(event) =>
-                            updateThemeColor(appearance.mode, key, event.currentTarget.value)
-                          }
-                          className="h-8 w-12 cursor-pointer rounded border border-line-strong bg-app p-1"
-                        />
-                      </label>
-                    ),
-                  )}
-                </div>
-              </fieldset>
-            ))}
-            <p className="text-xs text-fg-faint">
-              Editing the {appearance.mode} variant. Light and dark colors are saved separately.
-            </p>
-          </div>
-        )}
-      </div>
-
-      <div className="rounded-lg border border-line bg-surface p-4">
-        <h2 className="mb-1 text-sm text-fg-muted">Import a theme</h2>
-        <p className="mb-3 text-sm text-fg-faint">
-          Import Base16 or Base24 YAML from a raw repository URL, or Amagi DTCG JSON. GitHub file
-          links are converted to raw URLs. Single-variant imports use Amagi defaults for the other
-          mode.
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <input
-            aria-label="Raw theme URL"
-            type="url"
-            value={url}
-            onChange={(event) => setUrl(event.currentTarget.value)}
-            placeholder="https://raw.githubusercontent.com/.../theme.yaml"
-            className="min-w-64 flex-1 rounded border border-line-strong bg-app px-3 py-2 font-mono text-sm text-fg"
-          />
-          <button
-            type="button"
-            disabled={importBusy || url.trim() === ''}
-            onClick={() => void importFromUrl()}
-            className="rounded border border-line-strong bg-surface px-3 py-2 text-sm text-fg hover:bg-raised disabled:opacity-50"
-          >
-            {importBusy ? 'Importing…' : 'Import URL'}
-          </button>
-          <label className="cursor-pointer rounded border border-line-strong bg-surface px-3 py-2 text-sm text-fg hover:bg-raised">
-            Import file
-            <input
-              type="file"
-              accept=".json,.yaml,.yml,application/json,text/yaml,text/x-yaml"
-              onChange={(event) => void importFile(event)}
-              className="sr-only"
-            />
-          </label>
-        </div>
-        <p className="mt-2 text-xs text-fg-faint">
-          Example:{' '}
-          <code>
-            curl -fsSL
-            https://raw.githubusercontent.com/tinted-theming/schemes/spec-0.11/base16/ayu-mirage.yaml
-            -o ayu-mirage.yaml
-          </code>
-        </p>
-        {importResult !== null && (
-          <p role="status" className="mt-2 text-sm text-fg-muted">
-            {importResult}
-          </p>
-        )}
-      </div>
-
-      <div className="rounded-lg border border-line bg-surface p-4">
-        <label htmlFor="date-format" className="mb-1 block text-sm text-fg-muted">
-          Date format
-        </label>
-        <input
-          id="date-format"
-          type="text"
-          value={dateFormat}
-          onChange={(event) => setDateFormatPref(event.currentTarget.value)}
-          placeholder={DEFAULT_DATE_FORMAT}
-          className="w-full rounded border border-line-strong bg-app px-3 py-2 font-mono text-sm text-fg"
-        />
-        <p className="mt-1 text-xs text-fg-faint">
-          Tokens: YYYY, MM, DD, hh, mm, ss. Example: {fmtDateTime(Date.now(), dateFormat)}.
-        </p>
-      </div>
+    <div
+      id={`settings-panel-${id}`}
+      role="tabpanel"
+      aria-labelledby={`settings-tab-${id}`}
+      hidden={!active}
+    >
+      {children}
     </div>
   )
 }
@@ -371,19 +70,12 @@ export function SettingsView() {
     setNtfySaved(false)
     setDesktopResult(null)
     setNtfyTestResult(null)
-    fetch(`${apiBase}/api/repos/${selected}/settings?version=${settingsVersion}`)
-      .then(async (res) => {
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as { error?: string } | null
-          throw new Error(body?.error ?? `HTTP ${res.status}`)
-        }
-        return res.json() as Promise<{
-          staleMaxParallel: boolean
-          ntfyTopic: string | null
-          ntfyServer: string
-          desktopFailureAlerts: boolean
-        }>
-      })
+    fetchJson<{
+      staleMaxParallel: boolean
+      ntfyTopic: string | null
+      ntfyServer: string
+      desktopFailureAlerts: boolean
+    }>(`/api/repos/${selected}/settings?version=${settingsVersion}`)
       .then((body) => {
         if (!active) return
         setLoaded(true)
@@ -410,16 +102,11 @@ export function SettingsView() {
     setNtfyError(null)
     setNtfySaved(false)
     try {
-      const res = await fetch(`${apiBase}/api/repos/${selected}/settings`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ntfyTopic: ntfyTopic.trim(), ntfyServer: ntfyServer.trim() }),
-      })
-      if (!res.ok) {
-        const body = (await res.json()) as { error?: string }
-        throw new Error(body.error ?? `HTTP ${res.status}`)
-      }
-      const body = (await res.json()) as { ntfyTopic: string | null; ntfyServer: string }
+      const body = await sendJson<{ ntfyTopic: string | null; ntfyServer: string }>(
+        'PATCH',
+        `/api/repos/${selected}/settings`,
+        { ntfyTopic: ntfyTopic.trim(), ntfyServer: ntfyServer.trim() },
+      )
       setNtfyTopic(body.ntfyTopic ?? '')
       setNtfyServer(body.ntfyServer)
       setSavedNtfyTopic(body.ntfyTopic ?? '')
@@ -437,15 +124,7 @@ export function SettingsView() {
     setDesktopBusy(true)
     setDesktopResult(null)
     try {
-      const res = await fetch(`${apiBase}/api/repos/${selected}/settings`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ desktopFailureAlerts: enabled }),
-      })
-      if (!res.ok) {
-        const body = (await res.json()) as { error?: string }
-        throw new Error(body.error ?? `HTTP ${res.status}`)
-      }
+      await sendJson('PATCH', `/api/repos/${selected}/settings`, { desktopFailureAlerts: enabled })
       setDesktopFailureAlerts(enabled)
       setDesktopResult('Saved')
     } catch (err) {
@@ -463,13 +142,7 @@ export function SettingsView() {
     setBusy(true)
     setResult(null)
     try {
-      const res = await fetch(`${apiBase}/api/repos/${selected}/settings/test-${channel}`, {
-        method: 'POST',
-      })
-      if (!res.ok) {
-        const body = (await res.json()) as { error?: string }
-        throw new Error(body.error ?? `HTTP ${res.status}`)
-      }
+      await fetchJson(`/api/repos/${selected}/settings/test-${channel}`, { method: 'POST' })
       setResult('Test notification sent')
     } catch (err) {
       setResult(err instanceof Error ? err.message : String(err))
@@ -514,33 +187,18 @@ export function SettingsView() {
           </button>
         ))}
       </div>
-      <div
-        id="settings-panel-configuration"
-        role="tabpanel"
-        aria-labelledby="settings-tab-configuration"
-        hidden={activeTab !== 'configuration'}
-      >
+      <Panel id="configuration" active={activeTab === 'configuration'}>
         {activeTab === 'configuration' && (
           <>
             <ProcessCapSettings />
             <ConfigSettings scope="global" />
           </>
         )}
-      </div>
-      <div
-        id="settings-panel-appearance"
-        role="tabpanel"
-        aria-labelledby="settings-tab-appearance"
-        hidden={activeTab !== 'appearance'}
-      >
+      </Panel>
+      <Panel id="appearance" active={activeTab === 'appearance'}>
         <Appearance />
-      </div>
-      <div
-        id="settings-panel-repositories"
-        role="tabpanel"
-        aria-labelledby="settings-tab-repositories"
-        hidden={activeTab !== 'repositories'}
-      >
+      </Panel>
+      <Panel id="repositories" active={activeTab === 'repositories'}>
         <AddRepository
           open={add === true || repos?.length === 0}
           onAdded={(key) => {
@@ -606,11 +264,7 @@ export function SettingsView() {
             >
               {removeBusy ? 'Removing…' : 'Remove repository'}
             </button>
-            {removeError !== null && (
-              <p role="alert" className="mt-2 text-sm text-red-ink">
-                {removeError}
-              </p>
-            )}
+            <ErrorText error={removeError} />
           </div>
         )}
         {repo !== undefined && (
@@ -631,12 +285,11 @@ export function SettingsView() {
                 </p>
               )}
               {selected !== null && loaded && (
-                <div className="mt-6 rounded-lg border border-line bg-surface p-4">
-                  <h2 className="mb-1 text-sm text-fg-muted">Desktop notifications</h2>
-                  <p className="mb-3 text-sm text-fg-faint">
-                    Desktop delivery stays enabled. Choose whether delivery failures appear in the
-                    dashboard.
-                  </p>
+                <SectionCard
+                  title="Desktop notifications"
+                  description="Desktop delivery stays enabled. Choose whether delivery failures appear in the dashboard."
+                  className="mt-6"
+                >
                   <label className="flex items-center gap-2 text-sm text-fg">
                     <input
                       type="checkbox"
@@ -663,15 +316,14 @@ export function SettingsView() {
                       </span>
                     )}
                   </div>
-                </div>
+                </SectionCard>
               )}
               {selected !== null && loaded && (
-                <div className="mt-6 rounded-lg border border-line bg-surface p-4">
-                  <h2 className="mb-1 text-sm text-fg-muted">ntfy notifications</h2>
-                  <p className="mb-3 text-sm text-fg-faint">
-                    Configure ntfy for {selected}. Leave the topic empty to disable ntfy
-                    notifications.
-                  </p>
+                <SectionCard
+                  title="ntfy notifications"
+                  description={`Configure ntfy for ${selected}. Leave the topic empty to disable ntfy notifications.`}
+                  className="mt-6"
+                >
                   <label htmlFor="ntfy-topic" className="mb-1 block text-sm text-fg-muted">
                     Topic
                   </label>
@@ -727,12 +379,8 @@ export function SettingsView() {
                       {ntfyTestResult}
                     </p>
                   )}
-                  {ntfyError !== null && (
-                    <p role="alert" className="mt-2 text-sm text-red-ink">
-                      {ntfyError}
-                    </p>
-                  )}
-                </div>
+                  <ErrorText error={ntfyError} />
+                </SectionCard>
               )}
               {selected === null ? (
                 <p className="mt-6 text-fg-faint">no repository selected</p>
@@ -747,18 +395,13 @@ export function SettingsView() {
             </RepositorySettingsCard>
           </div>
         )}
-      </div>
-      <div
-        id="settings-panel-credentials"
-        role="tabpanel"
-        aria-labelledby="settings-tab-credentials"
-        hidden={activeTab !== 'credentials'}
-      >
+      </Panel>
+      <Panel id="credentials" active={activeTab === 'credentials'}>
         <ForgeCredentials
           credentials={forgeCredentials.credentials}
           onChanged={forgeCredentials.reload}
         />
-      </div>
+      </Panel>
     </section>
   )
 }

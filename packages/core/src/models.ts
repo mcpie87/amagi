@@ -66,22 +66,17 @@ const HEADERS = new Set([
  * are ignored.
  */
 export function parseModelLines(output: string): string[] {
-  const seen = new Set<string>()
-  const models: string[] = []
-  for (const raw of output.split(/\r?\n/)) {
-    const line = raw.trim()
-    if (line === '' || /^-{2,}$/.test(line)) continue
-    for (const token of line.split(/\s+/)) {
-      if (!MODEL_RE.test(token)) continue
-      if (HEADERS.has(token.toLowerCase())) break
-      if (!seen.has(token)) {
-        seen.add(token)
-        models.push(token)
+  return uniqueStrings(
+    output.split(/\r?\n/).flatMap((raw) => {
+      const line = raw.trim()
+      if (line === '' || /^-{2,}$/.test(line)) return []
+      for (const token of line.split(/\s+/)) {
+        if (!MODEL_RE.test(token)) continue
+        return HEADERS.has(token.toLowerCase()) ? [] : [token]
       }
-      break
-    }
-  }
-  return models
+      return []
+    }),
+  )
 }
 
 /**
@@ -110,6 +105,11 @@ const TTL_MS = 24 * 60 * 60 * 1000
 type CacheEntry = { cachedAt: number; models: string[]; lastAttempt?: number; lastError?: string }
 
 const modelsCacheDir = () => join(cacheHome(), 'amagi', 'models')
+
+function writeJson(file: string, data: unknown): void {
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify(data))
+}
 
 function readModelsCache(kind: string, cacheDir: string): CacheEntry | null {
   const file = join(cacheDir, `${kind}.json`)
@@ -145,18 +145,15 @@ export async function listModelsCached(
 
   try {
     const models = await list()
-    if (models.length > 0) {
-      mkdirSync(dirname(file), { recursive: true })
-      writeFileSync(file, JSON.stringify({ cachedAt: Date.now(), models }))
-    }
+    if (models.length > 0) writeJson(file, { cachedAt: Date.now(), models })
     return models
   } catch {
     return cached?.models ?? []
   }
 }
 
-export const MODELS_DEV_URL = 'https://models.dev/api.json'
-export const CODEX_MODELS_URL =
+const MODELS_DEV_URL = 'https://models.dev/api.json'
+const CODEX_MODELS_URL =
   'https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json'
 const MODELS_DEV_MAX_PER_HARNESS = 2000
 const CATALOG_HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp', 'agy'] as const
@@ -185,16 +182,7 @@ type ModelsDevEntry = {
 }
 
 function uniqueStrings(values: Iterable<string>, limit = MODELS_DEV_MAX_PER_HARNESS): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const raw of values) {
-    const value = raw.trim()
-    if (value === '' || seen.has(value)) continue
-    seen.add(value)
-    out.push(value)
-    if (out.length >= limit) break
-  }
-  return out
+  return [...new Set([...values].map((v) => v.trim()).filter(Boolean))].slice(0, limit)
 }
 
 function providerModels(provider: unknown): ModelsDevEntry[] {
@@ -326,7 +314,7 @@ function readModelsDevCacheEntry(cacheDir: string): ModelsDevCache | null {
 }
 
 /** Reads the cached models.dev catalog from disk without network I/O. */
-export function readCachedModelsDev(cacheDir = modelsCacheDir()): Record<string, string[]> {
+function readCachedModelsDev(cacheDir = modelsCacheDir()): Record<string, string[]> {
   return readModelsDevCacheEntry(cacheDir)?.byHarness ?? {}
 }
 
@@ -363,12 +351,11 @@ export async function refreshModelsDev(opts?: {
   const [modelsDevRaw, codexRaw] = await Promise.all([fetchJson(url), fetchJson(codexUrl)])
   const byHarness = parseModelsDevCatalog(modelsDevRaw ?? {}, codexRaw)
   if (Object.keys(byHarness).length > 0) {
-    const file = join(cacheDir, 'models-dev.json')
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(
-      file,
-      JSON.stringify({ version: MODELS_DEV_CACHE_VERSION, cachedAt: Date.now(), byHarness }),
-    )
+    writeJson(join(cacheDir, 'models-dev.json'), {
+      version: MODELS_DEV_CACHE_VERSION,
+      cachedAt: Date.now(),
+      byHarness,
+    })
     return byHarness
   }
   return cached?.byHarness ?? {}
@@ -438,18 +425,13 @@ export async function refreshLocalCliModels(
   const cached = readModelsCache(kind, cacheDir)
   const keepStale = (error: string): string[] => {
     if (cached === null) return []
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(
-      file,
-      JSON.stringify({ ...cached, lastAttempt: Date.now(), lastError: error } satisfies CacheEntry),
-    )
+    writeJson(file, { ...cached, lastAttempt: Date.now(), lastError: error } satisfies CacheEntry)
     return cached.models
   }
   try {
     const listed = uniqueStrings(await list())
     if (listed.length > 0) {
-      mkdirSync(dirname(file), { recursive: true })
-      writeFileSync(file, JSON.stringify({ cachedAt: Date.now(), models: listed }))
+      writeJson(file, { cachedAt: Date.now(), models: listed })
       return listed
     }
     return keepStale(`${kind} listed no models`)

@@ -7,11 +7,6 @@ const BACKLOG_PAGE = 500
 const HEARTBEAT_MS = 15_000
 /** How soon a quiet stream delivers events another process appended to the store. */
 const CATCH_UP_MS = 1_000
-const connectedStreams = new WeakMap<Store, number>()
-
-export function streamClientCount(store: Store): number {
-  return connectedStreams.get(store) ?? 0
-}
 
 type Tick = 'tick' | 'catch-up'
 
@@ -42,7 +37,6 @@ export function eventStream(
   const scope = { taskId }
 
   return streamSSE(c, async (stream) => {
-    connectedStreams.set(store, streamClientCount(store) + 1)
     let released = false
     const live = new AsyncQueue<StoredEvent | Tick>()
     const unsubscribe = store.subscribe((event) => {
@@ -57,7 +51,6 @@ export function eventStream(
       clearInterval(catchUp)
       unsubscribe()
       live.close()
-      connectedStreams.set(store, Math.max(0, streamClientCount(store) - 1))
     }
     stream.onAbort(release)
 

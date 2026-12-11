@@ -83,20 +83,9 @@ export const RepoHarnessParam = RepoParam.extend({ kind: HarnessKind })
 /** Combined because hono's zValidator replaces, not merges, a validated target. */
 export const RepoTaskIdParam = z.object({ repo: z.string().min(1), id: z.string().min(1) })
 export const AttachmentParam = RepoTaskIdParam.extend({ name: z.string().min(1) })
-export const RepoCommitParam = z.object({
-  repo: z.string().min(1),
-  hash: z.string().regex(/^[0-9a-f]{7,40}$/i),
-})
-export const RepoGitRequestParam = z.object({
-  repo: z.string().min(1),
-  id: z.string().min(1),
-  requestId: z.string().min(1),
-})
-export const RepoQuestionParam = z.object({
-  repo: z.string().min(1),
-  id: z.string().min(1),
-  questionId: z.string().min(1),
-})
+export const RepoCommitParam = RepoParam.extend({ hash: z.string().regex(/^[0-9a-f]{7,40}$/i) })
+export const RepoGitRequestParam = RepoTaskIdParam.extend({ requestId: z.string().min(1) })
+export const RepoQuestionParam = RepoTaskIdParam.extend({ questionId: z.string().min(1) })
 
 export const RepoRegisterBody = z.object({
   path: z.string().min(1),
@@ -115,14 +104,7 @@ export const EventQuery = z.object({
 })
 export type EventQuery = z.infer<typeof EventQuery>
 
-export const StreamQuery = z.object({
-  taskId: z.string().min(1).optional(),
-  sinceSeq: z.coerce.number().int().min(0).default(0),
-  compact: z
-    .enum(['0', '1'])
-    .default('0')
-    .transform((value) => value === '1'),
-})
+export const StreamQuery = EventQuery.omit({ limit: true })
 export type StreamQuery = z.infer<typeof StreamQuery>
 
 export const AgentLogQuery = z.object({
@@ -149,8 +131,6 @@ export const RunBody = z.union([
   RunFields.extend({ workflowId: z.uuid(), inputs: WorkflowValues.optional() }),
 ])
 export type RunBody = z.infer<typeof RunBody>
-
-export const TaskIdParam = z.object({ id: z.string().min(1) })
 
 /** Operator-supplied reason for closing a needs_human/no_pr task. */
 export const CloseTaskBody = z.object({

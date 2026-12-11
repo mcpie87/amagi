@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import type { AgentEvent } from '../../events.ts'
 import { HARDCODED_EFFORTS } from '../../models.ts'
 import type { AgentProcess, AgentStartOptions, AgentUsage, Harness } from '../types.ts'
-import { renderToolResult, spawnAgent } from './spawn.ts'
+import { binOf, renderToolResult, resultEvent, spawnHarness, usageEvent } from './spawn.ts'
 
 type FileChange = { path: string; kind: string }
 
@@ -290,27 +290,16 @@ export class CodexTranslator {
         // Codex's usage payload carries no dollar figure, unlike claude's.
         costUsd: null,
       }
-      events.push({
-        kind: 'usage',
-        inputTokens: this.usage.inputTokens,
-        outputTokens: this.usage.outputTokens,
-        ...(this.usage.cachedTokens === 0 ? {} : { cachedTokens: this.usage.cachedTokens }),
-      })
+      events.push(usageEvent(this.usage))
     }
-    events.push({
-      kind: 'result',
-      ok: true,
-      ...(this.summary === null ? {} : { summary: this.summary }),
-    })
+    events.push(resultEvent(true, this.summary))
     return events
   }
 
   private fromTurnFailed(msg: CodexMessage): AgentEvent[] {
     this.ok = false
     this.summary = msg.error?.message ?? null
-    return [
-      { kind: 'result', ok: false, ...(this.summary === null ? {} : { summary: this.summary }) },
-    ]
+    return [resultEvent(false, this.summary)]
   }
 }
 
@@ -333,7 +322,7 @@ export class CodexHarness implements Harness {
   private readonly container: string | undefined
 
   constructor(opts: CodexHarnessOptions = {}) {
-    this.bin = [opts.bin ?? 'codex'].flat()
+    this.bin = binOf(opts.bin, 'codex')
     this.seat = opts.seat
     this.container = opts.container
   }
@@ -419,8 +408,6 @@ export class CodexHarness implements Harness {
   }
 
   private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
-    const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
-    opts = { ...opts, seat }
     const podman = this.container === undefined ? {} : { podman: true as const }
     if (this.container !== undefined) {
       argv = [
@@ -436,23 +423,19 @@ export class CodexHarness implements Harness {
         ...argv,
       ]
     }
-    return spawnAgent(
+    // codex reports no resolved model over the stream, so the requested one
+    // is all the harness knows (spawnHarness's default model).
+    return spawnHarness(
       argv,
       opts,
+      this.seat,
+      this.kind,
       new CodexTranslator(
         this.container === undefined
           ? new CodexRolloutContext(opts.env?.CODEX_HOME ?? codexHome()).read
           : undefined,
       ),
-      {
-        ...podman,
-        seat,
-        // codex reports no resolved model over the stream, so the requested one
-        // is all the harness knows.
-        model: () => opts.model ?? null,
-        effort: opts.effort ?? null,
-        stdin: opts.prompt,
-      },
+      { ...podman },
     )
   }
 }

@@ -1,53 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
-import {
-  type GateRef,
-  openDatabase,
-  pidAlive,
-  Store,
-  type Tracker,
-  type TrackerCapabilities,
-  type TrackerTask,
-} from '@amagi/core'
+import { openDatabase, pidAlive, Store } from '@amagi/core'
 import { type OrphanRecovery, recoverOrphanedRuns } from './orphan-recovery.ts'
-
-class FakeTracker implements Tracker {
-  readonly kind = 'fake'
-  readonly leaseTtlMs = 300_000
-  readonly capabilities: TrackerCapabilities = { create: false, edit: false, dependencies: false }
-  released: string[] = []
-
-  async ready(): Promise<TrackerTask[]> {
-    return []
-  }
-  async claim(): Promise<TrackerTask | null> {
-    return null
-  }
-  async get(): Promise<TrackerTask | null> {
-    return null
-  }
-  async createTask(): Promise<TrackerTask> {
-    throw new Error('unsupported')
-  }
-  async updateTask(): Promise<TrackerTask> {
-    throw new Error('unsupported')
-  }
-  async heartbeat(): Promise<boolean> {
-    return true
-  }
-  async comment(): Promise<void> {}
-  async setStatus(): Promise<void> {}
-  async release(id: string): Promise<void> {
-    this.released.push(id)
-  }
-  async close(): Promise<void> {}
-  async openGate(): Promise<GateRef> {
-    return { id: 'gate-1', advisory: false }
-  }
-  async gateResolved(): Promise<boolean> {
-    return true
-  }
-  async resolveGate(): Promise<void> {}
-}
+import { FakeTracker } from './test-util.ts'
 
 const recoveries: OrphanRecovery[] = []
 const agents: ReturnType<typeof Bun.spawn>[] = []

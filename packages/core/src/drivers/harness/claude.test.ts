@@ -20,8 +20,8 @@ async function replay(): Promise<{ events: AgentEvent[]; translator: ClaudeTrans
 }
 
 describe('ClaudeTranslator against a recorded transcript', () => {
-  test('normalizes the stream into the shared event union', async () => {
-    const { events } = await replay()
+  test('normalizes the recorded stream and captures session, model, tools and usage', async () => {
+    const { events, translator } = await replay()
     expect(events.map((e) => e.kind)).toEqual([
       'context',
       'tool_use',
@@ -30,28 +30,24 @@ describe('ClaudeTranslator against a recorded transcript', () => {
       'usage',
       'result',
     ])
-  })
-
-  test('the leading non-JSON warning line does not derail parsing', async () => {
-    const { translator } = await replay()
     expect(translator.sessionId).toBe('b1be85f4-3be3-4f96-98da-a3902391aacf')
-  })
-
-  test('the resolved model is captured from the init message', async () => {
-    const { translator } = await replay()
     expect(translator.model).toBe('claude-opus-5')
-  })
-
-  test('tool results are joined back to the tool that produced them', async () => {
-    const { events } = await replay()
-    const result = events.find((e) => e.kind === 'tool_result')
-    expect(result).toEqual({ kind: 'tool_result', name: 'Bash', ok: true, output: 'hi' })
-  })
-
-  test('tool input survives intact', async () => {
-    const { events } = await replay()
-    const use = events.find((e) => e.kind === 'tool_use')
-    expect(use).toMatchObject({ name: 'Bash' })
+    expect(events.find((e) => e.kind === 'tool_result')).toEqual({
+      kind: 'tool_result',
+      name: 'Bash',
+      ok: true,
+      output: 'hi',
+    })
+    expect(events.find((e) => e.kind === 'tool_use')).toMatchObject({ name: 'Bash' })
+    expect(events.find((e) => e.kind === 'usage')).toEqual({
+      kind: 'usage',
+      inputTokens: 4,
+      outputTokens: 250,
+      costUsd: 0.140235,
+    })
+    expect(translator.usage?.costUsd).toBe(0.140235)
+    expect(translator.ok).toBe(true)
+    expect(translator.summary).toContain('hello.txt')
   })
 
   test('context comes from a single request, deduped across its repeated usage', () => {
@@ -71,23 +67,6 @@ describe('ClaudeTranslator against a recorded transcript', () => {
       { kind: 'text', text: 'a' },
     ])
     expect(push('b')).toEqual([{ kind: 'text', text: 'b' }])
-  })
-
-  test('usage and cost are carried through', async () => {
-    const { events, translator } = await replay()
-    expect(events.find((e) => e.kind === 'usage')).toEqual({
-      kind: 'usage',
-      inputTokens: 4,
-      outputTokens: 250,
-      costUsd: 0.140235,
-    })
-    expect(translator.usage?.costUsd).toBe(0.140235)
-  })
-
-  test('the final summary is captured', async () => {
-    const { translator } = await replay()
-    expect(translator.ok).toBe(true)
-    expect(translator.summary).toContain('hello.txt')
   })
 
   test('an error result is reported as not ok', () => {

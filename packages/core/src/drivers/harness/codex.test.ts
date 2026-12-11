@@ -25,8 +25,8 @@ async function replay(): Promise<{ events: AgentEvent[]; translator: CodexTransl
 }
 
 describe('CodexTranslator against a recorded transcript', () => {
-  test('normalizes the stream into the shared event union', async () => {
-    const { events } = await replay()
+  test('normalizes the recorded stream: events, session, tools, usage and summary', async () => {
+    const { events, translator } = await replay()
     expect(events.map((e) => e.kind)).toEqual([
       'text',
       'tool_use',
@@ -37,34 +37,23 @@ describe('CodexTranslator against a recorded transcript', () => {
       'usage',
       'result',
     ])
-  })
-
-  test('thread.started carries the session id', async () => {
-    const { translator } = await replay()
     expect(translator.sessionId).toBe('01a0c048-6c78-7390-afeb-861c4e4b0a42')
-  })
-
-  test('a file_change item pairs started and completed into tool_use/tool_result', async () => {
-    const { events } = await replay()
-    const use = events.find((e) => e.kind === 'tool_use' && e.name === 'file_change')
-    const result = events.find((e) => e.kind === 'tool_result' && e.name === 'file_change')
-    expect(use).toMatchObject({ kind: 'tool_use', name: 'file_change' })
-    expect(result).toEqual({
+    expect(events.find((e) => e.kind === 'tool_use' && e.name === 'file_change')).toMatchObject({
+      kind: 'tool_use',
+      name: 'file_change',
+    })
+    expect(events.find((e) => e.kind === 'tool_result' && e.name === 'file_change')).toEqual({
       kind: 'tool_result',
       name: 'file_change',
       ok: true,
       output: 'add /tmp/codex-record/hello.txt',
     })
-  })
-
-  test('a command_execution item carries its own output, unlike claude tool_result', async () => {
-    const { events } = await replay()
-    const result = events.find((e) => e.kind === 'tool_result' && e.name === 'command_execution')
-    expect(result).toEqual({ kind: 'tool_result', name: 'command_execution', ok: true, output: '' })
-  })
-
-  test('usage has no cost figure, unlike claude, but carries cached input tokens', async () => {
-    const { events, translator } = await replay()
+    expect(events.find((e) => e.kind === 'tool_result' && e.name === 'command_execution')).toEqual({
+      kind: 'tool_result',
+      name: 'command_execution',
+      ok: true,
+      output: '',
+    })
     expect(events.find((e) => e.kind === 'usage')).toEqual({
       kind: 'usage',
       inputTokens: 28644,
@@ -72,15 +61,7 @@ describe('CodexTranslator against a recorded transcript', () => {
       cachedTokens: 26240,
     })
     expect(translator.usage?.costUsd).toBeNull()
-  })
-
-  test('without a rollout reader no context is reported, since usage is a thread total', async () => {
-    const { events } = await replay()
     expect(events.some((e) => e.kind === 'context')).toBe(false)
-  })
-
-  test('the final agent_message is captured as the summary', async () => {
-    const { translator } = await replay()
     expect(translator.ok).toBe(true)
     expect(translator.summary).toContain('hello.txt')
   })

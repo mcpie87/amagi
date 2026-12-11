@@ -75,7 +75,7 @@ export function SortHeader({
   label: string
   sort: SortState | null
   onSort: (column: string) => void
-  className?: string
+  className?: string | undefined
 }) {
   return (
     <th
@@ -112,7 +112,15 @@ export function msTone(ms: number, warn: number, bad: number): string {
 export const inputClass =
   'rounded border border-line-strong bg-surface px-3 py-1.5 text-sm text-fg-strong placeholder:text-fg-faint focus:border-accent'
 
-export function Stat({ label, value, tone = '' }: { label: string; value: string; tone?: string }) {
+export function Stat({
+  label,
+  value,
+  tone = '',
+}: {
+  label: string
+  value: ReactNode
+  tone?: string
+}) {
   return (
     <div className="rounded-lg border border-line bg-surface px-4 py-3">
       <div className="text-xs uppercase tracking-wide text-fg-faint">{label}</div>
@@ -121,12 +129,144 @@ export function Stat({ label, value, tone = '' }: { label: string; value: string
   )
 }
 
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({
+  label,
+  children,
+  value,
+  tone = '',
+}: {
+  label: string
+  children?: ReactNode
+  /** Shorthand for a tabular-nums value span; tone adds its class. */
+  value?: ReactNode
+  tone?: string
+}) {
   return (
     <div>
       <dt className="text-xs text-fg-faint">{label}</dt>
-      <dd className="mt-0.5 break-all text-fg">{children}</dd>
+      <dd className="mt-0.5 break-all text-fg">
+        {value !== undefined ? <span className={`tabular-nums ${tone}`}>{value}</span> : children}
+      </dd>
     </div>
+  )
+}
+
+export type DiagColumn<T> = {
+  id: string
+  label: string
+  right?: boolean
+  value: (row: T) => SortValue
+  cell: (row: T) => ReactNode
+  tdClass?: string | ((row: T) => string) | undefined
+}
+
+const NUM_TD = 'px-4 py-2 text-right tabular-nums'
+
+/** Right-aligned numeric column; `tone` adds a class per row. */
+export function numColumn<T>(
+  id: string,
+  label: string,
+  get: (row: T) => number | string,
+  tone?: (row: T) => string,
+): DiagColumn<T> {
+  return {
+    id,
+    label,
+    right: true,
+    value: get,
+    cell: get,
+    tdClass: tone === undefined ? undefined : (row) => `${NUM_TD} ${tone(row)}`,
+  }
+}
+
+/** Right-aligned millisecond column, formatted with fmtMs and toned by `tone`. */
+export function msColumn<T>(
+  id: string,
+  label: string,
+  get: (row: T) => number,
+  tone: (ms: number) => string = (ms) => msTone(ms, 250, 1000),
+): DiagColumn<T> {
+  return {
+    id,
+    label,
+    right: true,
+    value: get,
+    cell: (row) => fmtMs(get(row)),
+    tdClass: (row) => `${NUM_TD} ${tone(get(row))}`,
+  }
+}
+
+/** The shared 5xx column for timing rows with an `errors` count getter. */
+export function errorColumn<T>(get: (row: T) => number): DiagColumn<T> {
+  return numColumn('errors', '5xx', get, (row) => (get(row) > 0 ? 'text-red-ink' : 'text-fg-faint'))
+}
+
+/** A titled sortable table; sorting by a column uses its `value`, cells render its `cell`. */
+export function DataTable<T>({
+  title,
+  rows,
+  columns,
+  rowKey,
+  onRow,
+}: {
+  title: string
+  rows: readonly T[]
+  columns: DiagColumn<T>[]
+  rowKey: (row: T) => string | number
+  onRow?: (row: T) => void
+}) {
+  const [sort, setSort] = useState<SortState | null>(null)
+  const sorted = sortedRows(
+    rows,
+    sort,
+    (row, column) => columns.find((c) => c.id === column)?.value(row) ?? '',
+  )
+  const onSort = (column: string) => setSort((current) => toggleSort(current, column))
+  return (
+    <section className="mt-6">
+      <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-fg-muted">{title}</h2>
+      <div className="overflow-x-auto rounded-lg border border-line bg-surface">
+        <table className="w-full text-sm">
+          <thead className="border-b border-line text-left text-xs text-fg-faint">
+            <tr>
+              {columns.map((column) => (
+                <SortHeader
+                  key={column.id}
+                  column={column.id}
+                  label={column.label}
+                  sort={sort}
+                  onSort={onSort}
+                  className={column.right ? 'px-4 py-2 text-right font-medium' : undefined}
+                />
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {sorted.map((row) => (
+              <tr
+                key={rowKey(row)}
+                onClick={onRow === undefined ? undefined : () => onRow(row)}
+                className={onRow === undefined ? undefined : 'cursor-pointer hover:bg-raised'}
+              >
+                {columns.map((column) => (
+                  <td
+                    key={column.id}
+                    className={
+                      typeof column.tdClass === 'function'
+                        ? column.tdClass(row)
+                        : (column.tdClass ??
+                          (column.right ? 'px-4 py-2 text-right tabular-nums' : 'px-4 py-2'))
+                    }
+                  >
+                    {column.cell(row)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
   )
 }
 

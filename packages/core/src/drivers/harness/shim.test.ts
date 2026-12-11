@@ -59,22 +59,14 @@ function baseEnv(): Record<string, string> {
 
 /** Runs the git shim like an agent shell would, in `cwd` with the given env. */
 function shimGit(cwd: string, args: string[], env: Record<string, string> = {}) {
+  const resolved = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v === 'WT' ? wt : v]))
   const r = Bun.spawnSync([join(shim, 'git'), ...args], {
     cwd,
-    env: { ...baseEnv(), ...env },
+    env: { ...baseEnv(), ...resolved },
     stdout: 'pipe',
     stderr: 'pipe',
   })
   return { exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
-}
-
-function withWorktree(env: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(env)) {
-    if (v === 'WT') out[k] = wt
-    else out[k] = v
-  }
-  return out
 }
 
 /** PATH with every amagi git shim dir removed, so `git` is the real binary. */
@@ -122,17 +114,16 @@ describe('git shim', () => {
       ['merge', 'main'],
       ['stash'],
     ]) {
-      const r = shimGit(wt, args, withWorktree({ AMAGI_WORKTREE: 'WT' }))
+      const r = shimGit(wt, args, { AMAGI_WORKTREE: 'WT' })
       expect(r.exitCode, `git ${args.join(' ')} should be rejected`).not.toBe(0)
     }
   })
 
   test('rejects watcher agent commits when its worktree and repository roots are set', () => {
-    const r = shimGit(
-      wt,
-      ['commit', '--allow-empty', '-m', 'watcher agent commit'],
-      withWorktree({ AMAGI_WORKTREE: wt, AMAGI_REPO_ROOT: other }),
-    )
+    const r = shimGit(wt, ['commit', '--allow-empty', '-m', 'watcher agent commit'], {
+      AMAGI_WORKTREE: wt,
+      AMAGI_REPO_ROOT: other,
+    })
     expect(r.exitCode).toBe(1)
   })
 
@@ -150,40 +141,31 @@ describe('git shim', () => {
       ['branch', '--list'],
       ['worktree', 'list'],
     ]) {
-      const r = shimGit(wt, args, withWorktree({ AMAGI_WORKTREE: 'WT' }))
+      const r = shimGit(wt, args, { AMAGI_WORKTREE: 'WT' })
       expect(r.exitCode, `git ${args.join(' ')} should be allowed`).toBe(0)
     }
   })
 
   test('rejects branch without --list and worktree without list', () => {
-    expect(
-      shimGit(wt, ['branch', 'new'], withWorktree({ AMAGI_WORKTREE: 'WT' })).exitCode,
-    ).not.toBe(0)
-    expect(
-      shimGit(wt, ['worktree', 'add', 'x'], withWorktree({ AMAGI_WORKTREE: 'WT' })).exitCode,
-    ).not.toBe(0)
+    expect(shimGit(wt, ['branch', 'new'], { AMAGI_WORKTREE: 'WT' }).exitCode).not.toBe(0)
+    expect(shimGit(wt, ['worktree', 'add', 'x'], { AMAGI_WORKTREE: 'WT' }).exitCode).not.toBe(0)
   })
 
   test('allows git init and commit in a repo outside the worktree', () => {
     const r = shimGit(other, ['commit', '--allow-empty', '-m', 'x'], {
-      ...withWorktree({ AMAGI_WORKTREE: 'WT' }),
+      AMAGI_WORKTREE: 'WT',
     })
     expect(r.exitCode).toBe(0)
   })
 
   test('scopes by -C, honouring the effective repository', () => {
     expect(
-      shimGit(
-        wt,
-        ['-C', other, 'commit', '--allow-empty', '-m', 'x'],
-        withWorktree({ AMAGI_WORKTREE: 'WT' }),
-      ).exitCode,
+      shimGit(wt, ['-C', other, 'commit', '--allow-empty', '-m', 'x'], { AMAGI_WORKTREE: 'WT' })
+        .exitCode,
     ).toBe(0)
-    const rejected = shimGit(
-      wt,
-      ['-C', wt, 'commit', '--allow-empty', '-m', 'x'],
-      withWorktree({ AMAGI_WORKTREE: 'WT' }),
-    )
+    const rejected = shimGit(wt, ['-C', wt, 'commit', '--allow-empty', '-m', 'x'], {
+      AMAGI_WORKTREE: 'WT',
+    })
     expect(rejected.exitCode).not.toBe(0)
     expect(rejected.stderr).toContain("git 'commit' is not allowed")
   })
@@ -195,7 +177,7 @@ describe('git shim', () => {
   test('appends rejected argv as JSONL to the run state dir', () => {
     const run = join(home, 'run')
     shimGit(wt, ['commit', '-m', 'say "hi"'], {
-      ...withWorktree({ AMAGI_WORKTREE: 'WT' }),
+      AMAGI_WORKTREE: 'WT',
       AMAGI_RUN_STATE: run,
     })
     const file = join(run, 'rejected-git.jsonl')
@@ -211,7 +193,7 @@ describe('git shim', () => {
     const run = join(home, 'run-multiline')
     const message = 'subject\n\nbody\twith \\ "quotes"\r\n\x01\n'
     shimGit(wt, ['commit', '-m', message], {
-      ...withWorktree({ AMAGI_WORKTREE: 'WT' }),
+      AMAGI_WORKTREE: 'WT',
       AMAGI_RUN_STATE: run,
     })
     const lines = readFileSync(join(run, 'rejected-git.jsonl'), 'utf8').trim().split('\n')
@@ -225,18 +207,16 @@ describe('git shim repository resolution', () => {
   const commits = (dir: string) => git(dir, ['rev-list', '--count', 'HEAD']).stdout.trim()
 
   test('--work-tree elsewhere does not hide a write to the protected git dir', () => {
-    const r = shimGit(
-      wt,
-      ['--work-tree', other, 'commit', '--allow-empty', '-m', 'wt-flag'],
-      withWorktree({ AMAGI_WORKTREE: 'WT' }),
-    )
+    const r = shimGit(wt, ['--work-tree', other, 'commit', '--allow-empty', '-m', 'wt-flag'], {
+      AMAGI_WORKTREE: 'WT',
+    })
     expect(r.exitCode).not.toBe(0)
     expect(commits(wt)).toBe('1')
   })
 
   test('GIT_WORK_TREE env elsewhere does not hide a write to the protected git dir', () => {
     const r = shimGit(wt, ['commit', '--allow-empty', '-m', 'wt-env'], {
-      ...withWorktree({ AMAGI_WORKTREE: 'WT' }),
+      AMAGI_WORKTREE: 'WT',
       GIT_WORK_TREE: other,
     })
     expect(r.exitCode).not.toBe(0)
@@ -247,7 +227,7 @@ describe('git shim repository resolution', () => {
     const r = shimGit(
       other,
       ['--git-dir', join(wt, '.git'), '--work-tree', other, 'commit', '--allow-empty', '-m', 'gd'],
-      withWorktree({ AMAGI_WORKTREE: 'WT', AMAGI_REPO_ROOT: 'WT' }),
+      { AMAGI_WORKTREE: 'WT', AMAGI_REPO_ROOT: 'WT' },
     )
     expect(r.exitCode).not.toBe(0)
     expect(commits(wt)).toBe('1')
@@ -255,7 +235,8 @@ describe('git shim repository resolution', () => {
 
   test('GIT_DIR env at the protected repo from elsewhere is rejected', () => {
     const r = shimGit(other, ['commit', '--allow-empty', '-m', 'gd-env'], {
-      ...withWorktree({ AMAGI_WORKTREE: 'WT', AMAGI_REPO_ROOT: 'WT' }),
+      AMAGI_WORKTREE: 'WT',
+      AMAGI_REPO_ROOT: 'WT',
       GIT_DIR: join(wt, '.git'),
       GIT_WORK_TREE: other,
     })
@@ -265,7 +246,7 @@ describe('git shim repository resolution', () => {
 
   test('a private --git-dir snapshotting the worktree passes, as opencode does', () => {
     const snap = join(home, 'snapshot')
-    const env = withWorktree({ AMAGI_WORKTREE: 'WT', AMAGI_RUN_STATE: join(home, 'run') })
+    const env = { AMAGI_WORKTREE: 'WT', AMAGI_RUN_STATE: join(home, 'run') }
     expect(shimGit(wt, ['--git-dir', snap, 'init', '-q'], env).exitCode).toBe(0)
     const flags = ['--git-dir', snap, '--work-tree', wt]
     expect(shimGit(wt, [...flags, 'config', 'core.autocrlf', 'false'], env).exitCode).toBe(0)
@@ -278,11 +259,7 @@ describe('git shim repository resolution', () => {
   test('a linked worktree of the protected repo is protected too', () => {
     const linked = join(home, 'linked')
     git(wt, ['worktree', 'add', '-q', '-b', 'side', linked])
-    const r = shimGit(
-      linked,
-      ['commit', '--allow-empty', '-m', 'x'],
-      withWorktree({ AMAGI_REPO_ROOT: 'WT' }),
-    )
+    const r = shimGit(linked, ['commit', '--allow-empty', '-m', 'x'], { AMAGI_REPO_ROOT: 'WT' })
     expect(r.exitCode).not.toBe(0)
   })
 
@@ -306,7 +283,7 @@ describe('git shim repository resolution', () => {
       ['ls-tree', 'HEAD'],
       ['tag'],
     ]) {
-      const r = shimGit(wt, args, withWorktree({ AMAGI_WORKTREE: 'WT' }))
+      const r = shimGit(wt, args, { AMAGI_WORKTREE: 'WT' })
       expect(r.exitCode, `git ${args.join(' ')} should be allowed`).toBe(0)
     }
   })
@@ -330,7 +307,7 @@ describe('git shim repository resolution', () => {
       ['reflog', 'expire', '--all'],
       ['init'],
     ]) {
-      const r = shimGit(wt, args, withWorktree({ AMAGI_WORKTREE: 'WT' }))
+      const r = shimGit(wt, args, { AMAGI_WORKTREE: 'WT' })
       expect(r.exitCode, `git ${args.join(' ')} should be rejected`).not.toBe(0)
     }
     expect(commits(wt)).toBe('1')
@@ -346,7 +323,7 @@ describe('defense-in-depth limits', () => {
     if (!real) throw new Error('git not found')
     const r = Bun.spawnSync([real, 'commit', '--allow-empty', '-m', 'abs'], {
       cwd: wt,
-      env: { ...baseEnv(), ...withWorktree({ AMAGI_WORKTREE: 'WT' }) },
+      env: { ...baseEnv(), ...{ AMAGI_WORKTREE: 'WT' } },
       stdout: 'pipe',
       stderr: 'pipe',
     })
@@ -360,7 +337,7 @@ describe('defense-in-depth limits', () => {
       env: {
         ...baseEnv(),
         PATH: pathWithoutShims(),
-        ...withWorktree({ AMAGI_WORKTREE: 'WT' }),
+        AMAGI_WORKTREE: 'WT',
       },
       stdout: 'pipe',
       stderr: 'pipe',

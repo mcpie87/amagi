@@ -44,6 +44,17 @@ const FJ_ISSUE = {
   created_at: '2026-09-20T14:02:53Z',
 }
 
+const taskInput = (over: Record<string, unknown> = {}) => ({
+  title: 'Follow up',
+  description: 'From the PR',
+  acceptanceCriteria: null,
+  priority: null,
+  labels: ['task'],
+  dependencies: [],
+  parent: null,
+  ...over,
+})
+
 const json = (body: unknown, init?: ResponseInit): Response =>
   new Response(JSON.stringify(body), init)
 
@@ -353,16 +364,7 @@ describe('ForgejoTracker', () => {
         if (req.path === `${REPO}/issues`) return json(FJ_ISSUE, { status: 201 })
         return undefined
       },
-      () =>
-        forgejo().createTask({
-          title: 'Follow up',
-          description: 'From the PR',
-          acceptanceCriteria: null,
-          priority: null,
-          labels: ['task'],
-          dependencies: [],
-          parent: null,
-        }),
+      () => forgejo().createTask(taskInput()),
     )
 
     expect(task.id).toBe('7')
@@ -385,15 +387,9 @@ describe('ForgejoTracker', () => {
           return undefined
         },
         () =>
-          forgejo().createTask({
-            title: 'Proposal',
-            description: '',
-            acceptanceCriteria: null,
-            priority: null,
-            labels: ['proposed'],
-            dependencies: [],
-            parent: null,
-          }),
+          forgejo().createTask(
+            taskInput({ title: 'Proposal', description: '', labels: ['proposed'] }),
+          ),
       ),
     ).rejects.toThrow(/has no label proposed/)
   })

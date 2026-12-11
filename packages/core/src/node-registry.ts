@@ -36,16 +36,15 @@ export type PollResult = NodePollResult
 
 export const NODE_HEARTBEAT_TTL_MS = 60_000
 export const NODE_LEASE_TTL_MS = 60_000
-export const nodeRegistryPath = (): string => join(stateHome(), 'amagi', 'nodes.db')
 
-const holdsSeat = "state in ('active', 'quarantined')"
+export const holdsSeat = "state in ('active', 'quarantined')"
 
-type Hello = z.infer<typeof nodeHello>
-type QueuedTask = z.infer<typeof nodeQueuedTask>
-type CancelReason = z.infer<typeof nodeCancelReason>
-type LeaseState = 'active' | 'quarantined' | 'stopped' | 'succeeded' | 'failed'
-type RepoCapabilities = Pick<Hello, 'repoBases' | 'repoSetup'>
-type CapabilityMetadata = RepoCapabilities & {
+export type Hello = z.infer<typeof nodeHello>
+export type QueuedTask = z.infer<typeof nodeQueuedTask>
+export type CancelReason = z.infer<typeof nodeCancelReason>
+export type LeaseState = 'active' | 'quarantined' | 'stopped' | 'succeeded' | 'failed'
+export type RepoCapabilities = Pick<Hello, 'repoBases' | 'repoSetup'>
+export type CapabilityMetadata = RepoCapabilities & {
   health?: NonNullable<Hello['health']> & { reportedAt: number }
   models?: Hello['models']
 }
@@ -78,7 +77,7 @@ export type QueuedTaskStatus = {
   waiting: string
 }
 
-type OfferConstraints = Pick<QueuedTask, 'workerKind' | 'setupDigest'>
+export type OfferConstraints = Pick<QueuedTask, 'workerKind' | 'setupDigest'>
 
 export type NodeLeaseStatus = NodeLease & {
   state: LeaseState
@@ -112,7 +111,7 @@ export type NodeCapabilities = CapabilityMetadata & {
   online: boolean
 }
 
-type NodeRow = {
+export type NodeRow = {
   id: string
   token: string | null
   allowed_repos: string
@@ -128,7 +127,7 @@ type NodeRow = {
   last_seen_at: number | null
 }
 
-type LeaseRow = {
+export type LeaseRow = {
   id: string
   node_id: string
   repo: string
@@ -147,7 +146,7 @@ type LeaseRow = {
   epoch: number
 }
 
-function pinnedLease(lease: LeaseRow, expiresAt = lease.expires_at): NodeLease {
+export function pinnedLease(lease: LeaseRow, expiresAt = lease.expires_at): NodeLease {
   return {
     leaseId: lease.id,
     nodeId: lease.node_id,
@@ -165,7 +164,7 @@ function pinnedLease(lease: LeaseRow, expiresAt = lease.expires_at): NodeLease {
   }
 }
 
-function nodeCapabilities(node: NodeRow, now: number): NodeCapabilities {
+export function nodeCapabilities(node: NodeRow, now: number): NodeCapabilities {
   return {
     id: node.id,
     token: node.revoked ? null : node.token,
@@ -185,13 +184,13 @@ function nodeCapabilities(node: NodeRow, now: number): NodeCapabilities {
   }
 }
 
-function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
+export function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
   const parsed = schema.safeParse(value)
   if (!parsed.success) throw new NodeProtocolError(400, 'invalid node protocol input')
   return parsed.data
 }
 
-class NodeSeats extends Map<string, string> {
+export class NodeSeats extends Map<string, string> {
   constructor(
     private readonly remoteOwner: (key: string) => string | undefined,
     private readonly checkLocalStart: (key: string) => void,
@@ -217,6 +216,77 @@ class NodeSeats extends Map<string, string> {
   }
 }
 
+export function initRegistrySchema(db: Database): void {
+  try {
+    db.exec('pragma busy_timeout = 5000; pragma journal_mode = WAL; pragma foreign_keys = ON')
+    db.transaction(() => {
+      db.exec(`
+      create table if not exists nodes (
+        id text primary key not null, verifier blob not null, token text,
+        allowed_repos text not null, allowed_workers text not null,
+        repos text not null default '[]', workers text not null default '[]',
+        capabilities text not null default '{}', slots integer not null default 0,
+        draining integer not null default 0, revoked integer not null default 0,
+        protocol_version integer not null default 0, presence_until integer not null default 0,
+        last_seen_at integer
+      );
+      create table if not exists node_leases (
+        id text primary key not null, node_id text not null references nodes(id),
+        repo text not null, task_id text not null, attempt integer not null,
+        worker_id text not null, seat text not null, seat_key text not null,
+        base text not null, workspace_id text not null,
+        constraints text not null default '{}',
+        state text not null check (state in ('offered', 'active', 'quarantined', 'stopped', 'succeeded', 'failed')),
+        parked text check (parked in ('waiting', 'answered')),
+        epoch integer not null default 1, cancel_reason text, expires_at integer not null,
+        event_cursor integer not null default 0, result text, unique (repo, task_id, attempt)
+      );
+      create table if not exists node_queue (
+        repo text not null, task_id text not null, task text not null,
+        payload text not null, queued_at integer not null, primary key (repo, task_id)
+      );
+      create unique index if not exists node_live_seat on node_leases(seat_key) where ${holdsSeat};
+      create unique index if not exists node_live_task on node_leases(repo, task_id) where ${holdsSeat};
+      create index if not exists node_live_leases on node_leases(node_id, state) where ${holdsSeat};
+      create index if not exists node_expiry on node_leases(expires_at) where state = 'active';
+      drop trigger if exists retire_node_commands;
+      drop table if exists node_interactions;
+      drop table if exists node_commands;
+      drop table if exists node_attempt_events;
+    `)
+      const migrations: [string, string, string][] = [
+        ['nodes', 'capabilities', "text not null default '{}'"],
+        ['node_leases', 'constraints', "text not null default '{}'"],
+        ['nodes', 'last_seen_at', 'integer'],
+        ['nodes', 'token', 'text'],
+        ['nodes', 'protocol_version', 'integer not null default 0'],
+        ['node_queue', 'epoch', 'integer not null default 0'],
+        ['node_leases', 'parked', "text check (parked in ('waiting', 'answered'))"],
+        ['node_leases', 'epoch', 'integer not null default 1'],
+      ]
+      let addedLastSeenAt = false
+      for (const [table, column, definition] of migrations) {
+        const columns = db.query<{ name: string }, []>(`pragma table_info(${table})`).all()
+        if (columns.some(({ name }) => name === column)) continue
+        db.exec(`alter table ${table} add column ${column} ${definition}`)
+        if (table === 'nodes' && column === 'last_seen_at') addedLastSeenAt = true
+      }
+      if (addedLastSeenAt) {
+        db.query('update nodes set last_seen_at = presence_until - ? where presence_until > 0').run(
+          NODE_HEARTBEAT_TTL_MS,
+        )
+      }
+      // Offers pinned to a node before the task queue were never delivered.
+      db.exec(
+        "update node_leases set state = 'stopped', cancel_reason = 'cancelled' where state = 'offered'",
+      )
+    }).immediate()
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
 export class NodeRegistry {
   private readonly db: Database
   private readonly seatState: NodeSeats
@@ -225,7 +295,7 @@ export class NodeRegistry {
   readonly seats: Pick<Map<string, string>, 'get' | 'has' | 'set' | 'delete'>
 
   constructor(
-    path = nodeRegistryPath(),
+    path = join(stateHome(), 'amagi', 'nodes.db'),
     private readonly now: () => number = Date.now,
   ) {
     if (path !== ':memory:') {
@@ -239,114 +309,7 @@ export class NodeRegistry {
       }
     }
     this.db = new Database(path)
-    try {
-      this.db.exec(
-        'pragma busy_timeout = 5000; pragma journal_mode = WAL; pragma foreign_keys = ON',
-      )
-      this.db
-        .transaction(() => {
-          this.db.exec(`
-        create table if not exists nodes (
-          id text primary key not null,
-          verifier blob not null,
-          token text,
-          allowed_repos text not null,
-          allowed_workers text not null,
-          repos text not null default '[]',
-          workers text not null default '[]',
-          capabilities text not null default '{}',
-          slots integer not null default 0,
-          draining integer not null default 0,
-          revoked integer not null default 0,
-          protocol_version integer not null default 0,
-          presence_until integer not null default 0,
-          last_seen_at integer
-        );
-        create table if not exists node_leases (
-          id text primary key not null,
-          node_id text not null references nodes(id),
-          repo text not null,
-          task_id text not null,
-          attempt integer not null,
-          worker_id text not null,
-          seat text not null,
-          seat_key text not null,
-          base text not null,
-          workspace_id text not null,
-          constraints text not null default '{}',
-          state text not null check (state in ('offered', 'active', 'quarantined', 'stopped', 'succeeded', 'failed')),
-          parked text check (parked in ('waiting', 'answered')),
-          epoch integer not null default 1,
-          cancel_reason text,
-          expires_at integer not null,
-          event_cursor integer not null default 0,
-          result text,
-          unique (repo, task_id, attempt)
-        );
-        create table if not exists node_queue (
-          repo text not null,
-          task_id text not null,
-          task text not null,
-          payload text not null,
-          queued_at integer not null,
-          primary key (repo, task_id)
-        );
-        create unique index if not exists node_live_seat on node_leases(seat_key) where ${holdsSeat};
-        create unique index if not exists node_live_task on node_leases(repo, task_id) where ${holdsSeat};
-        create index if not exists node_live_leases on node_leases(node_id, state) where ${holdsSeat};
-        create index if not exists node_expiry on node_leases(expires_at) where state = 'active';
-        drop trigger if exists retire_node_commands;
-        drop table if exists node_interactions;
-        drop table if exists node_commands;
-        drop table if exists node_attempt_events;
-      `)
-          for (const [table, column] of [
-            ['nodes', 'capabilities'],
-            ['node_leases', 'constraints'],
-          ]) {
-            const columns = this.db.query<{ name: string }, []>(`pragma table_info(${table})`).all()
-            if (!columns.some(({ name }) => name === column)) {
-              this.db.exec(`alter table ${table} add column ${column} text not null default '{}'`)
-            }
-          }
-          const columns = this.db.query<{ name: string }, []>('pragma table_info(nodes)').all()
-          if (!columns.some(({ name }) => name === 'last_seen_at')) {
-            this.db.exec('alter table nodes add column last_seen_at integer')
-            this.db
-              .query('update nodes set last_seen_at = presence_until - ? where presence_until > 0')
-              .run(NODE_HEARTBEAT_TTL_MS)
-          }
-          if (!columns.some(({ name }) => name === 'token')) {
-            this.db.exec('alter table nodes add column token text')
-          }
-          if (!columns.some(({ name }) => name === 'protocol_version')) {
-            this.db.exec('alter table nodes add column protocol_version integer not null default 0')
-          }
-          const leaseColumns = this.db
-            .query<{ name: string }, []>('pragma table_info(node_leases)')
-            .all()
-          const queueColumns = this.db
-            .query<{ name: string }, []>('pragma table_info(node_queue)')
-            .all()
-          if (!queueColumns.some(({ name }) => name === 'epoch')) {
-            this.db.exec('alter table node_queue add column epoch integer not null default 0')
-          }
-          if (!leaseColumns.some(({ name }) => name === 'epoch')) {
-            this.db.exec(`
-              alter table node_leases add column parked text check (parked in ('waiting', 'answered'));
-              alter table node_leases add column epoch integer not null default 1;
-            `)
-          }
-          // Offers pinned to a node before the task queue were never delivered.
-          this.db.exec(
-            "update node_leases set state = 'stopped', cancel_reason = 'cancelled' where state = 'offered'",
-          )
-        })
-        .immediate()
-    } catch (error) {
-      this.db.close()
-      throw error
-    }
+    initRegistrySchema(this.db)
     const remoteSeat = this.db.query<{ node_id: string }, [string]>(`
       select node_id from node_leases where seat_key = ? and ${holdsSeat}
     `)
@@ -391,9 +354,8 @@ export class NodeRegistry {
     const row = this.db
       .query<{ verifier: Uint8Array }, [string]>('select verifier from nodes where id = ?')
       .get(id)
-    return (
-      row !== null && timingSafeEqual(row.verifier, createHash('sha256').update(token).digest())
-    )
+    const verifier = createHash('sha256').update(token).digest()
+    return row !== null && timingSafeEqual(row.verifier, verifier)
   }
 
   revoke(id: string): boolean {
@@ -403,12 +365,7 @@ export class NodeRegistry {
         .query('update nodes set revoked = 1, token = null where id = ? and revoked = 0')
         .run(id)
       if (changes === 0) return false
-      this.db
-        .query(`
-        update node_leases set state = 'quarantined', cancel_reason = 'revoked'
-        where node_id = ? and state = 'active'
-      `)
-        .run(id)
+      this.quarantine('revoked', "node_id = ? and state = 'active'", id)
       return true
     })
   }
@@ -468,38 +425,27 @@ export class NodeRegistry {
           }),
           id,
         )
-      this.db
-        .query(`
-        update node_leases set state = 'quarantined', cancel_reason = 'permissions-changed'
-        where node_id = ? and state = 'active' and (
-          repo not in (select value from json_each(?))
-          or worker_id not in (select value from json_each(?))
-        )
-      `)
-        .run(id, JSON.stringify(repos), JSON.stringify(workers))
+      this.quarantine(
+        'permissions-changed',
+        "node_id = ? and state = 'active' and (repo not in (select value from json_each(?)) or worker_id not in (select value from json_each(?)))",
+        id,
+        JSON.stringify(repos),
+        JSON.stringify(workers),
+      )
     })
   }
 
   cancel(leaseId: string): boolean {
     parse(nodeToken, leaseId)
-    return this.update(() => {
-      const { changes } = this.db
-        .query(`
-        update node_leases set state = 'quarantined', cancel_reason = 'cancelled'
-        where id = ? and state = 'active'
-      `)
-        .run(leaseId)
-      return changes !== 0
-    })
+    return this.update(
+      () => this.quarantine('cancelled', "id = ? and state = 'active'", leaseId) !== 0,
+    )
   }
 
   fenceOrphanedLeases(): void {
     this.update(() => {
-      this.db.exec(`
-        update node_leases set state = 'quarantined', cancel_reason = 'cancelled'
-          where state = 'active';
-        update nodes set presence_until = 0 where presence_until != 0;
-      `)
+      this.quarantine('cancelled', "state = 'active'")
+      this.db.exec('update nodes set presence_until = 0 where presence_until != 0')
     })
   }
 
@@ -692,11 +638,7 @@ export class NodeRegistry {
 
   /** Removes a task no node has claimed yet. False once a node claimed it. */
   dequeue(repo: string, taskId: string): boolean {
-    return this.update(
-      () =>
-        this.db.query('delete from node_queue where repo = ? and task_id = ?').run(repo, taskId)
-          .changes !== 0,
-    )
+    return this.leaseUpdate('delete from node_queue where repo = ? and task_id = ?', repo, taskId)
   }
 
   /** The repository's unclaimed tasks, oldest first, with why each is still waiting. */
@@ -738,24 +680,18 @@ export class NodeRegistry {
   /** Parks an active lease on a human: it frees its slot, and its node keeps renewing it until answered. */
   park(leaseId: string): boolean {
     parse(nodeToken, leaseId)
-    return this.update(
-      () =>
-        this.db
-          .query("update node_leases set parked = 'waiting' where id = ? and state = 'active'")
-          .run(leaseId).changes !== 0,
+    return this.leaseUpdate(
+      "update node_leases set parked = 'waiting' where id = ? and state = 'active'",
+      leaseId,
     )
   }
 
   /** Marks a parked lease answered, so its node resumes it before claiming queued tasks. */
   answerParked(leaseId: string): boolean {
     parse(nodeToken, leaseId)
-    return this.update(
-      () =>
-        this.db
-          .query(
-            "update node_leases set parked = 'answered' where id = ? and state = 'active' and parked = 'waiting'",
-          )
-          .run(leaseId).changes !== 0,
+    return this.leaseUpdate(
+      "update node_leases set parked = 'answered' where id = ? and state = 'active' and parked = 'waiting'",
+      leaseId,
     )
   }
 
@@ -921,19 +857,21 @@ export class NodeRegistry {
 
   /** Rejects a lease whose epoch a newer lease or the requeue behind it has superseded. */
   private assertCurrentEpoch(lease: NodeLease): void {
-    const newest = Math.max(
+    const newest =
       this.db
-        .query<{ epoch: number }, [string, string]>(
-          'select coalesce(max(epoch), 0) as epoch from node_leases where repo = ? and task_id = ?',
+        .query<{ epoch: number }, [string, string, string, string]>(
+          `select coalesce(max(epoch), 0) as epoch from (
+          select epoch from node_leases where repo = ? and task_id = ?
+          union all
+          select epoch from node_queue where repo = ? and task_id = ?
+        )`,
         )
-        .get(lease.repo, lease.taskId)?.epoch ?? 0,
-      this.db
-        .query<{ epoch: number }, [string, string]>(
-          'select epoch from node_queue where repo = ? and task_id = ?',
-        )
-        .get(lease.repo, lease.taskId)?.epoch ?? 0,
-    )
+        .get(lease.repo, lease.taskId, lease.repo, lease.taskId)?.epoch ?? 0
     if (lease.epoch < newest) throw new NodeProtocolError(409, 'stale lease epoch')
+  }
+
+  private leaseUpdate(sql: string, ...params: string[]): boolean {
+    return this.update(() => this.db.query(sql).run(...params).changes !== 0)
   }
 
   async tracker(
@@ -1007,18 +945,24 @@ export class NodeRegistry {
     host?.ended(lost)
   }
 
+  private quarantine(reason: string, where: string, ...params: (string | number)[]): number {
+    return this.db
+      .query(`update node_leases set state = 'quarantined', cancel_reason = ? where ${where}`)
+      .run(reason, ...params).changes
+  }
+
   private update<T>(change: (now: number) => T): T {
-    const expired: string[] = []
+    let expired: string[] = []
     const result = this.db
       .transaction(() => {
         const now = this.now()
-        for (const { id } of this.db
+        expired = this.db
           .query<{ id: string }, [number]>(`
         update node_leases set state = 'quarantined', cancel_reason = 'expired'
         where state = 'active' and expires_at <= ? returning id
       `)
-          .all(now))
-          expired.push(id)
+          .all(now)
+          .map(({ id }) => id)
         try {
           return change(now)
         } catch (error) {
@@ -1088,10 +1032,9 @@ export class NodeRegistry {
 
   private occupancy(id: string): number {
     const row = this.db
-      .query<{ count: number }, [string]>(`
-      select count(*) as count from node_leases where node_id = ? and ${holdsSeat}
-        and (parked is null or state != 'active')
-    `)
+      .query<{ count: number }, [string]>(
+        `select count(*) as count from node_leases where node_id = ? and ${holdsSeat} and (parked is null or state != 'active')`,
+      )
       .get(id)
     return row?.count ?? 0
   }

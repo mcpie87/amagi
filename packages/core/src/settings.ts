@@ -15,7 +15,7 @@ export type EditableSetting = {
   layer: SettingLayer
   /** Refused while the repo has a live run: a change would strand that run's worktree, branch or claim. */
   idleOnly?: true
-  /** Read when the server builds the repo or starts its watchers, so a change applies after `amagi serve` restarts. */
+  /** Read when the server builds the repo or starts its background sweeps, so a change applies after `amagi serve` restarts. */
   restart?: true
 }
 

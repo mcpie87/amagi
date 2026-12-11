@@ -3,7 +3,7 @@ import { Marked, Renderer } from 'marked'
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { languageLoaders } from './highlight-languages.ts'
 
-const escapeHtml = (s: string) =>
+export const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
 const ALLOWED_SCHEMES = new Set(['http', 'https', 'mailto'])

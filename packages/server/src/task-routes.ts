@@ -1,59 +1,38 @@
 import { existsSync } from 'node:fs'
 import {
-  CHECKPOINT_COMMIT_SUMMARY,
   type ChatService,
-  canReset,
-  canTransition,
-  checkWorktreeTooling,
-  diffBase,
   errMsg,
-  exec,
   HARDCODED_EFFORTS,
   HARDCODED_MODELS,
   type Harness,
   HarnessKind,
-  HUMAN_ONLY_LABEL,
   isTerminal,
-  mergeBaseForChat,
   type Notifier,
   prRedoInFlight,
   type Question,
   type RunServiceApi,
   reconcilePr,
   redoPr,
-  removeWorktree,
-  runApprovedGitRequest,
   type Store,
-  type StoredEvent,
-  stageAndCommit,
   type Tracker,
   type Workspace,
   type Workspaces,
 } from '@amagi/core'
-import { answerQuestion, askQuestion, questionKind } from '@amagi/core/questions'
-import { acquireSeat } from '@amagi/core/seat-lock'
 import { WorkflowIntervention } from '@amagi/core/workflow'
-import { WorktreePool } from '@amagi/core/worktree-pool'
 import { type Context, Hono } from 'hono'
 import * as z from 'zod'
-import { taskChatKey } from './chat-routes.ts'
-import { capabilityError, resolveWorkspace, valid } from './route-utils.ts'
+import { resolveTask, resolveWorkspace, valid } from './route-utils.ts'
 import {
   AgentLogQuery,
-  AnswerBody,
-  AskBody,
-  AwaitQuery,
   ChatBody,
-  CloseTaskBody,
-  GitDecisionBody,
-  GitRequestBody,
-  RepoGitRequestParam,
   RepoParam,
-  RepoQuestionParam,
   RepoTaskIdParam,
   RunBody,
   TaskListQuery,
 } from './schemas.ts'
+import { createTaskGitRoutes } from './task-git-routes.ts'
+import { createTaskLifecycleRoutes } from './task-lifecycle-routes.ts'
+import { createTaskQuestionRoutes } from './task-question-routes.ts'
 import { WorkflowValues, workflowEnvironment } from './workflow-automation.ts'
 import { readWorkflowLibrary, workflowLibraryPath } from './workflow-library.ts'
 
@@ -94,35 +73,14 @@ export type TaskRouteDeps = {
   ) => Promise<void>
 }
 
-export function createTaskRoutes({
-  workspaces,
-  notify,
-  runnerFor,
-  chatFor,
-  harnessFor,
-  liveTaskChats,
-  authorized,
-  operatorAuthorized,
-  openQuestionGate,
-  resolveQuestionGate,
-  notifyChannels,
-}: TaskRouteDeps) {
-  /** Git requests being carried out, so a double click cannot push or comment twice. */
-  const deciding = new Set<string>()
-
-  /** A chat agent works in the task worktree, so it must be gone before the worktree is. */
-  const stopTaskChats = async (ws: Workspace, id: string): Promise<void> => {
-    await chatFor(ws).stop(id)
-    await liveTaskChats.get(taskChatKey(ws, id))?.()
-  }
-
+export function createTaskRoutes(deps: TaskRouteDeps) {
+  const { workspaces, runnerFor, chatFor, harnessFor, operatorAuthorized, resolveQuestionGate } =
+    deps
   return new Hono()
     .post('/api/repos/:repo/tasks/:id/stop', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
+      const { ws, task } = resolveTask(workspaces, repo, id)
       const { store } = ws
-      const task = store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
       if (isTerminal(task.state)) {
         return c.json({ error: `task ${id} is already in terminal state ${task.state}` }, 409)
       }
@@ -143,7 +101,6 @@ export function createTaskRoutes({
       void runnerFor(repo)?.stop(id)
       return c.json({ task: store.task(id) })
     })
-
     .post(
       '/api/repos/:repo/tasks',
       valid('param', RepoParam),
@@ -169,7 +126,6 @@ export function createTaskRoutes({
         return c.json({ id: result.taskId }, 201)
       },
     )
-
     .get(
       '/api/repos/:repo/tasks',
       valid('param', RepoParam),
@@ -181,15 +137,11 @@ export function createTaskRoutes({
         return c.json(ws.store.tasks(state ? { states: state, limit } : { limit }))
       },
     )
-
     .get('/api/repos/:repo/tasks/:id', valid('param', RepoTaskIdParam), (c) => {
       const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+      const { ws, task } = resolveTask(workspaces, repo, id)
       return c.json({ task, questions: ws.store.openQuestions(id) })
     })
-
     .get(
       '/api/repos/:repo/tasks/:id/agent-log',
       valid('param', RepoTaskIdParam),
@@ -201,124 +153,9 @@ export function createTaskRoutes({
         return c.json(ws.store.agentLog(id, attempt, untilSeq, limit, sinceSeq))
       },
     )
-
-    .post('/api/repos/:repo/tasks/:id/reclaim', valid('param', RepoTaskIdParam), async (c) => {
-      const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-      if (task.tracker === 'amagi')
-        return c.json({ error: 'Task has no tracker issue to reclaim' }, 409)
-      // A completed or abandoned run cannot come back: the tracker issue is
-      // closed and the runner will never claim it again. Everything else is
-      // restartable: the runner resumes the recorded worktree when present
-      // and starts from a fresh worktree otherwise.
-      if (task.state === 'done' || task.state === 'abandoned') {
-        return c.json({ error: `task ${id} is in terminal state ${task.state}` }, 409)
-      }
-      if (task.prNumber !== null) {
-        return c.json({ error: `task ${id} already has a pull request` }, 409)
-      }
-      // Stop any live run before making the task available for a manual launch.
-      const runner = runnerFor(repo)
-      if (runner !== undefined) {
-        try {
-          await runner.stop(id)
-        } catch (err) {
-          console.warn(`stop on reclaim ${id}: ${errMsg(err)}`)
-        }
-      }
-      // Best effort: the runner only re-claims issues the tracker sees as
-      // ready, so a lapsed or still-live claim is released for it to pick up.
-      try {
-        await ws.tracker.release(id)
-      } catch (err) {
-        console.warn(`release ${id}: ${errMsg(err)}`)
-      }
-      ws.store.append(id, { type: 'task.reclaimed' })
-      return c.json({ task: ws.store.task(id) })
-    })
-
-    .post('/api/repos/:repo/tasks/:id/reset', valid('param', RepoTaskIdParam), async (c) => {
-      const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-      if (task.tracker === 'amagi')
-        return c.json({ error: 'Start a new task to run this workflow again' }, 409)
-      if (!canReset(task.state, task.worktree !== null)) {
-        return c.json({ error: `task ${id} cannot be reset from state ${task.state}` }, 409)
-      }
-      const runner = runnerFor(repo)
-      if (runner !== undefined) {
-        try {
-          await runner.stop(id)
-        } catch (err) {
-          console.warn(`stop on reset ${id}: ${errMsg(err)}`)
-        }
-      }
-      const worktreeLease = await acquireSeat(`amagi-worktree:${ws.root}:${id}`)
-      try {
-        const current = ws.store.task(id)
-        if (!current) return c.json({ error: `unknown task ${id}` }, 404)
-        if (!canReset(current.state, current.worktree !== null)) {
-          return c.json({ error: `task ${id} cannot be reset from state ${current.state}` }, 409)
-        }
-        await stopTaskChats(ws, id)
-        // Unlike close, the worktree removal is not best effort: a surviving
-        // worktree or branch would be resumed by the next run, which is exactly
-        // what the reset promises not to do.
-        const pool = new WorktreePool({
-          repoRoot: ws.root,
-          worktreeRoot: ws.config.repo.worktreeRoot,
-          baseBranch: ws.config.repo.baseBranch,
-        })
-        const reserved = pool.reservation(id, current.title)
-        const resetWorktree =
-          current.worktree !== null ? { path: current.worktree, branch: current.branch } : reserved
-        if (resetWorktree !== null) {
-          try {
-            await removeWorktree(ws.store, id, {
-              repoRoot: ws.root,
-              path: resetWorktree.path,
-              branch: resetWorktree.branch,
-            })
-            if (reserved !== null && reserved.path === resetWorktree.path)
-              pool.recorded(reserved.branch)
-          } catch (err) {
-            return c.json({ error: `failed to remove worktree: ${errMsg(err)}` }, 500)
-          }
-        }
-        // The runner only claims ready issues, so a reset of a closed one would
-        // sit in claimed until the stall watcher parks it as closed remotely.
-        try {
-          const issue = await ws.tracker.get(id)
-          if (issue?.status === 'closed') await ws.tracker.setStatus(id, 'open')
-        } catch (err) {
-          return c.json({ error: `failed to reopen tracker issue: ${errMsg(err)}` }, 500)
-        }
-        try {
-          await ws.tracker.release(id)
-        } catch (err) {
-          console.warn(`release on reset ${id}: ${errMsg(err)}`)
-        }
-        // A beads gate blocks its task: one left open would keep the reset task
-        // out of the ready queue, so it could never be claimed again.
-        for (const question of ws.store.unansweredQuestions(id)) {
-          await resolveQuestionGate(ws.tracker, question.gateRef)
-        }
-        ws.store.append(id, { type: 'task.reset', reason: 'operator reset' })
-        return c.json({ task: ws.store.task(id) })
-      } finally {
-        worktreeLease.release()
-      }
-    })
-
     .post('/api/repos/:repo/tasks/:id/retry', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+      const { task } = resolveTask(workspaces, repo, id)
       // The runner's backoff only reacts to a wake-up while the task is
       // actually deferring a retry; anything else would mislead the operator.
       if (task.state !== 'retrying') {
@@ -330,12 +167,9 @@ export function createTaskRoutes({
       if (!result.ok) return c.json({ error: result.error }, result.status)
       return c.json({ taskId: result.taskId })
     })
-
     .post('/api/repos/:repo/tasks/:id/recheck', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+      const { ws, task } = resolveTask(workspaces, repo, id)
       // Only a task parked on its pull request has anything to re-check; the
       // sweep these states otherwise wait for is what this endpoint short-cuts.
       if (task.state !== 'pr_open' && task.state !== 'pr_flagged') {
@@ -356,31 +190,25 @@ export function createTaskRoutes({
       await reconcilePr(ws.store, driver, ws.tracker, ws.root, config.forge.remote, task)
       return c.json({ task: ws.store.task(id) })
     })
-
     .post('/api/repos/:repo/tasks/:id/redo-pr', valid('param', RepoTaskIdParam), (c) => {
       const { repo, id } = c.req.valid('param')
-      const ws = resolveWorkspace(workspaces, repo)
-      const task = ws.store.task(id)
-      if (!task) return c.json({ error: `unknown task ${id}` }, 404)
+      const { ws, task } = resolveTask(workspaces, repo, id)
       if (task.state !== 'pr_open') {
         return c.json({ error: `task ${id} has no open pull request (state ${task.state})` }, 409)
       }
       if (task.prNumber === null || task.worktree === null || !existsSync(task.worktree)) {
         return c.json({ error: `task ${id} has no worktree or pull request number to redo` }, 409)
       }
-      if (ws.prForge === null) return c.json({ error: `forge driver unavailable for ${repo}` }, 501)
       if (taskBusy(ws.store, id)) {
         return c.json({ error: `an agent is already working on ${id}` }, 409)
       }
-      const { driver, config } = ws.prForge(task.prUrl)
       // The rewrite streams into the task log; a failure lands there as an error.
       void redoPr(
         {
           store: ws.store,
           tracker: ws.tracker,
           harness: harnessFor(ws),
-          config,
-          forge: driver,
+          config: ws.config,
           repoRoot: ws.root,
         },
         id,
@@ -389,176 +217,6 @@ export function createTaskRoutes({
       )
       return c.json({ taskId: id }, 202)
     })
-
-    .post(
-      '/api/repos/:repo/tasks/:id/filed-as-error',
-      valid('param', RepoTaskIdParam),
-      async (c) => {
-        const { repo, id } = c.req.valid('param')
-        const ws = resolveWorkspace(workspaces, repo)
-        const task = ws.store.task(id)
-        if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-        if (task.tracker === 'amagi')
-          return c.json({ error: 'Task has no tracker issue to link to an error issue' }, 409)
-        // The error-task retry path applies to a task parked for attention with
-        // an error to carry; a bare park (e.g. no_pr) has nothing to rerun from.
-        if (task.state !== 'needs_human') {
-          return c.json({ error: `task ${id} is not waiting for human attention` }, 409)
-        }
-        const reason = task.statusReason
-        if (reason === null || reason.trim() === '') {
-          return c.json({ error: `task ${id} has no recorded error to file` }, 409)
-        }
-        const createCap = capabilityError(ws.tracker, 'create')
-        if (createCap !== null) return c.json({ error: createCap }, 501)
-        const depCap = capabilityError(ws.tracker, 'dependencies')
-        if (depCap !== null) return c.json({ error: depCap }, 501)
-        // The same failure on the same task must not stack a second error bead:
-        // filing twice (a repeated recovery, a double-click) reuses the open
-        // error task already recorded for this exact reason.
-        const prior = ws.store
-          .events({ taskId: id })
-          .filter(
-            (e): e is Extract<StoredEvent, { type: 'retry.filed_as_error' }> =>
-              e.type === 'retry.filed_as_error',
-          )
-          .findLast((e) => e.reason === reason)
-        const priorTask = prior === undefined ? null : await ws.tracker.get(prior.errorTaskId)
-        const errorTask =
-          priorTask !== null && priorTask.status !== 'closed'
-            ? priorTask
-            : await ws.tracker.createTask({
-                title: `Error: ${task.title}`,
-                description:
-                  `The task ${id} errored out while the agent was implementing it.\n\n` +
-                  `${reason}\n\n` +
-                  `Resolve this task to rerun ${id} once its root cause is fixed.`,
-                acceptanceCriteria: null,
-                priority: null,
-                // The error task is the operator's to resolve, not the agent's.
-                labels: [HUMAN_ONLY_LABEL],
-                dependencies: [],
-                parent: null,
-              })
-        // The original blocks on the error task, so the runner skips it until
-        // the error task resolves, then reruns it from its preserved worktree.
-        await ws.tracker.updateTask(id, { dependencies: { add: [errorTask.id], remove: [] } })
-        // Best effort: release the tracker claim so the unblocked task re-enters
-        // the ready queue once the error task is closed and the auto-pick loop
-        // reruns it. A hiccup here only delays the rerun, never loses the work.
-        try {
-          await ws.tracker.release(id)
-        } catch (err) {
-          console.warn(
-            `release on filed-as-error ${id}: ${err instanceof Error ? err.message : String(err)}`,
-          )
-        }
-        ws.store.append(id, {
-          type: 'retry.filed_as_error',
-          errorTaskId: errorTask.id,
-          reason,
-        })
-        return c.json({ task: ws.store.task(id), errorTask })
-      },
-    )
-
-    .post(
-      '/api/repos/:repo/tasks/:id/close',
-      valid('param', RepoTaskIdParam),
-      valid('json', CloseTaskBody),
-      async (c) => {
-        const { repo, id } = c.req.valid('param')
-        const { reason, to } = c.req.valid('json')
-        const ws = resolveWorkspace(workspaces, repo)
-        const task = ws.store.task(id)
-        if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-        // Instant close retires any in-flight or parked task; only a task
-        // already settled (done/abandoned) has nothing left to close.
-        if (
-          isTerminal(task.state) &&
-          task.state !== 'needs_human' &&
-          task.state !== 'no_pr' &&
-          task.state !== 'cancelled'
-        ) {
-          return c.json({ error: `task ${id} cannot be closed from state ${task.state}` }, 409)
-        }
-        // Only a parked no_pr/needs_human task can be marked done: the agent
-        // left no changes because the work was already satisfied.
-        if (to === 'done' && task.state !== 'needs_human' && task.state !== 'no_pr') {
-          return c.json({ error: `task ${id} cannot be marked done from state ${task.state}` }, 409)
-        }
-        // Closing a pr_flagged task retires its pointless pull request too: the
-        // watcher parked it because the diff is empty and a human is the only
-        // one who closes it. This is the one step that must not be best effort,
-        // else the task retires with the PR still open on the forge.
-        if (task.state === 'pr_flagged') {
-          if (ws.prForge === null) {
-            return c.json(
-              {
-                error: `task ${id} is pr_flagged but no forge driver is available to close its PR`,
-              },
-              501,
-            )
-          }
-          if (task.prNumber === null) {
-            return c.json({ error: `task ${id} is pr_flagged without a pull request number` }, 409)
-          }
-          try {
-            await ws.prForge(task.prUrl).driver.closePr(ws.root, task.prNumber, reason)
-          } catch (err) {
-            return c.json({ error: `failed to close pull request: ${errMsg(err)}` }, 502)
-          }
-        }
-        // Shut the worker down first: stop() kills the owned agent process and
-        // parks a live run in cancelled, releasing the tracker claim, so the
-        // close below retires it without racing the run. A task not running on
-        // this server's runner (CLI run, another server) is simply not stopped.
-        const runner = runnerFor(repo)
-        if (runner !== undefined) {
-          try {
-            await runner.stop(id)
-          } catch (err) {
-            console.warn(`stop on close ${id}: ${errMsg(err)}`)
-          }
-        }
-        await stopTaskChats(ws, id)
-        const afterStop = ws.store.task(id)
-        ws.store.append(id, {
-          type: 'task.state',
-          from: afterStop?.state ?? task.state,
-          to,
-          reason,
-        })
-        // Best effort like reconcile: the store is authoritative, so a git or
-        // tracker hiccup logs the failure instead of losing the operator's close.
-        if (afterStop !== null && afterStop.worktree !== null) {
-          const { worktree, branch } = afterStop
-          try {
-            await removeWorktree(ws.store, id, {
-              repoRoot: ws.root,
-              path: worktree,
-              branch: branch ?? null,
-            })
-          } catch (err) {
-            console.warn(`worktree removal on close ${id}: ${errMsg(err)}`)
-          }
-        }
-        try {
-          await ws.tracker.close(id, reason)
-        } catch (err) {
-          console.warn(`close ${id}: ${errMsg(err)}`)
-        }
-        if (task.state === 'pr_flagged' && ws.forge !== null && task.branch !== null) {
-          try {
-            await ws.forge.deleteBranch(ws.root, ws.config.forge.remote, task.branch)
-          } catch (err) {
-            console.warn(`branch removal on close ${id}: ${errMsg(err)}`)
-          }
-        }
-        return c.json({ task: ws.store.task(id) })
-      },
-    )
-
     .post(
       '/api/repos/:repo/tasks/:id/chat',
       valid('param', RepoTaskIdParam),
@@ -575,13 +233,15 @@ export function createTaskRoutes({
       },
     )
 
+    .route('/', createTaskLifecycleRoutes(deps))
+    .route('/', createTaskQuestionRoutes(deps))
+    .route('/', createTaskGitRoutes(deps))
     .get('/api/repos/:repo/runner', valid('param', RepoParam), async (c) => {
       const { repo } = c.req.valid('param')
       const service = runnerFor(repo)
       if (service === undefined) return c.json({ error: 'runner service is unavailable' }, 501)
       return c.json(await service.status())
     })
-
     .get('/api/repos/:repo/runner/options', valid('param', RepoParam), (c) => {
       const { repo } = c.req.valid('param')
       resolveWorkspace(workspaces, repo)
@@ -592,7 +252,6 @@ export function createTaskRoutes({
         default: null,
       })
     })
-
     .post('/api/repos/:repo/runs', valid('param', RepoParam), valid('json', RunBody), async (c) => {
       const { repo } = c.req.valid('param')
       const body = c.req.valid('json')
@@ -617,7 +276,6 @@ export function createTaskRoutes({
       if (!result.ok) return c.json({ error: result.error }, result.status)
       return c.json({ taskId: result.taskId }, 201)
     })
-
     .post('/api/repos/:repo/runs/:id/stop', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const service = runnerFor(repo)
@@ -626,7 +284,6 @@ export function createTaskRoutes({
       if (!result.ok) return c.json({ error: result.error }, result.status)
       return c.json({ taskId: result.taskId })
     })
-
     .post(
       '/api/repos/:repo/runs/:id/intervention',
       valid('param', RepoTaskIdParam),
@@ -641,262 +298,6 @@ export function createTaskRoutes({
         const result = runner.intervene(id, c.req.valid('json'))
         if (!result.ok) return c.json({ error: result.error }, result.status)
         return c.json({ taskId: result.taskId }, 202)
-      },
-    )
-
-    .post(
-      '/api/repos/:repo/tasks/:id/questions',
-      valid('param', RepoTaskIdParam),
-      valid('json', AskBody),
-      async (c) => {
-        const { repo, id } = c.req.valid('param')
-        const { question, options } = c.req.valid('json')
-        const ws = resolveWorkspace(workspaces, repo)
-        const task = ws.store.task(id)
-        if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-        if (!authorized(c, ws.store, id)) {
-          return c.json({ error: 'task token mismatch' }, 401)
-        }
-        if (!canTransition(task.state, 'awaiting_answer')) {
-          return c.json({ error: `task ${id} cannot take a question while ${task.state}` }, 409)
-        }
-        const questionId = crypto.randomUUID()
-        const gateRef = await openQuestionGate(ws.tracker, id, {
-          id: questionId,
-          text: question,
-          options,
-        })
-        askQuestion(ws.store, id, { id: questionId, text: question, options, gateRef })
-        void notifyChannels(
-          notify,
-          ws.store,
-          `question from ${id}`,
-          question,
-          ws.config.notify.desktopFailureAlerts,
-        )
-        return c.json({ task: ws.store.task(id), question: ws.store.question(questionId) }, 201)
-      },
-    )
-
-    .get(
-      '/api/repos/:repo/tasks/:id/questions/:questionId/await',
-      valid('param', RepoQuestionParam),
-      valid('query', AwaitQuery),
-      (c) => {
-        const { repo, id, questionId } = c.req.valid('param')
-        const ws = resolveWorkspace(workspaces, repo)
-        const { deadlineMs } = c.req.valid('query')
-        const question = ws.store.question(questionId)
-        if (!question) return c.json({ error: `unknown question ${questionId}` }, 404)
-        if (question.taskId !== id) {
-          return c.json({ error: `question ${questionId} does not belong to task ${id}` }, 404)
-        }
-        if (questionKind(questionId) !== 'agent' && !operatorAuthorized(c)) {
-          return c.json({ error: 'operator session required' }, 401)
-        }
-        if (!authorized(c, ws.store, id)) {
-          return c.json({ error: 'task token mismatch' }, 401)
-        }
-        // An answer that landed before the poll started is not lost.
-        if (question.resolvedAt !== null) return c.json({ question })
-
-        return new Promise<Response>((resolve) => {
-          let unsub: () => void = () => {}
-          let timer: ReturnType<typeof setTimeout> | null = null
-          function cleanup(): void {
-            if (timer !== null) clearTimeout(timer)
-            unsub()
-            c.req.raw.signal.removeEventListener('abort', cleanup)
-          }
-          unsub = ws.store.subscribe((event) => {
-            if (event.taskId !== id) return
-            const resolved =
-              (event.type === 'question.timedout' || event.type === 'question.answered') &&
-              event.questionId === questionId
-            if (!resolved) return
-            cleanup()
-            resolve(c.json({ question: ws.store.question(questionId) }))
-          })
-          timer = setTimeout(() => {
-            ws.store.append(id, { type: 'question.timedout', questionId })
-            cleanup()
-            resolve(c.json({ question: ws.store.question(questionId) }))
-          }, deadlineMs)
-          c.req.raw.signal.addEventListener('abort', cleanup, { once: true })
-        })
-      },
-    )
-
-    .post(
-      '/api/repos/:repo/tasks/:id/questions/:questionId/answer',
-      valid('param', RepoQuestionParam),
-      valid('json', AnswerBody),
-      async (c) => {
-        const { repo, id, questionId } = c.req.valid('param')
-        const { answer, via } = c.req.valid('json')
-        const ws = resolveWorkspace(workspaces, repo)
-        const task = ws.store.task(id)
-        if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-        if (!authorized(c, ws.store, id)) {
-          return c.json({ error: 'task token mismatch' }, 401)
-        }
-        const question = ws.store.question(questionId)
-        if (!question) return c.json({ error: `unknown question ${questionId}` }, 404)
-        if (question.taskId !== id) {
-          return c.json({ error: `question ${questionId} does not belong to task ${id}` }, 404)
-        }
-        const rejection = answerQuestion(ws.store, question, answer, via, operatorAuthorized(c))
-        if (rejection !== null) return c.json({ error: rejection.error }, rejection.status)
-        await resolveQuestionGate(ws.tracker, question.gateRef)
-        return c.json({ task: ws.store.task(id), question: ws.store.question(questionId) })
-      },
-    )
-
-    .post(
-      '/api/repos/:repo/tasks/:id/git-requests',
-      valid('param', RepoTaskIdParam),
-      valid('json', GitRequestBody),
-      async (c) => {
-        const { repo, id } = c.req.valid('param')
-        const { verb, message } = c.req.valid('json')
-        const ws = resolveWorkspace(workspaces, repo)
-        const task = ws.store.task(id)
-        if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-        if (!authorized(c, ws.store, id)) {
-          return c.json({ error: 'task token mismatch' }, 401)
-        }
-        if (task.worktree === null) {
-          return c.json({ error: `task ${id} has no worktree to commit` }, 409)
-        }
-        if (verb === 'merge-base') {
-          try {
-            const result = await mergeBaseForChat(
-              { config: ws.config, exec, repoRoot: ws.root },
-              task.worktree,
-            )
-            return c.json({ verb, result })
-          } catch (err) {
-            return c.json({ error: errMsg(err) }, 500)
-          }
-        }
-        if (verb !== 'commit') {
-          // Outward-facing: the operator approves it in the chat, and the
-          // result reaches the agent as its next chat message.
-          const requestId = crypto.randomUUID()
-          ws.store.append(id, {
-            type: 'git.request',
-            requestId,
-            verb,
-            ...(message === undefined ? {} : { message }),
-          })
-          return c.json(
-            {
-              verb,
-              requestId,
-              result: `requested ${verb}; it waits for the operator's approval in the chat. End your turn now: the decision and its result arrive as the next message.`,
-            },
-            202,
-          )
-        }
-        // The commit is synchronous, so it runs here and the sha returns in
-        // the same response; a separate await endpoint would add a round trip.
-        try {
-          const base = await diffBase(
-            exec,
-            task.worktree,
-            ws.config.forge.remote,
-            ws.config.repo.baseBranch,
-          )
-          const results = await checkWorktreeTooling(exec, task.worktree, base)
-          const ok = results.length === 0
-          ws.store.append(id, { type: 'checks.finished', ok, results })
-          if (!ok) {
-            return c.json(
-              { error: 'check tooling guard failed; repair and retry the commit', results },
-              409,
-            )
-          }
-          const staged = await stageAndCommit(
-            exec,
-            task,
-            task.worktree,
-            message ?? CHECKPOINT_COMMIT_SUMMARY,
-            {
-              harness: ws.config.harness.implement.kind,
-              model: ws.config.harness.implement.model ?? null,
-              effort: ws.config.harness.implement.effort ?? null,
-            },
-          )
-          if (!staged.committed) {
-            return c.json({ error: 'nothing to commit; the worktree is clean' }, 500)
-          }
-          ws.store.append(id, {
-            type: 'commit.created',
-            sha: staged.sha,
-            subject: `[${task.id}] ${task.title}`,
-          })
-          return c.json({ verb, sha: staged.sha })
-        } catch (err) {
-          return c.json({ error: errMsg(err) }, 500)
-        }
-      },
-    )
-
-    .post(
-      '/api/repos/:repo/tasks/:id/git-requests/:requestId/decision',
-      valid('param', RepoGitRequestParam),
-      valid('json', GitDecisionBody),
-      async (c) => {
-        const { repo, id, requestId } = c.req.valid('param')
-        const { approve } = c.req.valid('json')
-        const ws = resolveWorkspace(workspaces, repo)
-        const task = ws.store.task(id)
-        if (!task) return c.json({ error: `unknown task ${id}` }, 404)
-        let request: Extract<StoredEvent, { type: 'git.request' }> | null = null
-        for (const event of ws.store.events({
-          taskId: id,
-          limit: 100_000,
-          withoutAgentLog: true,
-        })) {
-          if (event.type === 'git.request' && event.requestId === requestId) request = event
-          if (event.type === 'git.request.decided' && event.requestId === requestId) {
-            return c.json({ error: `git request ${requestId} was already decided` }, 409)
-          }
-        }
-        if (request === null) return c.json({ error: `unknown git request ${requestId}` }, 404)
-        if (deciding.has(requestId)) {
-          return c.json({ error: `git request ${requestId} is already being carried out` }, 409)
-        }
-        let result: string
-        let ok = true
-        if (!approve) {
-          result = `the operator declined ${request.verb}`
-        } else {
-          deciding.add(requestId)
-          try {
-            result = await runApprovedGitRequest(
-              {
-                store: ws.store,
-                tracker: ws.tracker,
-                config: ws.config,
-                repoRoot: ws.root,
-                repoName: ws.name,
-                exec,
-                forge: ws.forge,
-              },
-              task,
-              request.verb,
-              request.message,
-            )
-          } catch (err) {
-            ok = false
-            result = `${request.verb} failed: ${errMsg(err)}`
-          } finally {
-            deciding.delete(requestId)
-          }
-        }
-        ws.store.append(id, { type: 'git.request.decided', requestId, approved: approve, result })
-        return c.json({ requestId, approved: approve, ok, result })
       },
     )
 }

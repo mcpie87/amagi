@@ -1,25 +1,29 @@
 #!/usr/bin/env bun
 import { loadGlobalConfig, setHarnessProcessCap } from '@amagi/core'
 import { defineCommand, runMain } from 'citty'
-import { addCommand } from './commands/add.ts'
-import { answerCommand } from './commands/answer.ts'
-import { askCommand } from './commands/ask.ts'
-import { attachCommand } from './commands/attach.ts'
-import { cleanCommand } from './commands/clean.ts'
-import { configCommand } from './commands/config.ts'
-import { gitRequestCommand } from './commands/git-request.ts'
-import { mergeablePrsCommand } from './commands/mergeable-prs.ts'
-import { newCommand } from './commands/new.ts'
-import { nodeCommand } from './commands/node.ts'
-import { removeCommand } from './commands/remove.ts'
-import { reposCommand } from './commands/repos.ts'
-import { reviewCommand } from './commands/review.ts'
-import { runCommand } from './commands/run.ts'
-import { serveCommand } from './commands/serve.ts'
-import { statusCommand } from './commands/status.ts'
-import { stopCommand } from './commands/stop.ts'
-import { triageCommand } from './commands/triage.ts'
-import { tuiCommand } from './commands/tui.ts'
+import {
+  addCommand,
+  answerCommand,
+  askCommand,
+  attachCommand,
+  cleanCommand,
+  configCommand,
+  gitRequestCommand,
+  mergeablePrsCommand,
+  removeCommand,
+  reposCommand,
+  reviewCommand,
+  runCommand,
+  stopCommand,
+  tuiCommand,
+} from './commands-a.ts'
+import {
+  newCommand,
+  nodeCommand,
+  serveCommand,
+  statusCommand,
+  triageCommand,
+} from './commands-b.ts'
 
 const main = defineCommand({
   meta: {

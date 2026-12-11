@@ -315,6 +315,21 @@ exec "$REAL_GIT" "$@"
  * Like the git shim this is defense-in-depth: an absolute path or a rewritten
  * PATH bypasses it.
  */
+function resolveSnippet(varName: string, bin: string): string {
+  return `if [ -z "$${varName}" ]; then
+  for d in $(printf '%s' "$PATH" | tr ':' ' '); do
+    [ -n "$d" ] || continue
+    if [ "$d" = "$SHIM_BIN" ]; then
+      continue
+    fi
+    if [ -x "$d/${bin}" ]; then
+      ${varName}="$d/${bin}"
+      break
+    fi
+  done
+fi`
+}
+
 function amagiShimScript(realAmagi: string, binDir: string): string {
   return `#!/bin/sh
 # amagi: shim for harness agents. Only 'ask' and 'git-request' are allowed.
@@ -323,18 +338,7 @@ set -u
 REAL_AMAGI='${realAmagi}'
 SHIM_BIN='${binDir}'
 
-if [ -z "$REAL_AMAGI" ]; then
-  for d in $(printf '%s' "$PATH" | tr ':' ' '); do
-    [ -n "$d" ] || continue
-    if [ "$d" = "$SHIM_BIN" ]; then
-      continue
-    fi
-    if [ -x "$d/amagi" ]; then
-      REAL_AMAGI="$d/amagi"
-      break
-    fi
-  done
-fi
+${resolveSnippet('REAL_AMAGI', 'amagi')}
 
 verb="\${1:-}"
 case "$verb" in
@@ -369,18 +373,7 @@ set -u
 REAL_BD='${realBd}'
 SHIM_BIN='${binDir}'
 
-if [ -z "$REAL_BD" ]; then
-  for d in $(printf '%s' "$PATH" | tr ':' ' '); do
-    [ -n "$d" ] || continue
-    if [ "$d" = "$SHIM_BIN" ]; then
-      continue
-    fi
-    if [ -x "$d/bd" ]; then
-      REAL_BD="$d/bd"
-      break
-    fi
-  done
-fi
+${resolveSnippet('REAL_BD', 'bd')}
 
 verb=''
 sub=''
@@ -450,14 +443,15 @@ exit 1
 export function prepareShim(): string {
   const dir = shimDir()
   mkdirSync(dir, { recursive: true })
-  const git = join(dir, 'git')
-  const amagi = join(dir, 'amagi')
-  const bd = join(dir, 'bd')
-  writeFileSync(git, gitShimScript(resolveBinary('git'), dir))
-  writeFileSync(amagi, amagiShimScript(resolveBinary('amagi'), dir))
-  writeFileSync(bd, bdShimScript(resolveBinary('bd'), dir))
-  chmodSync(git, 0o755)
-  chmodSync(amagi, 0o755)
-  chmodSync(bd, 0o755)
+  const scripts: Record<string, string> = {
+    git: gitShimScript(resolveBinary('git'), dir),
+    amagi: amagiShimScript(resolveBinary('amagi'), dir),
+    bd: bdShimScript(resolveBinary('bd'), dir),
+  }
+  for (const [name, script] of Object.entries(scripts)) {
+    const path = join(dir, name)
+    writeFileSync(path, script)
+    chmodSync(path, 0o755)
+  }
   return dir
 }

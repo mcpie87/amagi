@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { changesSinceBase } from './base-diff.ts'
 import type { Config } from './config.ts'
 import { forgeToken, gitTokenConfig } from './drivers/forge-cred.ts'
 import { amagiLabels, type PrDriver } from './drivers/pr.ts'
@@ -7,7 +8,6 @@ import type { Tracker, TrackerTask } from './drivers/types.ts'
 import { errMsg } from './errors.ts'
 import { canChatTask, type EventBody } from './events.ts'
 import { type Exec, execOk } from './exec.ts'
-import { changesSinceBase, formatPrBody } from './pr-body.ts'
 import type { ProjectedTask } from './project.ts'
 import { prTitle } from './prompt.ts'
 import type { Store } from './store/store.ts'
@@ -26,16 +26,30 @@ export type TaskChatHold =
   | { ok: true; task: TrackerTask; cwd: string; branch: string; prUrl: string | null }
   | { ok: false; status: 404 | 409; error: string }
 
+/** Env carrying the forge token for git in `cwd`, {} when no token applies. */
+async function tokenEnv(
+  deps: Pick<TaskChatDeps, 'config' | 'exec' | 'repoRoot'>,
+  cwd: string,
+): Promise<Record<string, string>> {
+  const { config, exec, repoRoot } = deps
+  return gitTokenConfig(
+    exec,
+    cwd,
+    config.forge.remote,
+    forgeToken(config.forge.kind, repoRoot),
+    config.forge.kind,
+  )
+}
+
 /** The verbs that leave the machine, so the operator approves each one in the chat. */
 export type ApprovalVerb = Extract<EventBody, { type: 'git.request' }>['verb']
 
 /**
- * Gives the operator's chat agent a worktree on `taskId` and keeps workers and
- * watchers off it. An unrun or parked task is claimed in the tracker and held
- * in `chatting`, which no stall watcher, lease reaper or worker touches; a
- * conflicted PR is held the same way so the conflict watcher leaves it to the
- * chat; an open PR is chatted on where it is. The recorded worktree is reused
- * whenever it is still on disk.
+ * Gives the operator's chat agent a worktree on `taskId` and keeps workers
+ * off it. An unrun or parked task is claimed in the tracker and held in
+ * `chatting`, which no lease reaper or worker touches; a conflicted PR is
+ * held the same way; an open PR is chatted on where it is. The recorded
+ * worktree is reused whenever it is still on disk.
  */
 export async function holdTaskForChat(deps: TaskChatDeps, taskId: string): Promise<TaskChatHold> {
   const { store, tracker, config } = deps
@@ -111,13 +125,7 @@ export async function holdTaskForChat(deps: TaskChatDeps, taskId: string): Promi
   })
   let worktree = onDisk
   if (worktree === null) {
-    const tokenCfg = await gitTokenConfig(
-      deps.exec,
-      deps.repoRoot,
-      config.forge.remote,
-      forgeToken(config.forge.kind, deps.repoRoot),
-      config.forge.kind,
-    )
+    const tokenCfg = await tokenEnv(deps, deps.repoRoot)
     // Without a token the local base branch is used so git never prompts.
     const fetched = Object.keys(tokenCfg).length > 0
     if (fetched) {
@@ -163,13 +171,7 @@ export async function mergeBaseForChat(
   cwd: string,
 ): Promise<string> {
   const { config, exec } = deps
-  const auth = await gitTokenConfig(
-    exec,
-    cwd,
-    config.forge.remote,
-    forgeToken(config.forge.kind, deps.repoRoot),
-    config.forge.kind,
-  )
+  const auth = await tokenEnv(deps, cwd)
   await execOk(exec, ['git', 'fetch', config.forge.remote, config.repo.baseBranch], {
     cwd,
     env: auth,
@@ -220,13 +222,7 @@ export async function runApprovedGitRequest(
   if (deps.forge === null) throw new Error('no forge is configured for this repository')
   const cwd = task.worktree
   if (task.prNumber !== null) {
-    const auth = await gitTokenConfig(
-      exec,
-      cwd,
-      config.forge.remote,
-      forgeToken(config.forge.kind, deps.repoRoot),
-      config.forge.kind,
-    )
+    const auth = await tokenEnv(deps, cwd)
     await assertSafePushDestination(exec, cwd, config.forge.remote, task.branch, auth)
     await execOk(exec, ['git', 'push', config.forge.remote, task.branch], { cwd, env: auth })
     if (task.state === 'chatting') {
@@ -250,11 +246,7 @@ export async function runApprovedGitRequest(
     base: config.repo.baseBranch,
     remote: config.forge.remote,
     title: prTitle(issue),
-    body: formatPrBody(issue, changes, {
-      harness: config.harness.implement.kind,
-      model: config.harness.implement.model ?? null,
-      effort: config.harness.implement.effort ?? null,
-    }),
+    body: issue.description,
     labels: amagiLabels(issue.type),
   })
   store.append(task.id, { type: 'pr.created', url: pr.url, number: pr.number })

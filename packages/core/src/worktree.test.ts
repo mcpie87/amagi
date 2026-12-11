@@ -10,26 +10,18 @@ import {
   createWorktree,
   type SetupReport,
   slugify,
-  taskIdFromBranch,
   worktreeDirName,
 } from './worktree.ts'
 
 describe('slugify', () => {
-  test('kebabs and truncates to five words', () => {
-    expect(slugify('Add an SSE endpoint to the dashboard server')).toBe('add-an-sse-endpoint-to')
-  })
-
-  test('strips punctuation without leaving separators behind', () => {
-    expect(slugify('Fix: worktree/branch naming (again!)')).toBe('fix-worktree-branch-naming-again')
-  })
-
-  test('folds Polish diacritics to ascii', () => {
-    expect(slugify('Popraw obsługę błędów sieci')).toBe('popraw-obsluge-bledow-sieci')
-  })
-
-  test('falls back rather than producing an empty slug', () => {
-    expect(slugify('???')).toBe('task')
-    expect(slugify('')).toBe('task')
+  test.each([
+    ['Add an SSE endpoint to the dashboard server', 'add-an-sse-endpoint-to'],
+    ['Fix: worktree/branch naming (again!)', 'fix-worktree-branch-naming-again'],
+    ['Popraw obsługę błędów sieci', 'popraw-obsluge-bledow-sieci'],
+    ['???', 'task'],
+    ['', 'task'],
+  ])('slugify %j', (title, slug) => {
+    expect(slugify(title)).toBe(slug)
   })
 
   test('branch and directory names embed the task id', () => {
@@ -37,30 +29,6 @@ describe('slugify', () => {
     expect(worktreeDirName('amagi', 'bd-a1b2', 'Add SSE endpoint')).toBe(
       'amagi-bd-a1b2-add-sse-endpoint',
     )
-  })
-})
-
-describe('taskIdFromBranch', () => {
-  test('resolves the id by matching known ids, not the first hyphen', () => {
-    expect(taskIdFromBranch('amagi/am-3b8-schema-constrained-review', ['am-3b8', 'am-3b8.2'])).toBe(
-      'am-3b8',
-    )
-  })
-
-  test('prefers the longest matching id when a shorter one is also a prefix', () => {
-    expect(taskIdFromBranch('amagi/am-3b8-2-followup', ['am-3b8', 'am-3b8-2'])).toBe('am-3b8-2')
-  })
-
-  test('matches an id that is the whole branch suffix, with no slug', () => {
-    expect(taskIdFromBranch('amagi/am-3b8', ['am-3b8'])).toBe('am-3b8')
-  })
-
-  test('returns null when nothing in the branch is a known id', () => {
-    expect(taskIdFromBranch('amagi/am-3b8-schema-constrained-review', ['am-9ml'])).toBeNull()
-  })
-
-  test('returns null for a branch outside the amagi/ namespace', () => {
-    expect(taskIdFromBranch('feature/manual-branch', ['am-3b8'])).toBeNull()
   })
 })
 
@@ -84,14 +52,15 @@ describe('createWorktree', () => {
     rmSync(wtRoot, { recursive: true, force: true })
   })
 
-  const create = (title = 'Add SSE endpoint') =>
+  const create = (extra: Partial<Parameters<typeof createWorktree>[0]> = {}) =>
     createWorktree({
       repoRoot: repo,
       repoName: 'amagi',
       taskId: 'bd-a1b2',
-      title,
+      title: 'Add SSE endpoint',
       baseBranch: 'main',
       worktreeRoot: wtRoot,
+      ...extra,
     })
 
   test('creates a branch and a checked out directory', async () => {
@@ -125,15 +94,7 @@ describe('createWorktree', () => {
   })
 
   test('runs the setup command inside the worktree, not the repo', async () => {
-    const wt = await createWorktree({
-      repoRoot: repo,
-      repoName: 'amagi',
-      taskId: 'bd-a1b2',
-      title: 'Add SSE endpoint',
-      baseBranch: 'main',
-      worktreeRoot: wtRoot,
-      setupCmd: 'pwd > where.txt',
-    })
+    const wt = await create({ setupCmd: 'pwd > where.txt' })
     const where = await Bun.file(join(wt.path, 'where.txt')).text()
     expect(where.trim()).toContain('bd-a1b2')
     expect(existsSync(join(repo, 'where.txt'))).toBe(false)
@@ -143,13 +104,7 @@ describe('createWorktree', () => {
     const reports: SetupReport[] = []
     const started: string[] = []
     await expect(
-      createWorktree({
-        repoRoot: repo,
-        repoName: 'amagi',
-        taskId: 'bd-a1b2',
-        title: 'Add SSE endpoint',
-        baseBranch: 'main',
-        worktreeRoot: wtRoot,
+      create({
         setupCmd: 'echo resolving; echo no lockfile >&2; exit 3',
         onSetupStarted: (command) => started.push(command),
         onSetupFinished: (report) => reports.push(report),
@@ -163,16 +118,7 @@ describe('createWorktree', () => {
     expect(reports[0]?.durationMs).toBeGreaterThanOrEqual(0)
   })
 
-  const failingSetup = () =>
-    createWorktree({
-      repoRoot: repo,
-      repoName: 'amagi',
-      taskId: 'bd-a1b2',
-      title: 'Add SSE endpoint',
-      baseBranch: 'main',
-      worktreeRoot: wtRoot,
-      setupCmd: 'exit 3',
-    })
+  const failingSetup = () => create({ setupCmd: 'exit 3' })
 
   test('a failing setup removes the worktree and branch it added', async () => {
     await expect(failingSetup()).rejects.toThrow()
@@ -228,15 +174,7 @@ describe('createWorktree', () => {
     })
 
     test('scopes the persona to the worktree, leaving the repo identity alone', async () => {
-      const wt = await createWorktree({
-        repoRoot: repo,
-        repoName: 'amagi',
-        taskId: 'bd-a1b2',
-        title: 'Add SSE endpoint',
-        baseBranch: 'main',
-        worktreeRoot: wtRoot,
-        persona: 'agent',
-      })
+      const wt = await create({ persona: 'agent' })
       writeFileSync(join(wt.path, 'work.txt'), 'x\n')
       await execOk(exec, ['git', 'add', '-A'], { cwd: wt.path })
       await execOk(exec, ['git', 'commit', '-q', '-m', 'work'], { cwd: wt.path })
@@ -249,17 +187,7 @@ describe('createWorktree', () => {
     })
 
     test('a missing persona fails loudly', async () => {
-      expect(
-        createWorktree({
-          repoRoot: repo,
-          repoName: 'amagi',
-          taskId: 'bd-a1b2',
-          title: 'Add SSE endpoint',
-          baseBranch: 'main',
-          worktreeRoot: wtRoot,
-          persona: 'nobody',
-        }),
-      ).rejects.toThrow(/persona not found/)
+      expect(create({ persona: 'nobody' })).rejects.toThrow(/persona not found/)
     })
 
     test('registry identity overrides the repo persona and stays out of shared config', async () => {
@@ -285,13 +213,9 @@ describe('createWorktree', () => {
           ],
           process.env.AMAGI_REGISTRY,
         )
-        const wt = await createWorktree({
-          repoRoot: repo,
-          repoName: 'amagi',
+        const wt = await create({
           taskId: 'bd-registry-identity',
           title: 'Registry identity',
-          baseBranch: 'main',
-          worktreeRoot: wtRoot,
           persona: 'agent',
         })
         writeFileSync(join(wt.path, 'identity.txt'), 'identity\n')

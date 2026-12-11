@@ -204,7 +204,7 @@ export function worktreeAttachments(worktree: string): string[] {
     .sort()
 }
 
-export function removeWorktreeAttachments(worktree: string): void {
+function removeWorktreeAttachments(worktree: string): void {
   rmSync(join(worktree, ATTACHMENTS_DIR), { recursive: true, force: true })
 }
 

@@ -63,7 +63,7 @@ Choose **All repositories** in the bottom-left selector to see tasks, runs, inbo
 
 The **Chat** page's harness and model controls open with curated, configured and cached choices immediately, without waiting for harness CLIs. Only the selected harness's model catalog refreshes in the background; cached choices and custom model IDs remain usable while it loads. The model picker includes fuzzy search, so typing part of a model name filters the available models.
 
-- **Overview** shows active runs, seat usage, needs-attention tasks, open questions and background watcher activity.
+- **Overview** shows active runs, seat usage, needs-attention tasks, open questions and live activity.
 - **Tasks** loads issues for the repository selected in the sidebar by default. Use the Tasks repository filter to browse another repository or choose **All repositories**. Tasks are grouped by stage, with search, stage filters, and create/edit modals. Clicking an issue opens its description, acceptance criteria, and tracker fields.
   Existing `/board` bookmarks redirect to **Tasks**.
 - **Inbox** shows readiness blockers, open questions, tasks needing attention, and human-only issues. The page opens without waiting for readiness checks; blockers appear when those checks finish. Its sidebar badge counts blockers, open questions, and tasks needing attention in the current repository scope.
@@ -73,7 +73,7 @@ The **Chat** page's harness and model controls open with curated, configured and
 - **Worker nodes** shows [execution node health and capacity](#execution-nodes) across all repositories.
 - **Worker profiles** (`/worker-profiles`) manages shared harness, model, and effort presets.
 - **Workflows** shares a workflow library across repositories.
-- **Settings** manages repository configuration, seats and watchers.
+- **Settings** manages repository configuration, seats and background sweeps.
 - **Task detail** shows the issue, worktree, live workflow steps, logs, review and PR. On wide screens, the **Run** tab places workflow steps, selected step output, and run details side by side. The step list shows each step's type, such as Agent, Human, or Terminal. Task state changes are recorded in **Activity**. Start a ready task with a saved workflow. Approve or reject the reviewed plan on the task page or in the Inbox.
 
 The dashboard streams events for a single repository and polls the board in **All repositories** mode. An open task detail still receives live events.
@@ -142,8 +142,7 @@ Every task moves through a fixed set of states (`packages/core/src/events.ts`), 
 | `reviewing` | A read-only agent reviews the current change | `fixing` (blocking findings), `checks` (review acceptable) |
 | `fixing` | The implementer answers findings and updates the change | `checks` |
 | `committed` | Changes committed to the branch | `pr_open` |
-| `pr_open` | Pull request opened against `repo.baseBranch` | `pr_flagged` |
-| `pr_flagged` | The PR's diff against base is empty; flagged with `amagi/needs-closing` and parked for the operator to close. Non-terminal: the watcher clears it back to `pr_open` if real commits arrive | `pr_open` |
+| `pr_open` | Pull request opened against `repo.baseBranch` | `pr_merge_conflict` |
 | `done` | Terminal: task complete | — |
 | `no_pr` | Terminal: the agent produced no changes, so the task looks already done or needs no PR. The reason is the agent's own explanation (asked of it when it left none), so the operator knows why. Surfaced to the user and **not closed until a human verifies and closes it explicitly** | — |
 | `needs_human` | Terminal: stuck, needs manual attention (failed workflow step, unresolved review, PR creation failure, agent crash, etc.) | - |
@@ -156,7 +155,7 @@ The runner stops before publishing when a required workflow step fails, protecte
 
 `amagi serve` reports runner availability (`GET /api/repos/:repo/runner`). To start a local task, send `POST /api/repos/:repo/runs` with `taskId`, `harness`, `model`, and either a saved `workflowId` or an inline `workflow`. `effort` is optional. For a saved issue-action workflow or one with declared inputs, send `taskId`, `workflowId`, and `inputs` instead. For an explicitly assigned run, see [Execution nodes](#execution-nodes). Only an enabled ready-issue trigger starts tasks without this request.
 
-`POST /api/repos/:repo/runs/:id/stop` stops a run owned by the server, kills its agent and releases the claim. A local run keeps its worktree for an explicit restart. A node run cleans up its attempt; it cannot resume that workspace. The server checks PR and MR status even when optional watchers are disabled.
+`POST /api/repos/:repo/runs/:id/stop` stops a run owned by the server, kills its agent and releases the claim. A local run keeps its worktree for an explicit restart. A node run cleans up its attempt; it cannot resume that workspace. The server checks PR and MR status even when optional background sweeps are disabled.
 
 If GitHub or another forge rejects its credentials, Amagi logs one warning
 per retry and backs off for that repository and remote, up to 15 minutes.
@@ -411,10 +410,10 @@ one to exit. Seat and process-slot waits have no default timeout: capacity
 contention does not park a task in `needs_human`, and stopping a queued launch
 still cancels it.
 
-Watcher settings use `[watchers.<kind>]` tables. Set defaults globally and
+Background sweep settings use `[watchers.<kind>]` tables. Set defaults globally and
 override them in a repo's `.amagi/config.toml` when needed. The `epicClose`
 and `beadsGc` kinds default to enabled. The registered-repository registry
-separately controls whether the server starts watchers for each repo.
+separately controls whether the server starts those sweeps for each repo.
 
 Every key below is optional; the table
 below gives the schema and defaults.
@@ -490,8 +489,8 @@ The server's registered-repository list is stored in
 Each new entry starts with `workers` and `watchers` paused until explicitly
 activated. Existing entries retain their participation flags; legacy entries
 without flags still default to `true`. `workers` controls whether that repository's tasks can be dispatched by
-the automatic queue; `watchers` controls whether its background pollers and
-watchers run. Change these flags in the dashboard's repository controls.
+the automatic queue; `watchers` controls whether its background sweeps
+(epic close, beads GC) run. Change these flags in the dashboard's repository controls.
 
 `loop.maxParallel` no longer sets capacity or creates that many workers. On
 the first `amagi serve` run when the global config has no worker table, Amagi
@@ -745,7 +744,7 @@ Three ways to attach:
 
 In the worktree, attachments live under `.amagi-attachments/<name>`, read-only (0444), excluded from git through the repo-local `info/exclude` (like `.amagi-tmp`), and never committed.
 
-The plan, implement, review, and mention fix-PR prompts point the agent at them, including when the task names a same-named file elsewhere (e.g. `../docs/x.html`). Conflict resolution, pointless-PR and redo-PR flows do not get attachments.
+The plan, implement, and review prompts point the agent at them, including when the task names a same-named file elsewhere (e.g. `../docs/x.html`). The redo-PR flow does not get attachments.
 
 ## Packages
 

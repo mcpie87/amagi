@@ -2,7 +2,14 @@ import type { AgentEvent } from '../../events.ts'
 import { CommandError, exec } from '../../exec.ts'
 import { parseModelLines } from '../../models.ts'
 import type { AgentProcess, AgentStartOptions, AgentUsage, Harness } from '../types.ts'
-import { renderToolResult, spawnAgent } from './spawn.ts'
+import {
+  binOf,
+  renderToolResult,
+  resultEvent,
+  spawnHarness,
+  stdinPrompt,
+  usageEvent,
+} from './spawn.ts'
 
 type ToolState = {
   status?: string
@@ -76,9 +83,7 @@ export class OpencodeTranslator {
   finalize(): AgentEvent[] {
     if (!this.sawAnyMessage) return []
     this.ok = true
-    return [
-      { kind: 'result', ok: this.ok, ...(this.summary === null ? {} : { summary: this.summary }) },
-    ]
+    return [resultEvent(this.ok, this.summary)]
   }
 
   private fromToolUse(part: Part): AgentEvent[] {
@@ -126,13 +131,7 @@ export class OpencodeTranslator {
     }
     return [
       { kind: 'context', tokens: inputTokens + cachedTokens + (part.tokens?.cache?.write ?? 0) },
-      {
-        kind: 'usage',
-        inputTokens,
-        outputTokens,
-        ...(cachedTokens === 0 ? {} : { cachedTokens }),
-        costUsd,
-      },
+      usageEvent({ inputTokens, outputTokens, cachedTokens, costUsd }),
     ]
   }
 }
@@ -150,7 +149,7 @@ export class OpencodeHarness implements Harness {
   private readonly seat: string | undefined
 
   constructor(opts: OpencodeHarnessOptions = {}) {
-    this.bin = [opts.bin ?? 'opencode'].flat()
+    this.bin = binOf(opts.bin, 'opencode')
     this.seat = opts.seat
   }
 
@@ -209,19 +208,13 @@ export class OpencodeHarness implements Harness {
    * PR context easily exceeds (E2BIG on spawn). opencode's `run` reads the
    * message from piped stdin when no positional is given.
    */
-  private static message(opts: AgentStartOptions): string {
-    return opts.systemPrompt ? `${opts.systemPrompt}\n\n${opts.prompt}` : opts.prompt
-  }
 
   private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
-    const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
-    opts = { ...opts, seat }
     const translator = new OpencodeTranslator()
-    return spawnAgent(argv, opts, translator, {
-      seat,
+    return spawnHarness(argv, opts, this.seat, this.kind, translator, {
+      model: () => null,
       finalize: () => translator.finalize(),
-      effort: opts.effort ?? null,
-      stdin: OpencodeHarness.message(opts),
+      stdin: stdinPrompt(opts),
       // spawnAgent layers this over opts.env, so opts.env is spread back in to keep it overridable.
       env: {
         OPENCODE_CONFIG_CONTENT: JSON.stringify({

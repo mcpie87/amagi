@@ -4,6 +4,7 @@ import { errMsg } from './errors.ts'
 import {
   Finding,
   FindingReply,
+  type FindingSeverity,
   findingSeverityAtOrAbove,
   type Finding as ReviewFinding,
   type ReviewStopReason,
@@ -12,27 +13,25 @@ import {
 } from './events.ts'
 import { attachmentsBlock, WHOLE_TASK_FINAL_MESSAGE } from './prompt.ts'
 import { reviewPrompt } from './review-pack.ts'
+import { parkAndResume, runAgentWithRetry } from './runner-agent-retry.ts'
 import {
   type AgentLease,
   type AgentRun,
   mergeFixRun,
   type ParkAndResumeDeps,
-  parkAndResume,
-  runAgentWithRetry,
   scopeImplementation,
   type TaskBudget,
   throwIfBudgetExhausted,
   throwIfCancelled,
-} from './runner-agent.ts'
+} from './runner-agent-types.ts'
 import { type NodeTaskWorkspace, TASK_SCRATCH_DIR } from './task-workspace.ts'
-import {
-  isWorkflowPark,
-  type WorkflowCustomRoute,
-  type WorkflowCustomStep,
-  type WorkflowNode,
-  type WorkflowRoute,
-  workflowRouteTarget,
-} from './workflow.ts'
+import { isWorkflowPark, workflowRouteTarget } from './workflow.ts'
+import type {
+  WorkflowCustomRoute,
+  WorkflowCustomStep,
+  WorkflowNode,
+  WorkflowRoute,
+} from './workflow-schema.ts'
 
 export type ReviewLoopDeps = ParkAndResumeDeps & {
   tracker: Tracker
@@ -83,8 +82,6 @@ export type ReviewPrSummary = {
     proposalId?: string
     proposalUrl?: string | null
   }[]
-  proposalCreationSupported: boolean
-  history: string
 }
 
 /**
@@ -119,11 +116,15 @@ function reviewTokens(events: StoredEvent[]): number {
   }, 0)
 }
 
+function isBlocking(finding: ReviewFinding, threshold: FindingSeverity): boolean {
+  return finding.scope === 'in-scope' && findingSeverityAtOrAbove(finding.severity, threshold)
+}
+
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
-export async function reviewWorkspace(
+async function reviewWorkspace(
   deps: ReviewLoopDeps,
   workspace: NodeTaskWorkspace,
   options: ReviewRoundOptions,
@@ -241,12 +242,8 @@ export async function reviewWorkspace(
     round,
     findings,
     blockingIds: findings
-      .filter(
-        (finding) =>
-          finding.scope === 'in-scope' &&
-          findingSeverityAtOrAbove(finding.severity, config.review.threshold),
-      )
-      .map((finding) => finding.id),
+      .filter((finding) => isBlocking(finding, config.review.threshold))
+      .map((f) => f.id),
     snapshot,
   })
   return { ok: true, findings, reviewerSession, snapshot, reason: null }
@@ -274,9 +271,11 @@ export async function reviewAndFix(
   let round = 0
   let tokenCount = 0
   const reviewStartSeq = store.events({ taskId: task.id, limit: 1_000_000 }).at(-1)?.seq ?? 0
+  const recount = () =>
+    reviewTokens(
+      store.events({ taskId: task.id, limit: 1_000_000 }).filter((e) => e.seq > reviewStartSeq),
+    )
   let latestFindings: ReviewFinding[] = []
-  const fixedIds = new Set<string>()
-  const withdrawnIds = new Set<string>()
   let unresolvedIds: string[] = []
   let failure: string | null = null
   let stopReason: ReviewStopReason | null = null
@@ -318,11 +317,7 @@ export async function reviewAndFix(
     }
     reviewerSession = result.reviewerSession
     snapshot = result.snapshot
-    tokenCount = reviewTokens(
-      store
-        .events({ taskId: task.id, limit: 1_000_000 })
-        .filter((event) => event.seq > reviewStartSeq),
-    )
+    tokenCount = recount()
     if (!result.ok) {
       failure = result.reason ?? 'reviewer failed to produce valid findings'
       unresolvedIds = [`review-failed-round-${round}`]
@@ -336,15 +331,8 @@ export async function reviewAndFix(
     }
 
     const findings = result.findings
-    const blocking = findings.filter(
-      (finding) =>
-        finding.scope === 'in-scope' &&
-        findingSeverityAtOrAbove(finding.severity, config.review.threshold),
-    )
+    const blocking = findings.filter((finding) => isBlocking(finding, config.review.threshold))
     latestFindings = findings
-    for (const prior of priorFindings) {
-      if (!findings.some((finding) => finding.id === prior.id)) withdrawnIds.add(prior.id)
-    }
     unresolvedIds = blocking.map((finding) => finding.id)
     const currentBlocking = [...unresolvedIds].sort()
     if (config.review.maxTokens > 0 && tokenCount > config.review.maxTokens) {
@@ -383,9 +371,7 @@ export async function reviewAndFix(
     previousBlocking = currentBlocking
     priorFindings = findings
     const optional = findings.filter(
-      (finding) =>
-        finding.scope === 'in-scope' &&
-        !findingSeverityAtOrAbove(finding.severity, config.review.threshold),
+      (finding) => finding.scope === 'in-scope' && !isBlocking(finding, config.review.threshold),
     )
     const schema = z.toJSONSchema(z.array(FindingReply))
     const replyFile = await workspace.reviewReplies(round, schema)
@@ -457,7 +443,6 @@ export async function reviewAndFix(
     store.append(task.id, { type: 'review.fixed', round, replies })
     deps.finishWorkflowStep(task.id, 'Fixed')
     priorReplies = replies
-    for (const reply of replies) if (reply.outcome === 'fixed') fixedIds.add(reply.id)
     const notes = await deps.runCustomWorkflowSteps(
       task.id,
       workspace,
@@ -467,10 +452,7 @@ export async function reviewAndFix(
       'Review fix finished',
     )
     if (notes === null || !(await verifyWorktree(deps, task.id, workspace, budget))) return null
-    const sinceReview = store
-      .events({ taskId: task.id, limit: 1_000_000 })
-      .filter((event) => event.seq > reviewStartSeq)
-    tokenCount = reviewTokens(sinceReview)
+    tokenCount = recount()
     if (config.review.maxTokens > 0 && tokenCount > config.review.maxTokens) {
       stopReason = 'tokens'
       break
@@ -481,10 +463,7 @@ export async function reviewAndFix(
     }
   }
 
-  const finalEvents = store
-    .events({ taskId: task.id, limit: 1_000_000 })
-    .filter((event) => event.seq > reviewStartSeq)
-  tokenCount = reviewTokens(finalEvents)
+  tokenCount = recount()
   store.append(task.id, {
     type: 'review.stopped',
     reason: stopReason ?? 'rounds',
@@ -507,21 +486,6 @@ export async function reviewAndFix(
   }
   deps.finishWorkflowStep(task.id, 'No blockers')
   deps.transition(task.id, 'checks')
-  const minorFindings = latestFindings.filter(
-    (finding) =>
-      finding.scope === 'in-scope' &&
-      !findingSeverityAtOrAbove(finding.severity, config.review.threshold),
-  )
-  const history = [
-    `Review rounds: ${round}.`,
-    fixedIds.size > 0 ? `Fixed: ${[...fixedIds].join(', ')}.` : 'Fixed: none.',
-    withdrawnIds.size > 0 ? `Withdrawn disputes: ${[...withdrawnIds].join(', ')}.` : '',
-    minorFindings.length > 0
-      ? `Remaining minors/nits: ${minorFindings.map((finding) => `${finding.id} ${finding.title}`).join('; ')}.`
-      : 'Remaining minors/nits: none.',
-  ]
-    .filter(Boolean)
-    .join('\n')
   return {
     run,
     findings: latestFindings,
@@ -540,8 +504,6 @@ export async function reviewAndFix(
       failureScenario: finding.failureScenario,
       ...(finding.covers === undefined ? {} : { covers: finding.covers }),
     })),
-    proposalCreationSupported: deps.tracker.capabilities.create,
-    history,
   }
 }
 

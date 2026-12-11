@@ -5,7 +5,7 @@ import { basename, dirname, join } from 'node:path'
 import { AsyncQueue } from './async-queue.ts'
 import { ATTACHMENTS_DIR } from './attachments.ts'
 import { Config } from './config.ts'
-import type { CreatePrOptions, PrComment, PrDriver, PrState, PullRequest } from './drivers/pr.ts'
+import type { CreatePrOptions, PrDriver, PrState, PullRequest } from './drivers/pr.ts'
 import type {
   AgentOutcome,
   AgentProcess,
@@ -33,12 +33,12 @@ import {
   type WorkspaceDelta,
 } from './task-workspace.ts'
 import { readUsageHold, usageHoldKey } from './usage-hold.ts'
+import { TaskWorkflow } from './workflow.ts'
 import {
-  TaskWorkflow,
   WORKFLOW_PLAN_QUESTION_PREFIX,
   WORKFLOW_ROLE_NODES,
   type WorkflowCustomStep,
-} from './workflow.ts'
+} from './workflow-schema.ts'
 import { excludeFromGit } from './worktree.ts'
 
 const TASK: TrackerTask = {
@@ -116,6 +116,7 @@ type VerifyTurn = 'viable' | 'not-viable' | Turn
 class FakeHarness implements Harness {
   readonly kind: string
   readonly calls: { resumeFrom: string | null; prompt: string; cwd: string }[] = []
+  readonly started: AgentStartOptions[] = []
   /** Viability-check runs are recorded here, separate from implementation calls. */
   readonly verifyCalls: { resumeFrom: string | null; prompt: string; cwd: string }[] = []
   /** Asks for a missing commit message, answered by `commitMessageTurn` without using `turns`. */
@@ -163,6 +164,7 @@ class FakeHarness implements Harness {
     const commitMessage = opts.prompt.includes('has no `### Commit message` section')
     const calls = verify ? this.verifyCalls : commitMessage ? this.commitMessageCalls : this.calls
     calls.push({ resumeFrom, prompt: opts.prompt, cwd: opts.cwd })
+    this.started.push(opts)
     const turn = verify
       ? this.verifyResponse
       : commitMessage
@@ -350,29 +352,8 @@ class FakePr implements PrDriver {
     return 'mergeable' as const
   }
 
-  async getPrDiff(_cwd: string, _number: number): Promise<string> {
-    return ''
-  }
-  async getPrChanges() {
-    return { baseSha: null, headSha: null, changedFiles: [], fileCount: 0 }
-  }
-
-  async listComments(_cwd: string, _number: number): Promise<PrComment[]> {
-    return []
-  }
-
   async postComment(_cwd: string, _number: number, _body: string): Promise<void> {}
-  async getPrBody(): Promise<string> {
-    return ''
-  }
-  async updatePr(
-    _cwd: string,
-    _number: number,
-    _update: { title: string; body: string },
-  ): Promise<void> {}
   async closePr(): Promise<void> {}
-  async addLabel(): Promise<void> {}
-  async removeLabel(): Promise<void> {}
   async deleteBranch(): Promise<void> {}
 }
 
@@ -537,6 +518,11 @@ const states = (taskId: string): (string | null | undefined)[] =>
     .filter((e) => e.type === 'task.state')
     .map((e) => (e as Extract<StoredEvent, { type: 'task.state' }>).to)
 
+const evts = <T extends EventType>(type: T, taskId = TASK.id) =>
+  store
+    .events({ taskId, limit: 999 })
+    .filter((e): e is Extract<StoredEvent, { type: T }> => e.type === type)
+
 const stateReason = (taskId: string): string =>
   store
     .events({ taskId, limit: 999 })
@@ -669,11 +655,26 @@ describe('Runner.runOnce', () => {
     position: { x: 25, y: 25 },
   })
 
+  const terminalStep = (
+    title: string,
+    next: string | undefined,
+    command: string,
+    failed?: string,
+  ): WorkflowCustomStep & { command: string } => ({
+    ...customStep(title, next, 'terminal'),
+    command,
+    ...(failed === undefined ? {} : { failed }),
+  })
+
+  const withGraph = (graph: Partial<(typeof workflow)['graph']>) =>
+    TaskWorkflow.parse({ ...workflow, graph: { ...workflow.graph, ...graph } })
+
   const makeWorkflowRunner = (
     harness: Harness,
     forge: PrDriver,
     selected = workflow,
     runExec: Exec = exec,
+    resume?: { handoff: string; restored: Set<string>; reviewer?: Harness },
   ) =>
     new Runner({
       store,
@@ -687,36 +688,16 @@ describe('Runner.runOnce', () => {
       repoName: 'demo',
       forge,
       workflow: selected,
+      ...(resume === undefined ? {} : { approvePlan: async () => true }),
       profileHarness: () => harness,
-      nodeWorkspace: gitNodeWorkspace(harness, config(), { terminalExec: runExec }),
+      nodeWorkspace:
+        resume === undefined
+          ? gitNodeWorkspace(harness, config(), { terminalExec: runExec })
+          : {
+              ...gitNodeWorkspace(harness, config(), { reviewer: resume.reviewer }),
+              resumed: { handoff: resume.handoff, restored: resume.restored },
+            },
       exec: runExec,
-    })
-  const makeResumedRunner = (
-    harness: Harness,
-    forge: PrDriver,
-    selected: TaskWorkflow,
-    resumed: { handoff: string; restored: Set<string> },
-    reviewer?: Harness,
-  ) =>
-    new Runner({
-      store,
-      tracker: new FakeTracker([TASK]),
-      harness,
-      config: config({
-        harness: { implement: { kind: 'codex', model: 'chosen-model', effort: 'high' } },
-        review: { maxRounds: 1 },
-      }),
-      repoRoot: repo,
-      repoName: 'demo',
-      forge,
-      workflow: selected,
-      approvePlan: async () => true,
-      profileHarness: () => harness,
-      nodeWorkspace: {
-        ...gitNodeWorkspace(harness, config(), { reviewer }),
-        resumed,
-      },
-      exec,
     })
   const approveWorkflow = async () => {
     await waitFor(() => store.task(TASK.id)?.state === 'awaiting_answer')
@@ -1081,15 +1062,14 @@ describe('Runner.runOnce', () => {
 
   test.each([true, false])('takes a direct Agent wire when the agent succeeds: %s', async (ok) => {
     const next = customStep('Next Agent')
-    const first = { ...customStep('Hello Agent', next.id), continueOnFailure: true }
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        customOnly: true,
-        routes: { start: first.id },
-        steps: [first, next],
-      },
+    const first: WorkflowCustomStep = {
+      ...customStep('Hello Agent', next.id),
+      continueOnFailure: true,
+    }
+    const selected = withGraph({
+      customOnly: true,
+      routes: { start: first.id },
+      steps: [first, next],
     })
     const harness = new FakeHarness(
       ok ? [{}] : [{ outcome: { ok: false, exitCode: 1, stderr: 'agent could not finish' } }],
@@ -1121,14 +1101,10 @@ describe('Runner.runOnce', () => {
   ])('resumed standalone run skips finished steps and $label', async ({ restored }) => {
     const second = customStep('Second step')
     const first = customStep('First step', second.id)
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        customOnly: true,
-        routes: { start: first.id },
-        steps: [first, second],
-      },
+    const selected = withGraph({
+      customOnly: true,
+      routes: { start: first.id },
+      steps: [first, second],
     })
     const seed = (event: Parameters<Store['append']>[1]) => store.append(TASK.id, event)
     seed({ type: 'task.created', title: TASK.title })
@@ -1181,7 +1157,7 @@ describe('Runner.runOnce', () => {
     seed({ type: 'workflow.finished', runSeq: run.seq, status: 'interrupted' })
 
     const harness = new FakeHarness([{}])
-    const runner = makeResumedRunner(harness, new FakePr(), selected, {
+    const runner = makeWorkflowRunner(harness, new FakePr(), selected, exec, {
       handoff: 'Second step was halfway through writing the file.',
       restored: restored ? new Set(['sess-old']) : new Set(),
     })
@@ -1256,13 +1232,11 @@ describe('Runner.runOnce', () => {
     const harness = new FakeHarness([writesAFile, { outcome: { summary: 'PR notes.' } }])
     const reviewer = new FakeHarness([{ outcome: { summary: '{"findings":[]}' } }])
     const forge = new FakePr()
-    const runner = makeResumedRunner(
-      harness,
-      forge,
-      TaskWorkflow.parse(selected),
-      { handoff: '', restored: new Set(['sess-old']) },
+    const runner = makeWorkflowRunner(harness, forge, TaskWorkflow.parse(selected), exec, {
+      handoff: '',
+      restored: new Set(['sess-old']),
       reviewer,
-    )
+    })
     const result = await runner.runClaimed(TASK)
 
     expect(result?.state).toBe('pr_open')
@@ -1275,31 +1249,12 @@ describe('Runner.runOnce', () => {
   })
 
   test('waits for approval before running the selected workflow through PR creation', async () => {
-    const verify = {
-      ...customStep('Verify greeting', 'checks', 'terminal'),
-      command: 'cat hello.txt',
-    }
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { ...workflow.graph.routes, implemented: verify.id, fixed: verify.id },
-        steps: [verify],
-      },
+    const verify = terminalStep('Verify greeting', 'checks', 'cat hello.txt')
+    const selected = withGraph({
+      routes: { ...workflow.graph.routes, implemented: verify.id, fixed: verify.id },
+      steps: [verify],
     })
-    const launches: AgentStartOptions[] = []
-    class WorkflowHarness extends FakeHarness {
-      override start(opts: AgentStartOptions): AgentProcess {
-        launches.push(opts)
-        return super.start(opts)
-      }
-
-      override resume(sessionId: string, opts: AgentStartOptions): AgentProcess {
-        launches.push(opts)
-        return super.resume(sessionId, opts)
-      }
-    }
-    const harness = new WorkflowHarness(
+    const harness = new FakeHarness(
       [
         { outcome: { summary: 'Add hello.txt with the greeting.' } },
         { outcome: { summary: 'The proposed change is sufficient.' } },
@@ -1404,10 +1359,10 @@ describe('Runner.runOnce', () => {
     expect(events.findLast((event) => event.type === 'workflow.finished')).toMatchObject({
       status: 'completed',
     })
-    expect(launches.map(({ model, effort }) => [model, effort])).toEqual(
+    expect(harness.started.map(({ model, effort }) => [model, effort])).toEqual(
       Array.from({ length: 7 }, () => ['chosen-model', 'high']),
     )
-    expect(launches.map(({ permissions }) => permissions)).toEqual([
+    expect(harness.started.map(({ permissions }) => permissions)).toEqual([
       'read-only',
       'read-only',
       'workspace-write',
@@ -1417,7 +1372,7 @@ describe('Runner.runOnce', () => {
       'read-only',
     ])
     expect(
-      launches.map(({ prompt }) =>
+      harness.started.map(({ prompt }) =>
         Object.values(workflow).find((text) => typeof text === 'string' && prompt.includes(text)),
       ),
     ).toEqual([
@@ -1463,18 +1418,10 @@ describe('Runner.runOnce', () => {
 
   test.each([0, 7])('follows independent terminal outcomes for exit code %i', async (exitCode) => {
     const fallback = customStep('Inspect failed report', 'checks')
-    const terminal = {
-      ...customStep('Build report', 'checks', 'terminal'),
-      command: 'build-report',
-      failed: fallback.id,
-    }
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { ...workflow.graph.routes, implemented: terminal.id, checksPassed: 'parkReview' },
-        steps: [terminal, fallback],
-      },
+    const terminal = terminalStep('Build report', 'checks', 'build-report', fallback.id)
+    const selected = withGraph({
+      routes: { ...workflow.graph.routes, implemented: terminal.id, checksPassed: 'parkReview' },
+      steps: [terminal, fallback],
     })
     const harness = new FakeHarness([{}, {}, writesAFile, {}])
     const forge = new FakePr()
@@ -1494,17 +1441,10 @@ describe('Runner.runOnce', () => {
   })
 
   test.each(['runner', 'store'])('cancels a running Terminal step through the %s', async (via) => {
-    const terminal = {
-      ...customStep('Run verification', 'checks', 'terminal'),
-      command: 'slow-verification',
-    }
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { ...workflow.graph.routes, implemented: terminal.id },
-        steps: [terminal],
-      },
+    const terminal = terminalStep('Run verification', 'checks', 'slow-verification')
+    const selected = withGraph({
+      routes: { ...workflow.graph.routes, implemented: terminal.id },
+      steps: [terminal],
     })
     const started = Promise.withResolvers<void>()
     const runExec: Exec = (cmd, opts) => {
@@ -1547,35 +1487,21 @@ describe('Runner.runOnce', () => {
   test('runs custom steps in wire order without replacing the implementation report or skipping gates', async () => {
     const clarify = customStep('Clarify proposal', 'approval')
     const audit = customStep('Audit proposal', clarify.id)
-    const check = {
-      ...customStep('Verify greeting', 'checks', 'terminal'),
-      command: 'test "$(cat hello.txt)" = finished',
-    }
+    const check = terminalStep('Verify greeting', 'checks', 'test "$(cat hello.txt)" = finished')
     const finish = customStep('Finish greeting', check.id)
     const amend = customStep('Amend greeting', finish.id)
     const verify = customStep('Verify draft', 'publish')
     const annotate = customStep('Annotate draft', verify.id)
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: {
-          ...workflow.graph.routes,
-          planReviewed: audit.id,
-          implemented: amend.id,
-          prPrepared: annotate.id,
-        },
-        steps: [verify, clarify, finish, annotate, amend, audit, check],
+    const selected = withGraph({
+      routes: {
+        ...workflow.graph.routes,
+        planReviewed: audit.id,
+        implemented: amend.id,
+        prPrepared: annotate.id,
       },
+      steps: [verify, clarify, finish, annotate, amend, audit, check],
     })
-    const customLaunches: AgentStartOptions[] = []
-    class CustomHarness extends FakeHarness {
-      override start(opts: AgentStartOptions): AgentProcess {
-        if (opts.prompt.includes('\n\nInstructions for ')) customLaunches.push(opts)
-        return super.start(opts)
-      }
-    }
-    const harness = new CustomHarness([
+    const harness = new FakeHarness([
       { outcome: { summary: 'Plan the change.' } },
       { outcome: { summary: 'Review the plan.' } },
       { outcome: { summary: 'The plan audit passed.' } },
@@ -1618,6 +1544,9 @@ describe('Runner.runOnce', () => {
     await approveWorkflow()
     expect((await pending)?.state).toBe('pr_open')
 
+    const customLaunches = harness.started.filter((opts) =>
+      opts.prompt.includes('\n\nInstructions for '),
+    )
     expect(customLaunches).toHaveLength(6)
     for (const [index, step] of [audit, clarify, amend, finish, annotate, verify].entries()) {
       expect(customLaunches[index]?.prompt).toContain(step.prompt)
@@ -1643,13 +1572,9 @@ describe('Runner.runOnce', () => {
   test('runs Start and Approved connections on opposite sides of plan approval', async () => {
     const start = customStep('Read background', 'plan')
     const approved = customStep('Notify operator', 'parkPlan')
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { ...workflow.graph.routes, start: start.id, approved: approved.id },
-        steps: [approved, start],
-      },
+    const selected = withGraph({
+      routes: { ...workflow.graph.routes, start: start.id, approved: approved.id },
+      steps: [approved, start],
     })
     const harness = new FakeHarness([{}, {}, {}, {}])
     const forge = new FakePr()
@@ -1667,17 +1592,10 @@ describe('Runner.runOnce', () => {
   })
 
   test('a Terminal step at Start can finish without entering the task pipeline', async () => {
-    const terminal = {
-      ...customStep('Print hello world', undefined, 'terminal'),
-      command: "echo 'hello world'",
-    }
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { start: terminal.id },
-        steps: [terminal],
-      },
+    const terminal = terminalStep('Print hello world', undefined, "echo 'hello world'")
+    const selected = withGraph({
+      routes: { start: terminal.id },
+      steps: [terminal],
     })
     const harness = new FakeHarness([])
     const forge = new FakePr()
@@ -1695,13 +1613,9 @@ describe('Runner.runOnce', () => {
 
   test('gives implementation the post-approval answer without changing the approved plan', async () => {
     const human = customStep('Choose greeting', 'implement', 'human')
-    const selected = TaskWorkflow.parse({
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { ...workflow.graph.routes, approved: human.id, clean: 'pullRequest' },
-        steps: [human],
-      },
+    const selected = withGraph({
+      routes: { ...workflow.graph.routes, approved: human.id, clean: 'pullRequest' },
+      steps: [human],
     })
     let implementation = ''
     const harness = new FakeHarness([
@@ -1738,19 +1652,12 @@ describe('Runner.runOnce', () => {
   })
 
   test('pauses for human custom steps and records terminal output in PR notes', async () => {
-    const terminal = {
-      ...customStep('Build report', 'publish', 'terminal'),
-      command: 'print-report',
-    }
+    const terminal = terminalStep('Build report', 'publish', 'print-report')
     const human = customStep('Operator note', terminal.id, 'human')
-    const selected = {
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: { ...workflow.graph.routes, clean: 'pullRequest' as const, prPrepared: human.id },
-        steps: [human, terminal],
-      },
-    }
+    const selected = withGraph({
+      routes: { ...workflow.graph.routes, clean: 'pullRequest' as const, prPrepared: human.id },
+      steps: [human, terminal],
+    })
     const harness = new FakeHarness([
       {},
       {},
@@ -1781,22 +1688,15 @@ describe('Runner.runOnce', () => {
   })
 
   test('fails a terminal custom step on a nonzero command exit', async () => {
-    const terminal = {
-      ...customStep('Failing command', 'publish', 'terminal'),
-      command: 'fail',
-    }
-    const selected = {
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: {
-          ...workflow.graph.routes,
-          clean: 'pullRequest' as const,
-          prPrepared: terminal.id,
-        },
-        steps: [terminal],
+    const terminal = terminalStep('Failing command', 'publish', 'fail')
+    const selected = withGraph({
+      routes: {
+        ...workflow.graph.routes,
+        clean: 'pullRequest' as const,
+        prPrepared: terminal.id,
       },
-    }
+      steps: [terminal],
+    })
     const harness = new FakeHarness([
       {},
       {},
@@ -1820,18 +1720,14 @@ describe('Runner.runOnce', () => {
   test('stops after a failed custom implemented step', async () => {
     const unreached = customStep('Unreached step', 'checks')
     const failing = customStep('Failing step', unreached.id)
-    const selected = {
-      ...workflow,
-      graph: {
-        ...workflow.graph,
-        routes: {
-          ...workflow.graph.routes,
-          clean: 'pullRequest' as const,
-          implemented: failing.id,
-        },
-        steps: [failing, unreached],
+    const selected = withGraph({
+      routes: {
+        ...workflow.graph.routes,
+        clean: 'pullRequest' as const,
+        implemented: failing.id,
       },
-    }
+      steps: [failing, unreached],
+    })
     const harness = new FakeHarness([
       {},
       {},
@@ -1855,14 +1751,10 @@ describe('Runner.runOnce', () => {
     const phase = isCustom ? custom.title : 'implement'
     const pausedAt = isCustom ? 4 : 3
     const selected = isCustom
-      ? {
-          ...workflow,
-          graph: {
-            ...workflow.graph,
-            routes: { ...workflow.graph.routes, implemented: custom.id },
-            steps: [custom],
-          },
-        }
+      ? withGraph({
+          routes: { ...workflow.graph.routes, implemented: custom.id },
+          steps: [custom],
+        })
       : workflow
     const stopStarted = Promise.withResolvers<void>()
     const processExited = Promise.withResolvers<AgentOutcome>()
@@ -2037,20 +1929,6 @@ describe('Runner.runOnce', () => {
       { events: said },
       writesAFile,
     ])
-    const models: (string | undefined)[] = []
-    const profiled: Harness = {
-      kind: harness.kind,
-      start: (opts) => {
-        models.push(opts.model)
-        return harness.start(opts)
-      },
-      resume: (sessionId, opts) => {
-        models.push(opts.model)
-        return harness.resume(sessionId, opts)
-      },
-      listModels: async () => [],
-      listEfforts: async () => [],
-    }
     const runner = new Runner({
       store,
       tracker: new FakeTracker([TASK]),
@@ -2066,7 +1944,7 @@ describe('Runner.runOnce', () => {
       }),
       repoRoot: repo,
       repoName: 'demo',
-      nodeWorkspace: gitNodeWorkspace(profiled),
+      nodeWorkspace: gitNodeWorkspace(harness),
       forge: new FakePr(),
       workflow: {
         ...workflow,
@@ -2078,7 +1956,7 @@ describe('Runner.runOnce', () => {
     await approveWorkflow()
     await pending
 
-    expect(models.slice(0, 2)).toEqual(['think-model', 'build-model'])
+    expect(harness.started.slice(0, 2).map((o) => o.model)).toEqual(['think-model', 'build-model'])
     const profiles = store
       .events({ taskId: TASK.id, limit: 999 })
       .flatMap((event) => (event.type === 'agent.started' ? [event.profile] : []))
@@ -2178,7 +2056,7 @@ describe('Runner.runOnce', () => {
     ).toBe(false)
   })
 
-  test('files uncovered follow-ups once and links both proposals and covered issues in the PR', async () => {
+  test('files uncovered follow-ups once and links the proposal to the PR', async () => {
     class CreatingTracker extends FakeTracker {
       override readonly capabilities: TrackerCapabilities = {
         create: true,
@@ -2252,8 +2130,6 @@ describe('Runner.runOnce', () => {
     expect(tracker.created[0]?.input.description).toContain('src/cache.ts:12')
     expect(tracker.created[0]?.input.description).toContain('Source task: bd-a1b2')
     expect(tracker.created[0]?.task.description).toContain('https://example.com/demo/pull/7')
-    expect(forge.calls[0]?.body).toContain('bd-proposal')
-    expect(forge.calls[0]?.body).toContain('bd-existing')
     expect(types(TASK.id)).toContain('review.proposal-filed')
   })
 
@@ -2286,7 +2162,6 @@ describe('Runner.runOnce', () => {
     expect(result?.state).toBe('pr_open')
     expect(types(TASK.id)).toContain('review.fixed')
     expect(reviewer.calls[1]?.opts.prompt).toContain('Implementer replies:')
-    expect(forge.calls[0]?.body).toContain('Fixed: F-1.')
   })
 
   test('review fix replies go through a git-excluded worktree dir that never reaches the commit', async () => {
@@ -2548,7 +2423,6 @@ describe('Runner.runOnce', () => {
       unresolvedIds: [],
     })
     expect(forge.calls).toHaveLength(1)
-    expect(forge.calls[0]?.body).toContain('Fixed: F-RANGE-1.')
   })
 
   test('counts a fresh final pass as a review round', async () => {
@@ -2613,45 +2487,39 @@ describe('Runner.runOnce', () => {
     ).toMatchObject({ reason: 'acceptable', unresolvedIds: [] })
   })
 
-  test('parks without committing after the round limit', async () => {
-    const forge = new FakePr()
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      new FakeHarness([writesAFile]),
-      reviewConfig({ maxRounds: 1 }),
-      forge,
-      exec,
-      undefined,
-      new ReviewHarness([JSON.stringify([finding])]),
-    ).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    expect(stateReason(TASK.id)).toStartWith('review ended unresolved (rounds): F-1')
-    expect(
-      store.events({ taskId: TASK.id }).find((event) => event.type === 'review.stopped'),
-    ).toMatchObject({ reason: 'rounds', unresolvedIds: ['F-1'], findings: [finding] })
-    expect(types(TASK.id)).not.toContain('commit.created')
-    expect(forge.calls).toHaveLength(0)
-  })
-
-  test('parks without committing after the review token limit', async () => {
-    const forge = new FakePr()
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      new FakeHarness([writesAFile]),
-      reviewConfig({ maxTokens: 1 }),
-      forge,
-      exec,
-      undefined,
-      new ReviewHarness([JSON.stringify([finding])]),
-    ).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    expect(
-      store.events({ taskId: TASK.id }).find((event) => event.type === 'review.stopped'),
-    ).toMatchObject({ reason: 'tokens' })
-    expect(forge.calls).toHaveLength(0)
-  })
+  for (const { name, cfg, reason } of [
+    { name: 'round limit', cfg: reviewConfig({ maxRounds: 1 }), reason: 'rounds' },
+    { name: 'review token limit', cfg: reviewConfig({ maxTokens: 1 }), reason: 'tokens' },
+    {
+      name: 'review cost is exhausted',
+      cfg: reviewConfig({}, { maxCostUsd: 0.005 }),
+      reason: 'cost',
+    },
+  ]) {
+    test(`parks without committing after the ${name}`, async () => {
+      const forge = new FakePr()
+      const result = await makeRunner(
+        new FakeTracker([TASK]),
+        new FakeHarness([writesAFile]),
+        cfg,
+        forge,
+        exec,
+        undefined,
+        new ReviewHarness([JSON.stringify([finding])]),
+      ).runClaimed(TASK)
+      expect(result?.state).toBe('needs_human')
+      if (reason === 'rounds') {
+        expect(stateReason(TASK.id)).toStartWith('review ended unresolved (rounds): F-1')
+        expect(evts('review.stopped')[0]).toMatchObject({
+          reason,
+          unresolvedIds: ['F-1'],
+          findings: [finding],
+        })
+      } else expect(evts('review.stopped')[0]).toMatchObject({ reason })
+      expect(types(TASK.id)).not.toContain('commit.created')
+      expect(forge.calls).toHaveLength(0)
+    })
+  }
 
   test('parks without committing when blocking findings make no progress', async () => {
     const forge = new FakePr()
@@ -2683,25 +2551,6 @@ describe('Runner.runOnce', () => {
       store.events({ taskId: TASK.id }).find((event) => event.type === 'review.stopped'),
     ).toMatchObject({ reason: 'no-progress', unresolvedIds: ['F-1'] })
     expect(types(TASK.id)).not.toContain('commit.created')
-    expect(forge.calls).toHaveLength(0)
-  })
-
-  test('parks without committing when review cost is exhausted', async () => {
-    const forge = new FakePr()
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      new FakeHarness([writesAFile]),
-      reviewConfig({}, { maxCostUsd: 0.005 }),
-      forge,
-      exec,
-      undefined,
-      new ReviewHarness([JSON.stringify([finding])]),
-    ).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    expect(
-      store.events({ taskId: TASK.id }).find((event) => event.type === 'review.stopped'),
-    ).toMatchObject({ reason: 'cost' })
     expect(forge.calls).toHaveLength(0)
   })
 
@@ -2750,107 +2599,11 @@ describe('Runner.runOnce', () => {
 
     expect(pr.calls).toHaveLength(1)
     expect(pr.calls[0]?.title).toBe('[bd-a1b2] Add a greeting file')
-    expect(pr.calls[0]?.body).toContain('## ✨ Add a greeting file')
-    expect(pr.calls[0]?.body).toContain('**Task:** `bd-a1b2`')
-    expect(pr.calls[0]?.body).toContain('Write `hello.txt`')
-    expect(pr.calls[0]?.body).toContain('- `hello.txt` +1 -0')
+    expect(pr.calls[0]?.body).toStartWith('Write hello.txt')
     expect(pr.calls[0]?.base).toBe('main')
     expect(pr.calls[0]?.branch).toContain('amagi/')
     const created = store.events({ taskId: TASK.id }).find((e) => e.type === 'pr.created')
     expect(created?.type === 'pr.created' && created.url).toBe('https://example.com/demo/pull/7')
-  })
-
-  test('the PR body carries the implement run model and effort', async () => {
-    const pr = new FakePr()
-    await makeRunner(
-      new FakeTracker([TASK]),
-      new FakeHarness([{ ...writesAFile, model: 'claude-sonnet-5', effort: 'high' }]),
-      config(),
-      pr,
-    ).runClaimed(TASK)
-
-    expect(pr.calls[0]?.body).toContain(
-      '<sub>Generated by amagi · claude · claude-sonnet-5 · effort high</sub>',
-    )
-  })
-
-  test('builds the PR body from a re-fetched task description', async () => {
-    const tracker = new FakeTracker([TASK])
-    tracker.freshTask = { ...TASK, description: 'Write hello.txt\n\n### How to use\n\nRun `hello`' }
-    const pr = new FakePr()
-    await makeRunner(tracker, new FakeHarness([writesAFile]), config(), pr).runClaimed(TASK)
-
-    expect(pr.calls[0]?.body).toContain('### 🚀 How to use')
-    expect(pr.calls[0]?.body).toContain('Run `hello`')
-  })
-
-  test('renders the agent-authored conclusion after the changed-files list', async () => {
-    const tracker = new FakeTracker([TASK])
-    tracker.freshTask = {
-      ...TASK,
-      description: 'Write hello.txt\n\n### Conclusion\n\nAdded hello.txt with a greeting.',
-    }
-    const pr = new FakePr()
-    await makeRunner(tracker, new FakeHarness([writesAFile]), config(), pr).runClaimed(TASK)
-
-    const body = pr.calls[0]?.body ?? ''
-    expect(body.indexOf('### 🛠️ What changed')).toBeLessThan(body.indexOf('### 🧠 Conclusion'))
-    expect(body).toContain('### 🧠 Conclusion')
-    expect(body).toContain('Added `hello.txt` with a greeting.')
-  })
-
-  test('takes the sections from the final message and keeps them out of the summary', async () => {
-    const pr = new FakePr()
-    await makeRunner(
-      new FakeTracker([{ ...TASK, description: '' }]),
-      new FakeHarness([
-        {
-          ...writesAFile,
-          outcome: {
-            summary:
-              'Wrote the greeting.\n\n### How to use\n\nRun `hello`\n\n### Conclusion\n\nOnly hello.txt changed.',
-          },
-        },
-      ]),
-      config(),
-      pr,
-    ).runClaimed({ ...TASK, description: '' })
-
-    const body = pr.calls[0]?.body ?? ''
-    expect(body).toContain('### 📝 Summary\n\nWrote the greeting.\n\n### 🚀 How to use')
-    expect(body).toContain('### 🧠 Conclusion\n\nOnly `hello.txt` changed.')
-    expect(body.match(/Conclusion/g)).toHaveLength(1)
-  })
-
-  test('falls back to the run summary when the agent wrote no conclusion', async () => {
-    const pr = new FakePr()
-    await makeRunner(
-      new FakeTracker([TASK]),
-      new FakeHarness([
-        { ...writesAFile, outcome: { summary: 'wrote hello.txt, fixed the greeting' } },
-      ]),
-      config(),
-      pr,
-    ).runClaimed(TASK)
-
-    const body = pr.calls[0]?.body ?? ''
-    expect(body).toContain('### 🧠 Conclusion')
-    expect(body).toContain('wrote `hello.txt`, fixed the greeting')
-  })
-
-  test('a task with no description still gets a summary section from the agent run summary', async () => {
-    const pr = new FakePr()
-    await makeRunner(
-      new FakeTracker([{ ...TASK, description: '' }]),
-      new FakeHarness([
-        { ...writesAFile, outcome: { summary: 'Dedup by exact comment id, not by watermark' } },
-      ]),
-      config(),
-      pr,
-    ).runClaimed({ ...TASK, description: '' })
-
-    expect(pr.calls[0]?.body).toContain('### 📝 Summary')
-    expect(pr.calls[0]?.body).toContain('Dedup by exact comment id, not by watermark')
   })
 
   test('a committed task whose diff against base is empty goes to no_pr without a PR', async () => {
@@ -2955,27 +2708,29 @@ describe('Runner.runOnce', () => {
     )
   })
 
-  test('a failed agent with no stderr or summary mines the last assistant text as the reason', async () => {
-    const harness = new FakeHarness([
-      {
+  type MiningCase = {
+    name: string
+    turn: Turn
+    cfg?: ReturnType<typeof config>
+    contains: string[]
+    notContains?: string[]
+  }
+  for (const { name, turn, cfg, contains, notContains } of [
+    {
+      name: 'mines the last assistant text when there is no stderr or summary',
+      turn: {
         events: [
           { kind: 'text', text: 'I cannot finish: the registry is unreachable' },
           { kind: 'tool_result', name: 'Bash', ok: true, output: 'ok' },
         ],
         outcome: { ok: false, exitCode: 1, summary: null, stderr: '' },
       },
-    ])
-    const result = await makeRunner(new FakeTracker([TASK]), harness).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    const reason = stateReason(TASK.id)
-    expect(reason).toContain('registry is unreachable')
-    expect(reason).not.toContain('exit 1')
-  })
-
-  test('a failed agent prefers the harness result message over stream noise', async () => {
-    const harness = new FakeHarness([
-      {
+      contains: ['registry is unreachable'],
+      notContains: ['exit 1'],
+    },
+    {
+      name: 'prefers the harness result message over stream noise',
+      turn: {
         events: [
           { kind: 'text', text: 'working on it' },
           { kind: 'tool_result', name: 'Bash', ok: false, output: 'disk full' },
@@ -2983,45 +2738,36 @@ describe('Runner.runOnce', () => {
         ],
         outcome: { ok: false, exitCode: 1, summary: null, stderr: '' },
       },
-    ])
-    // "hit the turn limit" is a session-limit pattern, so without disabling
-    // retries the run would back off instead of escalating to needs_human.
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
-      config({ loop: { maxRetries: 0 } }),
-    ).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    expect(stateReason(TASK.id)).toContain('the test database needs manual migration')
-  })
-
-  test('a failed agent falls back to the failing tool output when there is no result or text', async () => {
-    const harness = new FakeHarness([
-      {
+      // "hit the turn limit" is a session-limit pattern, so without disabling
+      // retries the run would back off instead of escalating to needs_human.
+      cfg: config({ loop: { maxRetries: 0 } }),
+      contains: ['the test database needs manual migration'],
+    },
+    {
+      name: 'falls back to the failing tool output when there is no result or text',
+      turn: {
         events: [
           { kind: 'tool_result', name: 'Bash', ok: false, output: 'command not found: lint' },
         ],
         outcome: { ok: false, exitCode: 1, summary: null, stderr: '' },
       },
-    ])
-    const result = await makeRunner(new FakeTracker([TASK]), harness).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    expect(stateReason(TASK.id)).toContain('command not found: lint')
-  })
-
-  test('a failed agent with nothing mined names the phase and points at the log', async () => {
-    const harness = new FakeHarness([
-      { outcome: { ok: false, exitCode: 7, summary: null, stderr: '' } },
-    ])
-    const result = await makeRunner(new FakeTracker([TASK]), harness).runClaimed(TASK)
-
-    expect(result?.state).toBe('needs_human')
-    const reason = stateReason(TASK.id)
-    expect(reason).toContain('implement phase failed (exit 7)')
-    expect(reason).toContain('task log')
-  })
+      contains: ['command not found: lint'],
+    },
+    {
+      name: 'names the phase and points at the log when nothing can be mined',
+      turn: { outcome: { ok: false, exitCode: 7, summary: null, stderr: '' } },
+      contains: ['implement phase failed (exit 7)', 'task log'],
+    },
+  ] satisfies MiningCase[]) {
+    test(`a failed agent ${name}`, async () => {
+      const harness = new FakeHarness([turn])
+      const result = await makeRunner(new FakeTracker([TASK]), harness, cfg).runClaimed(TASK)
+      expect(result?.state).toBe('needs_human')
+      const reason = stateReason(TASK.id)
+      for (const text of contains) expect(reason).toContain(text)
+      for (const text of notContains ?? []) expect(reason).not.toContain(text)
+    })
+  }
 
   test('a transient failure backs off and retries, then commits', async () => {
     const harness = new FakeHarness([
@@ -3037,11 +2783,7 @@ describe('Runner.runOnce', () => {
     expect(result?.state).toBe('pr_open')
     expect(harness.calls).toHaveLength(3)
     expect(harness.calls[1]?.resumeFrom).toBe('sess-1')
-    const scheduled = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'retry.scheduled' }> => e.type === 'retry.scheduled',
-      )
+    const scheduled = evts('retry.scheduled')
     expect(scheduled).toHaveLength(1)
     expect(scheduled[0]?.attempt).toBe(1)
     expect(scheduled[0]?.delayMs).toBe(0)
@@ -3102,11 +2844,7 @@ describe('Runner.runOnce', () => {
     expect(harness.calls).toHaveLength(3)
     // The spent session is not resumed; the retry starts a fresh harness turn.
     expect(harness.calls[1]?.resumeFrom).toBeNull()
-    const scheduled = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'retry.scheduled' }> => e.type === 'retry.scheduled',
-      )
+    const scheduled = evts('retry.scheduled')
     expect(scheduled).toHaveLength(1)
     expect(scheduled[0]?.detail).toBe('hit the session limit')
     expect(states(TASK.id)).toContain('retrying')
@@ -3125,11 +2863,7 @@ describe('Runner.runOnce', () => {
 
     expect(result?.state).toBe('needs_human')
     expect(harness.calls).toHaveLength(2)
-    const scheduled = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'retry.scheduled' }> => e.type === 'retry.scheduled',
-      )
+    const scheduled = evts('retry.scheduled')
     expect(scheduled).toHaveLength(1)
     expect(store.task(TASK.id)?.retryCount).toBe(1)
     expect(states(TASK.id)).toContain('retrying')
@@ -3339,51 +3073,47 @@ describe('Runner.runOnce', () => {
 
 describe('Runner context budget', () => {
   const context = (tokens: number): AgentEvent => ({ kind: 'context', tokens })
+  const runCtx = async (turns: Turn[], cfg: ReturnType<typeof config>, kind?: string) => {
+    const harness = new FakeHarness(turns, 'viable', kind)
+    const result = await makeRunner(new FakeTracker([TASK]), harness, cfg).runClaimed(TASK)
+    return { harness, result }
+  }
 
   test('session-total usage never trips the guard, only per-request context does', async () => {
-    const harness = new FakeHarness([
-      {
-        ...writesAFile,
-        events: [
-          context(90_000),
-          { kind: 'usage', inputTokens: 1_700_000, outputTokens: 13_000, cachedTokens: 1_600_000 },
-        ],
-      },
-    ])
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { harness, result } = await runCtx(
+      [
+        {
+          ...writesAFile,
+          events: [
+            context(90_000),
+            {
+              kind: 'usage',
+              inputTokens: 1_700_000,
+              outputTokens: 13_000,
+              cachedTokens: 1_600_000,
+            },
+          ],
+        },
+      ],
       config({ loop: { contextWarnTokens: 160_000, contextMaxTokens: 200_000 } }),
-    ).runClaimed(TASK)
+    )
 
     expect(result?.state).toBe('pr_open')
     expect(harness.kills).toBe(0)
     expect(types(TASK.id)).not.toContain('context.warn')
-    const peaks = store
-      .events({ taskId: TASK.id })
-      .filter((e): e is Extract<StoredEvent, { type: 'run.context' }> => e.type === 'run.context')
-      .map((e) => e.contextTokens)
+    const peaks = evts('run.context').map((e) => e.contextTokens)
     expect(peaks).toEqual([90_000])
   })
 
   test('crossing the soft limit warns but the run completes', async () => {
-    const harness = new FakeHarness([
-      {
-        ...writesAFile,
-        events: [{ kind: 'text', text: 'wrote hello.txt' }, context(190_000)],
-      },
-    ])
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { harness, result } = await runCtx(
+      [{ ...writesAFile, events: [{ kind: 'text', text: 'wrote hello.txt' }, context(190_000)] }],
       config({ loop: { contextWarnTokens: 150_000, contextMaxTokens: 300_000 } }),
-    ).runClaimed(TASK)
+    )
 
     expect(result?.state).toBe('pr_open')
     expect(harness.kills).toBe(0)
-    const warns = store
-      .events({ taskId: TASK.id })
-      .filter((e): e is Extract<StoredEvent, { type: 'context.warn' }> => e.type === 'context.warn')
+    const warns = evts('context.warn')
     expect(warns).toHaveLength(1)
     expect(warns[0]?.contextTokens).toBe(190_000)
     expect(warns[0]?.limit).toBe(150_000)
@@ -3391,41 +3121,27 @@ describe('Runner context budget', () => {
   })
 
   test('the warning fires once on the peak, not on every context event', async () => {
-    const harness = new FakeHarness([
-      {
-        ...writesAFile,
-        events: [context(100_000), context(150_000), context(180_000)],
-      },
-    ])
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { result } = await runCtx(
+      [{ ...writesAFile, events: [context(100_000), context(150_000), context(180_000)] }],
       config({ loop: { contextWarnTokens: 150_000, contextMaxTokens: 300_000 } }),
-    ).runClaimed(TASK)
+    )
 
     expect(result?.state).toBe('pr_open')
-    const warns = store
-      .events({ taskId: TASK.id })
-      .filter((e): e is Extract<StoredEvent, { type: 'context.warn' }> => e.type === 'context.warn')
+    const warns = evts('context.warn')
     expect(warns).toHaveLength(1)
-    const peaks = store
-      .events({ taskId: TASK.id })
-      .filter((e): e is Extract<StoredEvent, { type: 'run.context' }> => e.type === 'run.context')
-      .map((e) => e.contextTokens)
+    const peaks = evts('run.context').map((e) => e.contextTokens)
     // Peak grows 100k -> 150k -> 180k; only new peaks are recorded.
     expect(peaks).toEqual([100_000, 150_000, 180_000])
   })
 
   test('crossing the hard limit kills the agent, restarts it fresh with a handoff, and continues', async () => {
-    const harness = new FakeHarness([
-      { ...writesAFile, events: [context(205_000)] },
-      { effect: (cwd) => writeFileSync(join(cwd, 'second.txt'), 'hi\n') },
-    ])
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { harness, result } = await runCtx(
+      [
+        { ...writesAFile, events: [context(205_000)] },
+        { effect: (cwd) => writeFileSync(join(cwd, 'second.txt'), 'hi\n') },
+      ],
       config({ loop: { contextWarnTokens: 150_000, contextMaxTokens: 200_000 } }),
-    ).runClaimed(TASK)
+    )
 
     // The restarted session finishes the task; the worktree and claim are reused.
     expect(result?.state).toBe('pr_open')
@@ -3437,21 +3153,12 @@ describe('Runner context budget', () => {
     expect(harness.calls[1]?.prompt).toContain('Files changed in the worktree')
     expect(harness.calls[1]?.prompt).toContain('hello.txt')
     expect(harness.calls[1]?.cwd).toBe(harness.calls[0]?.cwd)
-    const restarted = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'run.restarted' }> => e.type === 'run.restarted',
-      )
+    const restarted = evts('run.restarted')
     expect(restarted).toHaveLength(1)
     expect(restarted[0]?.restart).toBe(1)
     expect(restarted[0]?.contextTokens).toBe(205_000)
     expect(restarted[0]?.summary).toContain('hello.txt')
-    const exceeded = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'context.exceeded' }> =>
-          e.type === 'context.exceeded',
-      )
+    const exceeded = evts('context.exceeded')
     expect(exceeded).toHaveLength(1)
     expect(exceeded[0]?.contextTokens).toBe(205_000)
     expect(exceeded[0]?.limit).toBe(200_000)
@@ -3464,25 +3171,19 @@ describe('Runner context budget', () => {
 
   test('the restart budget is spent across phases and escalates to needs_human when exhausted', async () => {
     const crossing = { ...writesAFile, events: [context(205_000)] }
-    const harness = new FakeHarness([crossing, crossing])
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { harness, result } = await runCtx(
+      [crossing, crossing],
       config({
         loop: { contextWarnTokens: 150_000, contextMaxTokens: 200_000, contextMaxRestarts: 1 },
       }),
-    ).runClaimed(TASK)
+    )
 
     expect(result?.state).toBe('needs_human')
     expect(store.task(TASK.id)?.state).toBe('needs_human')
     expect(harness.kills).toBe(2)
     expect(harness.calls).toHaveLength(2)
     expect(harness.calls[1]?.resumeFrom).toBeNull()
-    const restarted = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'run.restarted' }> => e.type === 'run.restarted',
-      )
+    const restarted = evts('run.restarted')
     expect(restarted).toHaveLength(1)
     const reason = stateReason(TASK.id)
     expect(reason).toContain('context budget exceeded after 1 restart')
@@ -3490,14 +3191,12 @@ describe('Runner context budget', () => {
   })
 
   test('contextMaxRestarts 0 keeps the historical hard-kill to needs_human', async () => {
-    const harness = new FakeHarness([{ ...writesAFile, events: [context(205_000)] }])
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { harness, result } = await runCtx(
+      [{ ...writesAFile, events: [context(205_000)] }],
       config({
         loop: { contextWarnTokens: 150_000, contextMaxTokens: 200_000, contextMaxRestarts: 0 },
       }),
-    ).runClaimed(TASK)
+    )
 
     expect(result?.state).toBe('needs_human')
     expect(harness.kills).toBe(1)
@@ -3506,14 +3205,8 @@ describe('Runner context budget', () => {
   })
 
   test('per-harness overrides win over the loop defaults', async () => {
-    const harness = new FakeHarness(
+    const { harness, result } = await runCtx(
       [{ ...writesAFile, events: [context(180_000)] }],
-      'viable',
-      'codex',
-    )
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
       config({
         harness: { implement: { kind: 'codex' } },
         loop: {
@@ -3525,25 +3218,19 @@ describe('Runner context budget', () => {
           contextOverrides: { codex: { warnTokens: 150_000, maxTokens: 170_000 } },
         },
       }),
-    ).runClaimed(TASK)
+      'codex',
+    )
 
     expect(result?.state).toBe('needs_human')
     expect(harness.kills).toBe(1)
-    const exceeded = store
-      .events({ taskId: TASK.id })
-      .filter(
-        (e): e is Extract<StoredEvent, { type: 'context.exceeded' }> =>
-          e.type === 'context.exceeded',
-      )
+    const exceeded = evts('context.exceeded')
     expect(exceeded).toHaveLength(1)
     expect(exceeded[0]?.limit).toBe(170_000)
   })
 
   test('claiming a task records the effective run limits up front', async () => {
-    const harness = new FakeHarness([writesAFile], 'viable', 'codex')
-    const result = await makeRunner(
-      new FakeTracker([TASK]),
-      harness,
+    const { result } = await runCtx(
+      [writesAFile],
       config({
         harness: { implement: { kind: 'codex' } },
         loop: {
@@ -3554,12 +3241,11 @@ describe('Runner context budget', () => {
           maxCostUsd: 3,
         },
       }),
-    ).runClaimed(TASK)
+      'codex',
+    )
 
     expect(result?.state).toBe('pr_open')
-    const limits = store
-      .events({ taskId: TASK.id })
-      .filter((e): e is Extract<StoredEvent, { type: 'run.limits' }> => e.type === 'run.limits')
+    const limits = evts('run.limits')
     expect(limits).toHaveLength(1)
     // Per-harness overrides win over the loop defaults; budgets come from loop.
     expect(limits[0]).toMatchObject({
@@ -3572,13 +3258,18 @@ describe('Runner context budget', () => {
 })
 
 describe('Runner.cancel', () => {
-  test('kills the agent process, releases the lease, and parks the task in cancelled', async () => {
-    const harness = new BlockingHarness()
+  const releasingTracker = () => {
     const tracker = new FakeTracker([TASK])
     const released: string[] = []
     tracker.release = async (id) => {
       released.push(id)
     }
+    return { tracker, released }
+  }
+
+  test('kills the agent process, releases the lease, and parks the task in cancelled', async () => {
+    const harness = new BlockingHarness()
+    const { tracker, released } = releasingTracker()
     const runner = makeRunner(tracker, harness)
     const pending = runner.runClaimed(TASK)
 
@@ -3594,11 +3285,7 @@ describe('Runner.cancel', () => {
   })
 
   test('cancelling a parked question releases the lease and parks the task in cancelled', async () => {
-    const tracker = new FakeTracker([TASK])
-    const released: string[] = []
-    tracker.release = async (id) => {
-      released.push(id)
-    }
+    const { tracker, released } = releasingTracker()
     const runner = makeRunner(tracker, new FakeHarness([parksOnQuestion]))
     const pending = runner.runClaimed(TASK)
 
@@ -3611,11 +3298,7 @@ describe('Runner.cancel', () => {
   })
 
   test('cancel interrupts a retry backoff and parks the task in cancelled', async () => {
-    const tracker = new FakeTracker([TASK])
-    const released: string[] = []
-    tracker.release = async (id) => {
-      released.push(id)
-    }
+    const { tracker, released } = releasingTracker()
     const runner = makeRunner(
       tracker,
       new FakeHarness([{ outcome: { ok: false, exitCode: 1, stderr: 'rate limit exceeded' } }]),

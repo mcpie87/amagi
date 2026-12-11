@@ -1,7 +1,6 @@
 import { tasksNeedingAttention } from '@amagi/core/view'
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
-import { ChevronRight, FolderGit2, Moon, Sun, TriangleAlert } from 'lucide-react'
-import { Popover as PopoverPrimitive } from 'radix-ui'
+import { FolderGit2, Moon, Sun } from 'lucide-react'
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -10,6 +9,8 @@ import {
   useState,
 } from 'react'
 import logo from './assets/logo.png'
+import { NAV_ITEMS } from './components/nav-items.ts'
+import { RepositoryWarnings } from './components/repository-warnings.tsx'
 import { Button } from './components/ui/button.tsx'
 import {
   Sidebar as ShadcnSidebar,
@@ -26,133 +27,48 @@ import {
   SidebarTrigger,
   useSidebar,
 } from './components/ui/sidebar.tsx'
+import { WorkspaceStatus } from './components/workspace-status.tsx'
 import {
   type RepoInfo,
   RunnerProvider,
   repoBlockers,
-  repoWarnings,
-  useConnection,
   useDashboard,
   useRepoSnapshots,
-  useRunner,
-  useSeats,
 } from './store.tsx'
 import { setThemePref, useTheme } from './theme.ts'
-import { Icon, type IconName } from './ui.tsx'
+import { Icon } from './ui.tsx'
 
-function WorkspaceStatus() {
-  const connection = useConnection()
-  const { status } = useRunner()
-  const { selected } = useDashboard()
-  const seats = useSeats()
-  const connectionLabel =
-    connection === 'connected'
-      ? 'Live updates'
-      : connection === 'reconnecting'
-        ? 'Reconnecting'
-        : 'Connecting'
-  const shortConnectionLabel = connection === 'connected' ? 'Live' : connectionLabel
-  const tone =
-    connection === 'connected'
-      ? 'bg-emerald-ink'
-      : connection === 'reconnecting'
-        ? 'bg-amber-ink'
-        : 'bg-fg-faint'
-  const seatSummary =
-    selected === null && seats !== null
-      ? `${seats.filter((seat) => seat.state === 'held').length}/${seats.length} seats`
-      : status === null
-        ? 'Runner unknown'
-        : `${status.busySeats}/${status.totalSeats} seats`
+function readyOk(repo: RepoInfo): boolean {
+  return repoBlockers(repo).length === 0
+}
 
+function useAttentionCount(): number {
+  const { scopedRepos } = useDashboard()
+  const snapshots = useRepoSnapshots()
+  return scopedRepos.reduce((count, repo) => {
+    const state = snapshots.get(repo.key)?.state
+    const blocked = readyOk(repo) ? 0 : 1
+    if (state === undefined) return count + blocked
+    const questions = Object.values(state.questions).filter((q) => q.resolvedAt === null).length
+    return count + blocked + questions + tasksNeedingAttention(state).length
+  }, 0)
+}
+
+const HIDE_WARNING_BANNER_KEY = 'amagi:hide-warning-banner'
+
+function AddRepoForm() {
   return (
-    <PopoverPrimitive.Root>
-      <PopoverPrimitive.Trigger asChild>
-        <button
-          type="button"
-          aria-label={`${connectionLabel}; ${seatSummary}. Show status details.`}
-          className="flex h-7 w-full items-center gap-2 rounded-full border border-sidebar-border bg-sidebar-accent/50 px-2.5 text-left text-[10px] font-medium text-sidebar-foreground/80 transition-colors hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2"
-        >
-          <span className={`connection-dot size-2 shrink-0 ${tone}`} />
-          <span className="group-data-[collapsible=icon]:hidden">{shortConnectionLabel}</span>
-          <span
-            aria-hidden="true"
-            className="text-sidebar-foreground/40 group-data-[collapsible=icon]:hidden"
-          >
-            ·
-          </span>
-          <span className="min-w-0 truncate group-data-[collapsible=icon]:hidden">
-            {seatSummary}
-          </span>
-          <ChevronRight
-            aria-hidden="true"
-            className="ml-auto size-3 shrink-0 text-sidebar-foreground/50 group-data-[collapsible=icon]:hidden"
-          />
-        </button>
-      </PopoverPrimitive.Trigger>
-      <PopoverPrimitive.Portal>
-        <PopoverPrimitive.Content
-          side="right"
-          align="start"
-          sideOffset={8}
-          className="z-50 w-72 space-y-3 rounded-lg border border-line bg-surface p-3 text-xs text-fg shadow-xl"
-        >
-          <div className="flex items-center gap-2">
-            <span className={`connection-dot size-2 shrink-0 ${tone}`} />
-            <div>
-              <p className="font-medium">{connectionLabel}</p>
-              <p className="text-fg-muted">Connection to the amagi server</p>
-            </div>
-          </div>
-          {status === null ? (
-            <p className="border-t border-line pt-2 text-fg-muted">{seatSummary}</p>
-          ) : (
-            <div className="space-y-2 border-t border-line pt-2">
-              <div className="flex justify-between gap-3">
-                <span className="text-fg-muted">Runner</span>
-                <span className="truncate font-medium">{status.name}</span>
-              </div>
-              <div className="flex justify-between gap-3">
-                <span className="text-fg-muted">Seats</span>
-                <span className="font-medium">
-                  {status.busySeats}/{status.totalSeats} busy ·{' '}
-                  {status.available ? 'available' : 'busy'}
-                </span>
-              </div>
-              <div>
-                <p className="mb-1 text-fg-muted">Running work</p>
-                {status.running.length === 0 ? (
-                  <p className="text-fg-muted">No active runs.</p>
-                ) : (
-                  <ul className="space-y-1">
-                    {status.running.map((taskId) => {
-                      const task = status.tasks[taskId]
-                      return (
-                        <li key={taskId} className="min-w-0">
-                          <p className="truncate font-medium">{task?.title ?? taskId}</p>
-                          <p className="truncate text-fg-muted">
-                            {taskId}
-                            {task?.workerName ? ` · ${task.workerName}` : ''}
-                          </p>
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
-              </div>
-            </div>
-          )}
-        </PopoverPrimitive.Content>
-      </PopoverPrimitive.Portal>
-    </PopoverPrimitive.Root>
+    <Link
+      to="/settings"
+      search={{ tab: 'repositories', add: true }}
+      className="block rounded border border-line-strong bg-surface px-3 py-2 text-center text-sm font-medium text-fg hover:bg-raised"
+    >
+      Add repository
+    </Link>
   )
 }
 
-/**
- * The search workspace command palette: a native dialog listing tasks and
- * pages matching the query. Escape, a backdrop click or the input losing focus
- * closes it; Enter or a click jumps to the highlighted entry.
- */
+/** Search palette over tasks and pages; Escape, a backdrop click, or blur closes it. */
 function CommandPalette() {
   const { scopedRepos } = useDashboard()
   const snapshots = useRepoSnapshots()
@@ -203,18 +119,10 @@ function CommandPalette() {
           )
           .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
           .slice(0, 8)
-  const pages = [
-    { to: '/', label: 'Overview' },
-    { to: '/chat', label: 'Chat' },
-    { to: '/issues', label: 'Tasks' },
-    { to: '/workflows', label: 'Workflows' },
-    { to: '/inbox', label: 'Inbox' },
-    { to: '/activity', label: 'Activity' },
-    { to: '/sessions', label: 'Sessions' },
-    { to: '/worker-nodes', label: 'Worker nodes' },
-    { to: '/worker-profiles', label: 'Worker profiles' },
-    { to: '/settings', label: 'Settings' },
-  ].filter((p) => q === '' || p.label.toLowerCase().includes(q))
+  const paletteExcluded = new Set(['/git', '/seats', '/diagnostics', '/manual'])
+  const pages = NAV_ITEMS.filter(
+    (p) => !paletteExcluded.has(p.to) && (q === '' || p.label.toLowerCase().includes(q)),
+  )
   const results: { key: string; to: string; label: string; hint: string; task: boolean }[] = [
     ...pages.map((p) => ({
       key: `page:${p.to}`,
@@ -325,189 +233,6 @@ function CommandPalette() {
     </>
   )
 }
-
-function readyOk(repo: RepoInfo): boolean {
-  return repoBlockers(repo).length === 0
-}
-
-function useAttentionCount(): number {
-  const { scopedRepos } = useDashboard()
-  const snapshots = useRepoSnapshots()
-  return scopedRepos.reduce((count, repo) => {
-    const state = snapshots.get(repo.key)?.state
-    const blocked = readyOk(repo) ? 0 : 1
-    if (state === undefined) return count + blocked
-    const questions = Object.values(state.questions).filter((q) => q.resolvedAt === null).length
-    return count + blocked + questions + tasksNeedingAttention(state).length
-  }, 0)
-}
-
-const HIDE_WARNING_BANNER_KEY = 'amagi:hide-warning-banner'
-
-function RepositoryWarnings({
-  repos,
-  bannerVisible,
-  setBannerVisible,
-  sidebar = false,
-  onNavigate,
-}: {
-  repos: RepoInfo[]
-  bannerVisible: boolean
-  setBannerVisible: (visible: boolean) => void
-  sidebar?: boolean
-  onNavigate?: () => void
-}) {
-  const { isMobile } = useSidebar()
-  if (!sidebar && !bannerVisible) return null
-  const affected = repos
-    .map((repo) => ({ repo, blockers: repoBlockers(repo), warnings: repoWarnings(repo) }))
-    .filter(({ blockers, warnings }) => blockers.length + warnings.length > 0)
-  const count = affected.reduce(
-    (sum, { blockers, warnings }) => sum + blockers.length + warnings.length,
-    0,
-  )
-  if (count === 0) return null
-  const blocked = affected.some(({ blockers }) => blockers.length > 0)
-  const tone = blocked ? 'text-red-ink' : 'text-amber-ink'
-  const details = affected.map(({ repo, blockers, warnings }) => {
-    const settings = (
-      <Link
-        to="/settings"
-        search={{ repo: repo.key, tab: 'repositories' }}
-        onClick={onNavigate}
-        className="underline"
-      >
-        Open settings
-      </Link>
-    )
-    return (
-      <div key={repo.key} className={blockers.length > 0 ? 'text-red-ink' : 'text-amber-ink'}>
-        <p className="font-semibold">
-          {blockers.length > 0
-            ? `${repo.name} is blocked and will not run work.`
-            : `${repo.name} has warnings.`}
-        </p>
-        <ul className="mt-1 space-y-0.5 break-words">
-          {blockers.map((check) => (
-            <li key={check.name}>
-              {check.name}
-              {check.detail ? `: ${check.detail}` : ''}
-            </li>
-          ))}
-          {warnings.map((check) => (
-            <li key={check.name}>
-              {check.name} (warning)
-              {check.detail ? `: ${check.detail}` : ''}
-            </li>
-          ))}
-        </ul>
-        {sidebar ? <PopoverPrimitive.Close asChild>{settings}</PopoverPrimitive.Close> : settings}
-      </div>
-    )
-  })
-  const toggle = (
-    <button
-      type="button"
-      className="mt-1 block underline"
-      onClick={() => setBannerVisible(!bannerVisible)}
-    >
-      {bannerVisible ? 'Hide banner' : 'Show banner'}
-    </button>
-  )
-
-  if (sidebar) {
-    return (
-      <PopoverPrimitive.Root>
-        <PopoverPrimitive.Trigger asChild>
-          <button
-            type="button"
-            aria-label={`Warnings (${count})`}
-            title={`Warnings (${count})`}
-            className={`flex h-7 w-full items-center gap-2 rounded-full border px-2.5 text-left text-[10px] font-medium hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2 ${tone} ${blocked ? 'border-red-edge bg-red-soft' : 'border-amber-edge bg-amber-soft'}`}
-          >
-            <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="group-data-[collapsible=icon]:hidden">Warnings ({count})</span>
-            <ChevronRight
-              aria-hidden="true"
-              className="ml-auto size-3 shrink-0 group-data-[collapsible=icon]:hidden"
-            />
-          </button>
-        </PopoverPrimitive.Trigger>
-        <PopoverPrimitive.Portal>
-          <PopoverPrimitive.Content
-            aria-label="Repository warnings"
-            side={isMobile ? 'bottom' : 'right'}
-            align="start"
-            sideOffset={8}
-            className="z-50 max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-line bg-surface p-3 text-xs text-fg shadow-xl"
-          >
-            <div className="space-y-2">{details}</div>
-            {!bannerVisible && <PopoverPrimitive.Close asChild>{toggle}</PopoverPrimitive.Close>}
-          </PopoverPrimitive.Content>
-        </PopoverPrimitive.Portal>
-      </PopoverPrimitive.Root>
-    )
-  }
-
-  return (
-    <div
-      role="alert"
-      className={`border-b px-4 py-3 sm:px-6 ${blocked ? 'border-red-edge bg-red-soft' : 'border-amber-edge bg-amber-soft'}`}
-    >
-      <div className="mx-auto max-w-6xl text-sm">
-        {details}
-        {toggle}
-      </div>
-    </div>
-  )
-}
-
-function AddRepoForm() {
-  return (
-    <Link
-      to="/settings"
-      search={{ tab: 'repositories', add: true }}
-      className="block rounded border border-line-strong bg-surface px-3 py-2 text-center text-sm font-medium text-fg hover:bg-raised"
-    >
-      Add repository
-    </Link>
-  )
-}
-
-const NAV_ITEMS: {
-  to:
-    | '/'
-    | '/chat'
-    | '/issues'
-    | '/workflows'
-    | '/inbox'
-    | '/activity'
-    | '/git'
-    | '/sessions'
-    | '/seats'
-    | '/worker-nodes'
-    | '/worker-profiles'
-    | '/settings'
-    | '/diagnostics'
-    | '/manual'
-  label: string
-  icon: IconName
-}[] = [
-  { to: '/', label: 'Overview', icon: 'overview' },
-  { to: '/chat', label: 'Chat', icon: 'chat' },
-  { to: '/issues', label: 'Tasks', icon: 'tasks' },
-  { to: '/workflows', label: 'Workflows', icon: 'branch' },
-  { to: '/inbox', label: 'Inbox', icon: 'inbox' },
-  { to: '/activity', label: 'Activity', icon: 'activity' },
-  { to: '/git', label: 'Git history', icon: 'activity' },
-  { to: '/sessions', label: 'Sessions', icon: 'sessions' },
-  { to: '/seats', label: 'Seats', icon: 'agent' },
-  { to: '/worker-nodes', label: 'Worker nodes', icon: 'gauge' },
-  { to: '/worker-profiles', label: 'Worker profiles', icon: 'agent' },
-  { to: '/settings', label: 'Settings', icon: 'settings' },
-  { to: '/diagnostics', label: 'Diagnostics', icon: 'gauge' },
-  { to: '/manual', label: 'Manual', icon: 'book' },
-]
 
 function ThemeToggle() {
   const theme = useTheme()
@@ -710,8 +435,9 @@ export function RootLayout() {
   const wide = fullBleed || pathname === '/tasks' || pathname.startsWith('/tasks/')
   const allowsNoRepos =
     pathname === '/settings' || pathname === '/worker-profiles' || workflowEditor
-  const [idleNotice, setIdleNotice] = useState<{ title: string; body: string } | null>(null)
-  const [desktopFailure, setDesktopFailure] = useState<{ title: string; body: string } | null>(null)
+  const [notice, setNotice] = useState<{ title: string; body: string; alert?: boolean } | null>(
+    null,
+  )
 
   useEffect(() => {
     document.title =
@@ -720,59 +446,46 @@ export function RootLayout() {
 
   useEffect(() => {
     let timer: number | undefined
-    const onIdleNotification = (event: Event) => {
+    const show = (alert: boolean, every?: boolean) => (event: Event) => {
       const detail = (event as CustomEvent<{ title: string; body: string }>).detail
-      setIdleNotice(detail)
-      // A newer notice gets its own full 8s instead of being cut short by the previous timer.
-      window.clearTimeout(timer)
-      timer = window.setTimeout(() => setIdleNotice(null), 8000)
+      setNotice(
+        alert
+          ? { ...detail, title: `Desktop notification failed: ${detail.title}`, alert: true }
+          : detail,
+      )
+      if (every) {
+        // A newer notice gets its own full 8s instead of being cut short by the previous timer.
+        window.clearTimeout(timer)
+        timer = window.setTimeout(() => setNotice(null), 8000)
+      }
     }
-    window.addEventListener('amagi:idle-notification', onIdleNotification)
+    const onIdle = show(false, true)
+    const onFailure = show(true)
+    window.addEventListener('amagi:idle-notification', onIdle)
+    window.addEventListener('amagi:desktop-notification-failure', onFailure)
     return () => {
-      window.removeEventListener('amagi:idle-notification', onIdleNotification)
+      window.removeEventListener('amagi:idle-notification', onIdle)
+      window.removeEventListener('amagi:desktop-notification-failure', onFailure)
       window.clearTimeout(timer)
     }
-  }, [])
-
-  useEffect(() => {
-    const onDesktopFailure = (event: Event) => {
-      const detail = (event as CustomEvent<{ title: string; body: string }>).detail
-      setDesktopFailure(detail)
-    }
-    window.addEventListener('amagi:desktop-notification-failure', onDesktopFailure)
-    return () => window.removeEventListener('amagi:desktop-notification-failure', onDesktopFailure)
   }, [])
 
   return (
     <RunnerProvider>
       <SidebarProvider className="app-shell">
-        {idleNotice !== null && (
+        {notice !== null && (
           <div
-            role="status"
-            className="fixed bottom-4 right-4 z-50 max-w-sm rounded border border-line-strong bg-surface px-4 py-3 shadow-lg"
+            role={notice.alert ? 'alert' : 'status'}
+            className={`fixed bottom-4 z-50 max-w-sm rounded border bg-surface px-4 py-3 shadow-lg ${
+              notice.alert ? 'left-4 border-red-ink' : 'right-4 border-line-strong'
+            }`}
           >
-            <p className="font-semibold">{idleNotice.title}</p>
-            <p className="mt-1 text-sm text-fg-muted">{idleNotice.body}</p>
+            <p className="font-semibold">{notice.title}</p>
+            <p className="mt-1 text-sm text-fg-muted">{notice.body}</p>
             <button
               type="button"
               className="mt-2 text-xs text-fg-faint hover:text-fg"
-              onClick={() => setIdleNotice(null)}
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-        {desktopFailure !== null && (
-          <div
-            role="alert"
-            className="fixed bottom-4 left-4 z-50 max-w-sm rounded border border-red-ink bg-surface px-4 py-3 shadow-lg"
-          >
-            <p className="font-semibold">Desktop notification failed: {desktopFailure.title}</p>
-            <p className="mt-1 text-sm text-fg-muted">{desktopFailure.body}</p>
-            <button
-              type="button"
-              className="mt-2 text-xs text-fg-faint hover:text-fg"
-              onClick={() => setDesktopFailure(null)}
+              onClick={() => setNotice(null)}
             >
               Dismiss
             </button>

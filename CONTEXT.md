@@ -58,20 +58,16 @@ _Avoid_: slot, runner, thread
 Drives one task's workflow on an execution node, from lease through the result it reports to the controller, owning its worktree while it runs.
 _Avoid_: worker, task worker
 
-**Watcher**:
-A long-lived poller that sweeps forge state on a fixed tick and dispatches work in reaction to it. Configured once, globally, and instantiated per participating repository.
-_Avoid_: worker, daemon, dedicated worker
-
 **Seat**:
 The credential an agent authenticates as, such as a single Claude subscription. Agent processes using a seat take turns. A node lease reserves the seat for the attempt while it runs. Chat replies ignore seats but wait on the host-wide harness process cap.
 _Avoid_: account, subscription, credential, lane
 
 **Fleet**:
-The Workers and Watchers managed by a controller across repositories, and the enrolled execution nodes that take queued tasks.
+The Workers managed by a controller across repositories, and the enrolled execution nodes that take queued tasks.
 _Avoid_: pool, roster, worker list
 
 **Agent**:
-The harness LLM a runner or watcher spawns inside a worktree. It writes code and nothing else: git is read-only to it, it holds no forge credentials, and it never commits, pushes, labels, or comments.
+The harness LLM a runner spawns inside a worktree. It writes code and nothing else: git is read-only to it, it holds no forge credentials, and it never commits, pushes, labels, or comments.
 _Avoid_: worker, model, harness
 
 **Git request**:
@@ -116,23 +112,8 @@ A reviewer pass, followed by a fix pass only when blocking findings remain and w
 
 ### Pull request lifecycle
 
-**Pointless pull request**:
-An open pull request whose diff against its base is empty, so merging it would change nothing. Determined mechanically from the diff, never by model judgement.
-_Avoid_: empty PR, dead PR, stale PR
-
-**Stale pull request**:
-An open pull request with no recent activity. Orthogonal to pointlessness: a stale PR may still carry a real diff.
-
-**Flagging**:
-Marking a pull request as a candidate for closure by labelling it and writing the reasoning where a human will read it. Amagi flags; only a human closes.
-_Avoid_: taking down, auto-closing, killing
-
 **Verdict**:
 A structured recommendation about a pull request, emitted by a runner assessing its own work. A recommendation, never an action.
-
-**Superseded pull request**:
-An open pull request whose intent has already been achieved on the base branch, so its diff still applies but no longer buys anything. Unlike a pointless pull request this needs judgement, not a diff check, and it is orthogonal to staleness.
-_Avoid_: obsolete PR, redundant PR
 
 ### Worktree execution
 

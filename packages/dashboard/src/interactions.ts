@@ -18,7 +18,7 @@ const FLUSH_BATCH = 50
 
 type Timer = ReturnType<typeof setTimeout>
 
-export type TrackerDeps = {
+type TrackerDeps = {
   now: () => number
   wallNow: () => number
   /** Runs `callback` once the next frame has been painted. */
@@ -231,13 +231,12 @@ function isTextField(element: Element): boolean {
 }
 
 /** Pickers the browser draws itself; their click only opens the picker, the change is the act. */
+const PICKER_TYPES = ['date', 'datetime-local', 'time', 'month', 'week', 'color', 'range', 'file']
+
 function isPicker(element: Element): boolean {
   return (
     element instanceof HTMLSelectElement ||
-    (element instanceof HTMLInputElement &&
-      ['date', 'datetime-local', 'time', 'month', 'week', 'color', 'range', 'file'].includes(
-        element.type,
-      ))
+    (element instanceof HTMLInputElement && PICKER_TYPES.includes(element.type))
   )
 }
 
@@ -289,19 +288,12 @@ function trackBody(response: Response, done: (status: number) => void): void {
 
 let trackHubRequest: ((url: string) => ((status: number) => void) | null) | null = null
 
-/**
- * Starts timing a GET the shared hub makes on this page's behalf (it runs in a
- * SharedWorker, outside the patched fetch). Null when no interaction is open.
- */
+/** Timings a hub GET made on this page's behalf; null when no interaction is open. */
 export function hubRequest(url: string): ((status: number) => void) | null {
   return trackHubRequest?.(url) ?? null
 }
 
-/**
- * Times every human interaction with the dashboard (clicks, key presses,
- * picker changes, typing) and uploads the samples to the Diagnostics page.
- * Patches `window.fetch` to attribute requests; call once at startup.
- */
+/** Times human interactions and patches `window.fetch` to attribute requests; call once at startup. */
 export function installInteractionTracking(route: () => string): void {
   const originalFetch = window.fetch.bind(window)
   const url = `${apiBase}/api/diagnostics/interactions`

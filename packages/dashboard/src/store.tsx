@@ -16,20 +16,11 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useReducer,
-  useRef,
   useState,
 } from 'react'
-import {
-  followRepo,
-  pollOk,
-  refreshPoll,
-  resyncRepo,
-  type StreamStatus,
-  usePoll,
-} from './hub-client.ts'
-
-const apiBase = (import.meta.env.VITE_API_BASE ?? '') as string
+import { apiBase } from './api.ts'
+import { pollOk, refreshPoll, resyncRepo, type StreamStatus, usePoll } from './hub-client.ts'
+import { backfills, isLogEvent, noTasks, RepoFeed, type RepoSnapshot } from './repo-feed.tsx'
 
 export type RepoInfo = {
   key: string
@@ -37,7 +28,7 @@ export type RepoInfo = {
   path: string
   /** Legacy participation flag for fleet workers. Manual starts ignore it. */
   workers: boolean
-  /** Whether the server runs optional background watchers for this repo. */
+  /** Whether the server runs optional background sweeps for this repo. */
   watchers: boolean
   ready: Diagnostic[] | null
 }
@@ -52,7 +43,7 @@ export function repoWarnings(repo: RepoInfo): Diagnostic[] {
   return repo.ready?.filter((check) => !check.ok && check.advisory === true) ?? []
 }
 
-export type DashboardValue = {
+type DashboardValue = {
   repos: RepoInfo[] | null
   /** Why the latest repos poll failed; the last good list stays in `repos`. */
   reposError: string | null
@@ -81,14 +72,6 @@ const ReposContext = createContext<DashboardValue>({
   resyncStream: () => {},
 })
 
-type RepoSnapshot = {
-  state: DashboardState
-  readyQueue: ReadyTask[]
-  connection: StreamStatus
-  /** null until replay finishes, undefined when polling instead of streaming */
-  replayed?: number | null
-}
-
 const SnapshotsContext = createContext<ReadonlyMap<string, RepoSnapshot>>(new Map())
 const emptyState = initialDashboardState()
 
@@ -106,11 +89,7 @@ const refreshRepos = () => {
   refreshPoll(reposUrl)
   refreshPoll(readinessUrl)
 }
-const noTasks: ReadyTask[] = []
 const noRepos: RepoInfo[] = []
-const REPO_POLL_MS = 4000
-const EVENT_PAGE = 500
-
 /** Follow one repository live, or poll compact events per repo in All mode. */
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [registry, setRegistry] = useState<Omit<RepoInfo, 'ready'>[] | null>(null)
@@ -242,199 +221,21 @@ function RepositoryFeeds({
   )
 }
 
-function RepoFeed({
-  repo,
-  polling,
-  publish,
-}: {
-  repo: string
-  polling: boolean
-  publish: (repo: string, snapshot: RepoSnapshot | null) => void
-}) {
-  const [state, dispatch] = useReducer(reduceBatch, undefined, initialDashboardState)
-  const queuePoll = usePoll(`${apiBase}/api/repos/${repo}/ready-queue`, REPO_POLL_MS)
-  const readyQueue = pollOk(queuePoll) ? (queuePoll.body as ReadyTask[]) : noTasks
-  const [connection, setConnection] = useState<StreamStatus>('connecting')
-  const latestSeqRef = useRef(0)
-  const attemptsRef = useRef(new Map<string, number>())
-  const replayedRef = useRef<number | null>(null)
-  const [replayed, setReplayed] = useState<number | null>(null)
-
-  useEffect(() => {
-    publish(repo, { state, readyQueue, connection, ...(polling ? {} : { replayed }) })
-  }, [publish, repo, state, readyQueue, connection, polling, replayed])
-
-  useEffect(() => () => publish(repo, null), [publish, repo])
-
-  useEffect(() => {
-    // HTTP/1 limits concurrent SSE connections per origin. All mode polls
-    // compact event pages so feeds can't starve the dashboard's other requests.
-    if (polling) {
-      const controller = new AbortController()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let cursor = 0
-      let caughtUp = false
-      const poll = async () => {
-        const batch: StoredEvent[] = []
-        try {
-          let page: StoredEvent[]
-          do {
-            const response = await fetch(
-              `${apiBase}/api/repos/${repo}/events?compact=1&sinceSeq=${cursor}&limit=${EVENT_PAGE}`,
-              { signal: controller.signal },
-            )
-            if (!response.ok) throw new Error(`HTTP ${response.status}`)
-            page = (await response.json()) as StoredEvent[]
-            if (controller.signal.aborted) return
-            cursor = Number(response.headers.get('x-amagi-next-seq') ?? page.at(-1)?.seq ?? cursor)
-            for (const event of page) {
-              if (!notifyEvent(event, caughtUp)) batch.push(event)
-            }
-          } while (page.length === EVENT_PAGE)
-          caughtUp = true
-          setConnection('connected')
-        } catch {
-          if (!controller.signal.aborted) setConnection('reconnecting')
-        } finally {
-          if (!controller.signal.aborted && batch.length > 0) dispatch(batch)
-          if (!controller.signal.aborted) timer = setTimeout(poll, REPO_POLL_MS)
-        }
-      }
-      void poll()
-      return () => {
-        controller.abort()
-        clearTimeout(timer)
-      }
-    }
-
-    agentLogStore.clear(`${repo}/`)
-    forgetBackfills(repo)
-    // A replay delivers tens of thousands of events back to back; one dispatch
-    // each meant one full render each. Queue them and fold once per frame.
-    let pending: StoredEvent[] = []
-    let frame: number | null = null
-    const flush = () => {
-      frame = null
-      if (pending.length === 0) return
-      const batch = pending
-      pending = []
-      dispatch(batch)
-    }
-    const enqueue = (event: StoredEvent) => {
-      pending.push(event)
-      frame ??= requestAnimationFrame(flush)
-    }
-    const receive = (data: string) => {
-      try {
-        const parsed = JSON.parse(data) as StoredEvent
-        notifyEvent(parsed, true)
-        if (parsed.seq <= latestSeqRef.current) return
-        latestSeqRef.current = parsed.seq
-        // agent.stream is the hot path: hundreds of lines/sec of assistant
-        // text and tool output. It bypasses the reducer entirely so it never
-        // costs a setState per line; the ring buffer in agentLog.ts owns it
-        // and batches renders on requestAnimationFrame instead.
-        if (parsed.type === 'task.reset' && parsed.taskId !== null) {
-          const attempts = attemptsRef.current
-          attempts.set(parsed.taskId, (attempts.get(parsed.taskId) ?? 1) + 1)
-        }
-        if (parsed.type === 'agent.stream') {
-          // Lines up to the replayed seq come from the per-task backfill.
-          const live = replayedRef.current !== null && parsed.seq > replayedRef.current
-          if (parsed.taskId !== null && live) {
-            const attempt = attemptsRef.current.get(parsed.taskId) ?? 1
-            agentLogStore.append(
-              agentLogKey(repo, parsed.taskId, attempt),
-              parsed.role,
-              parsed.ts,
-              parsed.event,
-            )
-          }
-          // Keep sparse usage for sessions, and task chat output for the chat
-          // panel. Null-task watcher text and tool events stay out of state.
-          if (parsed.event.kind === 'usage' || (parsed.taskId !== null && parsed.role === 'chat'))
-            enqueue(parsed)
-        } else if (parsed.type === 'checks.output') {
-          const live = replayedRef.current !== null && parsed.seq > replayedRef.current
-          if (parsed.taskId !== null && live) {
-            const attempt = attemptsRef.current.get(parsed.taskId) ?? 1
-            agentLogStore.appendCheckOutput(
-              agentLogKey(repo, parsed.taskId, attempt),
-              parsed.ts,
-              parsed.text,
-            )
-          }
-        } else {
-          enqueue(parsed)
-        }
-      } catch {
-        // a malformed event must not drop the stream
-      }
-    }
-    const unfollow = followRepo(repo, {
-      status: (status) => {
-        setConnection(status)
-      },
-      events: (data) => {
-        for (const item of data) receive(item)
-      },
-      replayed: (seq) => {
-        replayedRef.current = seq
-        setReplayed(seq)
-      },
-    })
-    return () => {
-      unfollow()
-      if (frame !== null) cancelAnimationFrame(frame)
-    }
-  }, [repo, polling])
-  return null
-}
-
-function notifyEvent(event: StoredEvent, live: boolean): boolean {
-  if (event.type === 'notify.idle') {
-    if (live) {
-      window.dispatchEvent(
-        new CustomEvent('amagi:idle-notification', {
-          detail: { title: event.title, body: event.body },
-        }),
-      )
-    }
-    return true
-  }
-  if (event.type === 'notify.failed' && event.channel === 'libnotify') {
-    if (live) {
-      window.dispatchEvent(
-        new CustomEvent('amagi:desktop-notification-failure', {
-          detail: { title: event.title, body: event.detail },
-        }),
-      )
-    }
-    return true
-  }
-  return false
-}
-
 const OTHER_REPO_LOG_POLL_MS = 4000
-
-function isLogEvent(
-  event: StoredEvent,
-): event is Extract<StoredEvent, { type: 'agent.stream' | 'checks.output' }> {
-  return event.type === 'agent.stream' || event.type === 'checks.output'
-}
-
-/** The replayed seq each agent log buffer was backfilled up to. */
-const backfills = new Map<string, number>()
-
-function forgetBackfills(repo: string): void {
-  for (const key of backfills.keys()) if (key.startsWith(`${repo}/`)) backfills.delete(key)
-}
 
 /**
  * Fills a task's agent log buffer with the lines the compact replay left out.
  * A repo other than the streamed one has no live lines, so its log is polled
  * instead: everything stored so far, then the lines added since.
  */
+/** Fetches stored events, throwing on a non-OK status so callers can retry instead of mistaking it for empty. */
+function fetchEvents(url: string): Promise<StoredEvent[]> {
+  return fetch(url).then((res) => {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json() as Promise<StoredEvent[]>
+  })
+}
+
 export function useAgentLogBackfill(repo: string, taskId: string, attempt: number): void {
   const replayed = useContext(SnapshotsContext).get(repo)?.replayed
   const streamed = replayed !== undefined
@@ -446,13 +247,9 @@ export function useAgentLogBackfill(repo: string, taskId: string, attempt: numbe
     let sinceSeq = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     const poll = () => {
-      fetch(
+      fetchEvents(
         `${apiBase}/api/repos/${repo}/tasks/${encodeURIComponent(taskId)}/agent-log?attempt=${attempt}&untilSeq=${Number.MAX_SAFE_INTEGER}&sinceSeq=${sinceSeq}`,
       )
-        .then((res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          return res.json() as Promise<StoredEvent[]>
-        })
         .then((events) => {
           if (!alive) return
           const lines = events.filter(isLogEvent)
@@ -485,14 +282,10 @@ export function useAgentLogBackfill(repo: string, taskId: string, attempt: numbe
     const key = agentLogKey(repo, taskId, attempt)
     if (backfills.get(key) === untilSeq) return
     backfills.set(key, untilSeq)
-    fetch(
+    // fetchEvents throws on a non-OK status, so the catch below forgets the key and a remount asks again.
+    fetchEvents(
       `${apiBase}/api/repos/${repo}/tasks/${encodeURIComponent(taskId)}/agent-log?attempt=${attempt}&untilSeq=${untilSeq}`,
     )
-      .then((res) => {
-        // Thrown, not read as empty, so the catch below forgets the key and a remount asks again.
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        return res.json() as Promise<StoredEvent[]>
-      })
       .then((events) => {
         // A reconnect since the request cleared the buffer and asked again.
         if (backfills.get(key) !== untilSeq) return
@@ -567,7 +360,7 @@ type RunLaunch =
   | { workflow: RunOptions['workflow'] }
   | { workflowId: string; inputs?: Record<string, string> }
 
-export type RunnerApi = {
+type RunnerApi = {
   status: RunnerStatus | null
   /** Choices for a manual launch, or null before the first fetch. */
   options: RunOptionsInfo | null
@@ -578,7 +371,7 @@ export type RunnerApi = {
   stop: (taskId: string) => Promise<{ ok: boolean; error?: string }>
 }
 
-export type RunOptionsInfo = {
+type RunOptionsInfo = {
   harnesses: { name: string; kind: Config['harness']['implement']['kind'] }[]
   models: Record<string, string[]>
   efforts: Record<string, string[]>
@@ -594,24 +387,19 @@ const RunnerContext = createContext<RunnerApi>({
 
 /** Runner availability plus launch/stop, polled so the header stays honest. */
 export function RunnerProvider({ repo, children }: { repo?: string; children: ReactNode }) {
-  const base = (import.meta.env.VITE_API_BASE ?? '') as string
   const dashboard = useContext(ReposContext)
   const selected = repo ?? dashboard.selected
   const optionsRepo = selected ?? dashboard.repos?.[0]?.key ?? null
-  const runnerUrl = selected === null ? null : `${base}/api/repos/${selected}/runner`
+  const runnerUrl = selected === null ? null : `${apiBase}/api/repos/${selected}/runner`
   const runnerPoll = usePoll(runnerUrl, 4000)
   const status = pollOk(runnerPoll) ? (runnerPoll.body as RunnerStatus) : null
   const [options, setOptions] = useState<RunOptionsInfo | null>(null)
-
-  const refresh = () => {
-    if (runnerUrl !== null) refreshPoll(runnerUrl)
-  }
 
   useEffect(() => {
     setOptions(null)
     if (optionsRepo === null) return
     let alive = true
-    fetch(`${base}/api/repos/${optionsRepo}/runner/options`)
+    fetch(`${apiBase}/api/repos/${optionsRepo}/runner/options`)
       .then((r) => (r.ok ? (r.json() as Promise<RunOptionsInfo>) : null))
       .then((value) => {
         if (alive) setOptions(value)
@@ -624,47 +412,45 @@ export function RunnerProvider({ repo, children }: { repo?: string; children: Re
     }
   }, [optionsRepo])
 
+  // The mutation lands in the store only after this request; if the event
+  // stream is stale the change never arrives, so force a resync.
+  const runCall = async (
+    path: string,
+    payload?: unknown,
+  ): Promise<{ taskId: string | undefined } | { error: string }> => {
+    const repoKey = selected as string
+    try {
+      const res = await fetch(`${apiBase}/api/repos/${repoKey}/${path}`, {
+        method: 'POST',
+        ...(payload === undefined
+          ? {}
+          : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }),
+      })
+      if (runnerUrl !== null) refreshPoll(runnerUrl)
+      dashboard.resyncStream(repoKey)
+      const body = (await res.json().catch(() => null)) as {
+        taskId?: string
+        error?: string
+      } | null
+      return res.ok ? { taskId: body?.taskId } : { error: body?.error ?? `HTTP ${res.status}` }
+    } catch {
+      return { error: 'could not reach the amagi server' }
+    }
+  }
+
   const start = async (
     taskId: string,
     opts: RunLaunch,
   ): Promise<{ ok: true; taskId: string } | { ok: false; error?: string }> => {
     if (selected === null) return { ok: false, error: 'select a repository first' }
-    try {
-      const res = await fetch(`${base}/api/repos/${selected}/runs`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ taskId, ...opts }),
-      })
-      refresh()
-      // The launch lands in the store only after this request; if the event
-      // stream is stale the new task's title/agent never arrive, so force a
-      // resync instead of leaving the worker slot showing a bare task id.
-      dashboard.resyncStream(selected)
-      if (res.ok) {
-        const body = (await res.json()) as { taskId?: string }
-        return { ok: true, taskId: body.taskId ?? '' }
-      }
-      const parsed = (await res.json().catch(() => null)) as { error?: string } | null
-      return { ok: false, error: parsed?.error ?? `HTTP ${res.status}` }
-    } catch {
-      return { ok: false, error: 'could not reach the amagi server' }
-    }
+    const res = await runCall('runs', { taskId, ...opts })
+    return 'error' in res ? { ok: false, error: res.error } : { ok: true, taskId: res.taskId ?? '' }
   }
 
   const stop = async (taskId: string): Promise<{ ok: boolean; error?: string }> => {
     if (selected === null) return { ok: false, error: 'select a repository first' }
-    try {
-      const res = await fetch(`${base}/api/repos/${selected}/runs/${taskId}/stop`, {
-        method: 'POST',
-      })
-      refresh()
-      dashboard.resyncStream(selected)
-      if (res.ok) return { ok: true }
-      const parsed = (await res.json().catch(() => null)) as { error?: string } | null
-      return { ok: false, error: parsed?.error ?? `HTTP ${res.status}` }
-    } catch {
-      return { ok: false, error: 'could not reach the amagi server' }
-    }
+    const res = await runCall(`runs/${taskId}/stop`)
+    return 'error' in res ? { ok: false, error: res.error } : { ok: true }
   }
 
   return (
@@ -688,7 +474,7 @@ export function useConnection(): StreamStatus {
     : 'connecting'
 }
 
-export type SeatState = {
+type SeatState = {
   seat: string
   state: 'free' | 'held'
   holder: {
@@ -696,7 +482,6 @@ export type SeatState = {
     taskId?: string
     attempt?: number
     title?: string
-    watcher?: string
     status?: string
     since?: number | null
   } | null

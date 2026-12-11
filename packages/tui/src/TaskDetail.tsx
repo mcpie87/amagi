@@ -25,7 +25,7 @@ const STATE_COLOR: Partial<Record<TaskState, string>> = {
   done: 'green',
 }
 
-function Badge({ state }: { state: TaskState }) {
+export function Badge({ state }: { state: TaskState }) {
   return <Text color={STATE_COLOR[state] ?? 'gray'}>{state}</Text>
 }
 

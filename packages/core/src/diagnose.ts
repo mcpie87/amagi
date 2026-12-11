@@ -18,11 +18,6 @@ const PROBE_TTL_MS = 5 * 60_000
 /** When each forge API root and token pair last answered the probe. */
 const probedAt = new Map<string, number>()
 
-function binaryExists(bin: string): boolean {
-  const r = Bun.spawnSync(['which', bin], { stdout: 'pipe', stderr: 'pipe' })
-  return r.exitCode === 0
-}
-
 /**
  * The forge remote exists and points at the selected forge, so a push never
  * carries one forge's token to another. Passes when the forge host is unknown.
@@ -72,26 +67,19 @@ async function forgeAuthCheck(
 
 /** Manual launches validate their selected binary. The repository inventory is advisory. */
 function harnessChecks(config: Config): Diagnostic[] {
-  const uses = [{ user: 'harness.implement', harness: config.harness.implement }]
-
-  const byBin = new Map<string, string[]>()
-  for (const { user, harness } of uses) {
-    const bin = [harness.bin ?? harness.kind].flat()[0] ?? harness.kind
-    const users = byBin.get(bin) ?? []
-    users.push(user)
-    byBin.set(bin, users)
-  }
-  return [...byBin].map(([bin, users]) => {
-    const name = `harness ${bin}`
-    const found = Bun.which(bin)
-    if (found !== null) return { name, ok: true, detail: found }
-    return {
+  const harness = config.harness.implement
+  const bin = [harness.bin ?? harness.kind].flat()[0] ?? harness.kind
+  const name = `harness ${bin}`
+  const found = Bun.which(bin)
+  if (found !== null) return [{ name, ok: true, detail: found }]
+  return [
+    {
       name,
       ok: false,
-      detail: `${bin} not on PATH (used by ${users.join(', ')}); shell aliases and functions are not visible, point bin at an executable or an argv list starting with one`,
+      detail: `${bin} not on PATH (used by harness.implement); shell aliases and functions are not visible, point bin at an executable or an argv list starting with one`,
       advisory: true,
-    }
-  })
+    },
+  ]
 }
 
 /**
@@ -122,7 +110,7 @@ export async function diagnoseRepo(entry: RegistryEntry): Promise<Diagnostic[]> 
   }
 
   if (config.tracker.kind === 'beads') {
-    const found = binaryExists('bd')
+    const found = Bun.which('bd') !== null
     checks.push({
       name: 'tracker beads',
       ok: found,

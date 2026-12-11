@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { serve } from '../../server/src/serve.ts'
 import { type TestWorkspaces, testWorkspaces } from '../../server/src/test-util.ts'
-import { requestGitWrite, taskIdFromBranch } from './git-request.ts'
+import { requestGitWrite } from './git-request.ts'
 
 let ws: TestWorkspaces
 let store: import('@amagi/core').Store
@@ -46,11 +46,6 @@ afterEach(async () => {
   ws.cleanup()
   rmSync(repo, { recursive: true, force: true })
   rmSync(wt, { recursive: true, force: true })
-})
-
-test('taskIdFromBranch parses the worktree branch', () => {
-  expect(taskIdFromBranch(branch)).toBe('am-bd1')
-  expect(taskIdFromBranch('main')).toBeNull()
 })
 
 test('requesting a commit returns the sha and records commit.created', async () => {

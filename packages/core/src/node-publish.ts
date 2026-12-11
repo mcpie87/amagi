@@ -14,15 +14,11 @@ import {
 import { applyRepoIdentity, type WorktreeSpec } from './worktree.ts'
 
 const protectedNames = [
-  '.git',
-  '.gitattributes',
-  '.gitmodules',
-  '.amagi',
+  ...'.git .gitattributes .gitmodules .amagi'.split(' '),
   ATTACHMENTS_DIR,
   TASK_SCRATCH_DIR,
 ]
 const fileModes = ['000000', '100644', '100755']
-const maxExpandedBytes = 512 * 1024 * 1024
 
 function assertPatchPath(path: string): void {
   if (
@@ -79,19 +75,16 @@ export async function materializeNodeDelta({
   let expanded = 0
   for (const match of delta.patch.matchAll(/^(?:literal|delta) (\d+)$/gm)) {
     expanded += Number(match[1])
-    if (expanded > maxExpandedBytes)
+    if (expanded > 512 * 1024 * 1024)
       throw new Error('Node binary patch expands beyond the publication limit')
   }
   signal.throwIfAborted()
   assertLive()
   const settings = [
-    '-c',
     'core.hooksPath=/dev/null',
-    '-c',
     'core.fsmonitor=false',
-    '-c',
     'core.attributesFile=/dev/null',
-  ]
+  ].flatMap((setting) => ['-c', setting])
   const safe: Exec = (argv, options) => {
     if (argv[0] !== 'git') throw new Error('Publication can only run Git on the controller')
     return exec(['git', ...settings, ...argv.slice(1)], options)
@@ -155,14 +148,12 @@ export async function materializeNodeDelta({
     )
     for (const name of names) {
       settings.push(
-        '-c',
-        `${name}.clean=`,
-        '-c',
-        `${name}.smudge=`,
-        '-c',
-        `${name}.process=`,
-        '-c',
-        `${name}.required=false`,
+        ...[
+          `${name}.clean=`,
+          `${name}.smudge=`,
+          `${name}.process=`,
+          `${name}.required=false`,
+        ].flatMap((setting) => ['-c', setting]),
       )
     }
     await checked(['read-tree', base], path)

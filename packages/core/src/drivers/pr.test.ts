@@ -32,6 +32,21 @@ function fake(routes: (cmd: Call) => ExecResult | undefined): {
 
 const ok = (stdout: string): ExecResult => ({ exitCode: 0, stdout, stderr: '' })
 
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status })
+const unexpected = (): Response => new Response('unexpected request', { status: 500 })
+
+const createOpts = (over: Record<string, unknown> = {}) => ({
+  cwd: '/wt',
+  branch: 'amagi/am-1-do-the-thing',
+  base: 'main',
+  remote: 'origin',
+  title: 'Do the thing',
+  body: 'Task: am-1',
+  labels: [] as string[],
+  ...over,
+})
+
 /**
  * Stubs fetch for `fn`; `routes` gets the API path after /api/vN/ (or after
  * api.github.com/), the method, the parsed JSON body and the request headers.
@@ -183,9 +198,6 @@ test.each([
 describe('githubPr', () => {
   const remote = () =>
     fake((c) => (c.includes('get-url') ? ok('git@github.com:owner/repo.git') : undefined))
-  const json = (body: unknown, status = 200): Response =>
-    new Response(JSON.stringify(body), { status })
-  const unexpected = (): Response => new Response('unexpected request', { status: 500 })
 
   /** A single-PR answer; `over` replaces fields, e.g. `mergeable: null` while GitHub computes. */
   const pull = (number: number, over: Record<string, unknown> = {}) => ({
@@ -227,15 +239,7 @@ describe('githubPr', () => {
         return unexpected()
       },
       () =>
-        makePrDriver('github', 'origin', exec).createPr({
-          cwd: '/wt',
-          branch: 'amagi/am-1-do-the-thing',
-          base: 'main',
-          remote: 'origin',
-          title: 'Do the thing',
-          body: 'Task: am-1',
-          labels: amagiLabels('bug'),
-        }),
+        makePrDriver('github', 'origin', exec).createPr(createOpts({ labels: amagiLabels('bug') })),
     )
 
     expect(calls.find((c) => c.includes('push'))).toEqual([
@@ -289,16 +293,7 @@ describe('githubPr', () => {
         if (path.endsWith('/labels')) return json([], 200)
         return unexpected()
       },
-      () =>
-        makePrDriver('github', 'origin', exec).createPr({
-          cwd: '/wt',
-          branch: 'amagi/am-1-do-the-thing',
-          base: 'main',
-          remote: 'origin',
-          title: 't',
-          body: 'b',
-          labels: [],
-        }),
+      () => makePrDriver('github', 'origin', exec).createPr(createOpts({ title: 't', body: 'b' })),
     )
 
     expect(calls.find((c) => c.includes('push'))).toEqual([
@@ -326,15 +321,9 @@ describe('githubPr', () => {
           ? json([{ number: 36, html_url: 'https://github.com/owner/repo/pull/36' }])
           : unexpected(),
       () =>
-        makePrDriver('github', 'origin', exec).createPr({
-          cwd: '/wt',
-          branch: 'amagi/am-1',
-          base: 'main',
-          remote: 'origin',
-          title: 't',
-          body: 'b',
-          labels: [],
-        }),
+        makePrDriver('github', 'origin', exec).createPr(
+          createOpts({ branch: 'amagi/am-1', title: 't', body: 'b' }),
+        ),
     )
 
     await expect(create).rejects.toThrow('open pull request #36')
@@ -380,15 +369,14 @@ describe('githubPr', () => {
         return unexpected()
       },
       () =>
-        makePrDriver('github', 'origin', exec).createPr({
-          cwd: '/wt',
-          branch: 'amagi/am-1',
-          base: 'main',
-          remote: 'origin',
-          title: 't',
-          body: 'b',
-          labels: ['amagi', 'amagi/chore'],
-        }),
+        makePrDriver('github', 'origin', exec).createPr(
+          createOpts({
+            branch: 'amagi/am-1',
+            title: 't',
+            body: 'b',
+            labels: ['amagi', 'amagi/chore'],
+          }),
+        ),
     )
 
     expect(writes.map(([, path]) => path)).toEqual([
@@ -467,31 +455,6 @@ describe('githubPr', () => {
     expect(status).toBe('unknown')
     expect(reads).toBe(5)
   }, 10_000)
-
-  test('collects conversation, review, and inline comments from the api', async () => {
-    const { exec } = remote()
-    const comments = await withFetch(
-      (path) => {
-        if (path === 'repos/owner/repo/issues/7/comments?per_page=100&page=1') {
-          return json([{ id: 1, user: { login: 'bob' }, body: 'hello' }])
-        }
-        if (path === 'repos/owner/repo/pulls/7/reviews?per_page=100&page=1') {
-          return json([{ id: 2, user: { login: 'bob' }, body: '@chise-maru this is wrong' }])
-        }
-        if (path === 'repos/owner/repo/pulls/7/comments?per_page=100&page=1') {
-          return json([{ id: 3, user: { login: 'bob' }, body: 'remove this file' }])
-        }
-        return unexpected()
-      },
-      () => makePrDriver('github', 'origin', exec).listComments('/repo', 7),
-    )
-
-    expect(comments).toEqual([
-      { id: '1', user: 'bob', body: 'hello' },
-      { id: '2', user: 'bob', body: '@chise-maru this is wrong' },
-      { id: '3', user: 'bob', body: 'remove this file' },
-    ])
-  })
 
   test('posts a comment to the pr conversation', async () => {
     const { exec } = remote()
@@ -577,85 +540,6 @@ describe('githubPr', () => {
     expect(reads).toBe(2)
   })
 
-  test('reads base and head shas and changed files from the api', async () => {
-    const { exec } = remote()
-    const changes = await withFetch(
-      (path) => {
-        if (path === 'repos/owner/repo/pulls/7') {
-          return json(
-            pull(7, {
-              base: { ref: 'main', sha: 'base-sha' },
-              head: { ref: 'amagi/am-1-do-the-thing', sha: 'head-sha' },
-              changed_files: 140,
-            }),
-          )
-        }
-        if (path === 'repos/owner/repo/pulls/7/files?per_page=100') {
-          return json([{ filename: 'src/a.ts' }, { filename: 'src/b.ts' }])
-        }
-        return unexpected()
-      },
-      () => makePrDriver('github', 'origin', exec).getPrChanges('/repo', 7),
-    )
-
-    expect(changes).toEqual({
-      baseSha: 'base-sha',
-      headSha: 'head-sha',
-      changedFiles: ['src/a.ts', 'src/b.ts'],
-      fileCount: 140,
-    })
-  })
-
-  test('fetches the pr diff with the diff media type', async () => {
-    const { exec } = remote()
-    const accepts: string[] = []
-    const diff = await withFetch(
-      (path, _method, _body, headers) => {
-        accepts.push(headers?.get('accept') ?? '')
-        return path === 'repos/owner/repo/pulls/7'
-          ? new Response('diff --git a/x b/x\n')
-          : unexpected()
-      },
-      () => makePrDriver('github', 'origin', exec).getPrDiff('/repo', 7),
-    )
-
-    expect(accepts).toEqual(['application/vnd.github.diff'])
-    expect(diff).toBe('diff --git a/x b/x\n')
-  })
-
-  test('adds and removes a label on an existing pr', async () => {
-    const { exec } = remote()
-    const writes: Array<[string, string, unknown]> = []
-    await withFetch(
-      (path, method, body) => {
-        writes.push([method, path, body])
-        return method === 'DELETE' ? new Response(null, { status: 204 }) : json([], 200)
-      },
-      async () => {
-        const driver = makePrDriver('github', 'origin', exec)
-        await driver.addLabel('/repo', 7, 'amagi/needs-closing')
-        await driver.removeLabel('/repo', 7, 'amagi/needs-closing')
-      },
-    )
-
-    expect(writes).toEqual([
-      ['POST', 'repos/owner/repo/issues/7/labels', { labels: ['amagi/needs-closing'] }],
-      ['DELETE', 'repos/owner/repo/issues/7/labels/amagi%2Fneeds-closing', undefined],
-    ])
-  })
-
-  test('removing a label already gone from the pr is not an error, any other failure is', async () => {
-    const { exec } = remote()
-    const remove = (status: number) =>
-      withFetch(
-        () => new Response('{"message":"Not Found"}', { status }),
-        () => makePrDriver('github', 'origin', exec).removeLabel('/repo', 7, 'P2'),
-      )
-
-    await remove(404)
-    await expect(remove(403)).rejects.toThrow(/403/)
-  })
-
   test('throws a clear error without a token', async () => {
     delete process.env.GH_TOKEN
     const { exec } = remote()
@@ -669,8 +553,11 @@ describe('forgejoPr', () => {
   const remote = () =>
     fake((cmd) => (cmd.includes('get-url') ? ok('git@git.example.com:owner/repo.git') : undefined))
 
-  test('pushes and creates the pr through the forgejo api', async () => {
+  beforeEach(() => {
     process.env.FORGEJO_TOKEN = 'fj_tok'
+  })
+
+  test('pushes and creates the pr through the forgejo api', async () => {
     const { exec, calls, invocations } = remote()
     const created: unknown[] = []
     await withFetch(
@@ -692,15 +579,9 @@ describe('forgejoPr', () => {
         return new Response('[]', { status: 200 })
       },
       async () => {
-        const pr = await makePrDriver('forgejo', 'origin', exec).createPr({
-          cwd: '/wt',
-          branch: 'amagi/am-1',
-          base: 'main',
-          remote: 'origin',
-          title: 'Do the thing',
-          body: 'Task: am-1',
-          labels: ['amagi'],
-        })
+        const pr = await makePrDriver('forgejo', 'origin', exec).createPr(
+          createOpts({ branch: 'amagi/am-1', labels: ['amagi'] }),
+        )
         expect(pr).toEqual({ url: 'https://git.example.com/owner/repo/pulls/3', number: 3 })
       },
     )
@@ -724,7 +605,6 @@ describe('forgejoPr', () => {
   })
 
   test('posts a comment through the forgejo api', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
     const { exec, calls } = remote()
     const posted: unknown[] = []
     await withFetch(
@@ -740,7 +620,6 @@ describe('forgejoPr', () => {
   })
 
   test('resolves merged state from the forgejo api', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
     const { exec } = remote()
     const state = await withFetch(
       (_path, _method) =>
@@ -751,7 +630,6 @@ describe('forgejoPr', () => {
   })
 
   test('lists open PRs across pages through the forgejo api', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
     const { exec } = remote()
     const pr = (number: number) => ({
       number,
@@ -797,7 +675,6 @@ describe('forgejoPr', () => {
   })
 
   test('reports a conflict only when mergeable is false and a local merge-tree agrees', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
     const status = async (pr: Record<string, unknown>, mergeTreeExit = 0) => {
       const { exec } = fake((cmd) => {
         if (cmd.includes('get-url')) return ok('git@git.example.com:owner/repo.git')
@@ -818,7 +695,6 @@ describe('forgejoPr', () => {
   })
 
   test('fetches a base commit missing locally before the merge-tree verdict', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
     let fetched = false
     const { exec, invocations } = fake((cmd) => {
       if (cmd.includes('get-url')) return ok('git@git.example.com:owner/repo.git')
@@ -849,101 +725,7 @@ describe('forgejoPr', () => {
     expect(fetch?.env?.GIT_CONFIG_VALUE_0).toBe('git@git.example.com:')
   })
 
-  test('collects conversation, paged review, and per-review inline comments', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
-    const { exec } = remote()
-    const review = (id: number, comments_count: number) => ({
-      id,
-      user: { login: 'rev' },
-      body: '',
-      comments_count,
-    })
-    const comments = await withFetch(
-      (path) => {
-        if (path === 'repos/owner/repo/issues/3/comments') {
-          return new Response(JSON.stringify([{ id: 1, user: { login: 'op' }, body: 'hi' }]))
-        }
-        if (path === 'repos/owner/repo/pulls/3/reviews?limit=50&page=1') {
-          return new Response(
-            JSON.stringify(Array.from({ length: 50 }, (_, i) => review(i + 100, 0))),
-          )
-        }
-        if (path === 'repos/owner/repo/pulls/3/reviews?limit=50&page=2') {
-          return new Response(JSON.stringify([review(200, 1)]))
-        }
-        if (path === 'repos/owner/repo/pulls/3/reviews?limit=50&page=3') {
-          return new Response('[]')
-        }
-        if (path === 'repos/owner/repo/pulls/3/reviews/200/comments') {
-          return new Response(JSON.stringify([{ id: 9, user: { login: 'rev' }, body: 'nit' }]))
-        }
-        return new Response('not found', { status: 404 })
-      },
-      () => makePrDriver('forgejo', 'origin', exec).listComments('/wt', 3),
-    )
-    expect(comments).toHaveLength(53)
-    expect(comments[0]).toEqual({ id: '1', user: 'op', body: 'hi' })
-    expect(comments.at(-1)).toEqual({ id: '9', user: 'rev', body: 'nit' })
-  })
-
-  test('tolerates a missing comment endpoint but surfaces a server error', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
-    const { exec } = remote()
-    const list = (status: number) =>
-      withFetch(
-        (path) =>
-          path.startsWith('repos/owner/repo/issues/3/comments')
-            ? new Response('[]')
-            : new Response('boom', { status }),
-        () => makePrDriver('forgejo', 'origin', exec).listComments('/wt', 3),
-      )
-    expect(await list(404)).toEqual([])
-    await expect(list(500)).rejects.toThrow(/500/)
-  })
-
-  test('fetches the pr diff through the forgejo api', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
-    const { exec } = remote()
-    const diff = await withFetch(
-      (path) =>
-        path === 'repos/owner/repo/pulls/3.diff'
-          ? new Response('diff --git a/x b/x\n', { status: 200 })
-          : new Response('[]', { status: 200 }),
-      () => makePrDriver('forgejo', 'origin', exec).getPrDiff('/wt', 3),
-    )
-    expect(diff).toBe('diff --git a/x b/x\n')
-  })
-
-  test('reads base and head shas and changed files through the forgejo api', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
-    const { exec } = remote()
-    const changes = await withFetch(
-      (path) => {
-        if (path === 'repos/owner/repo/pulls/3') {
-          return new Response(
-            JSON.stringify({ base: { sha: 'base-sha' }, head: { sha: 'head-sha' } }),
-          )
-        }
-        if (path === 'repos/owner/repo/pulls/3/files?limit=100') {
-          return new Response(JSON.stringify([{ filename: 'src/a.ts' }]), {
-            headers: { 'x-total-count': '120' },
-          })
-        }
-        return new Response('boom', { status: 500 })
-      },
-      () => makePrDriver('forgejo', 'origin', exec).getPrChanges('/wt', 3),
-    )
-
-    expect(changes).toEqual({
-      baseSha: 'base-sha',
-      headSha: 'head-sha',
-      changedFiles: ['src/a.ts'],
-      fileCount: 120,
-    })
-  })
-
   test('closes the pr through the forgejo api after posting the reason', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
     const { exec } = remote()
     const writes: unknown[] = []
     await withFetch(
@@ -964,6 +746,7 @@ describe('forgejoPr', () => {
   })
 
   test('throws a clear error without a token', async () => {
+    delete process.env.FORGEJO_TOKEN
     const { exec } = remote()
     await expect(
       withFetch(
@@ -971,40 +754,6 @@ describe('forgejoPr', () => {
         () => makePrDriver('forgejo', 'origin', exec).postComment('/wt', 3, 'hi'),
       ),
     ).rejects.toThrow(/FORGEJO_TOKEN/)
-  })
-
-  test('adds and removes a label on an existing pull request', async () => {
-    process.env.FORGEJO_TOKEN = 'fj_tok'
-    const { exec } = remote()
-    const edits: unknown[] = []
-    await withFetch(
-      (path, method, body) => {
-        // A server capped below our limit answers short pages that are not the last.
-        if (path === 'repos/owner/repo/labels?limit=50&page=1' && method === 'GET') {
-          return new Response(
-            JSON.stringify(Array.from({ length: 30 }, (_, i) => ({ id: i + 100, name: `l${i}` }))),
-          )
-        }
-        if (path === 'repos/owner/repo/labels?limit=50&page=2' && method === 'GET') {
-          return new Response(JSON.stringify([{ id: 5, name: 'amagi/needs-closing' }]))
-        }
-        if (path === 'repos/owner/repo/issues/3/labels' && method === 'POST') {
-          edits.push(body)
-          return new Response('{}', { status: 200 })
-        }
-        if (path === 'repos/owner/repo/issues/3/labels/5' && method === 'DELETE') {
-          edits.push('deleted 5')
-          return new Response(null, { status: 204 })
-        }
-        return new Response('{}', { status: 200 })
-      },
-      async () => {
-        const driver = makePrDriver('forgejo', 'origin', exec)
-        await driver.addLabel('/wt', 3, 'amagi/needs-closing')
-        await driver.removeLabel('/wt', 3, 'amagi/needs-closing')
-      },
-    )
-    expect(edits).toEqual([{ labels: [5] }, 'deleted 5'])
   })
 })
 
@@ -1229,15 +978,7 @@ describe('gitlabPr', () => {
         return new Response('[]')
       },
       () =>
-        makePrDriver('gitlab', 'origin', exec).createPr({
-          cwd: '/wt',
-          branch: 'amagi/am-1-do-the-thing',
-          base: 'main',
-          remote: 'origin',
-          title: 'Do the thing',
-          body: 'Task: am-1',
-          labels: amagiLabels('bug'),
-        }),
+        makePrDriver('gitlab', 'origin', exec).createPr(createOpts({ labels: amagiLabels('bug') })),
     )
 
     expect(calls.find((c) => c.includes('push'))).toEqual([
@@ -1323,64 +1064,7 @@ describe('gitlabPr', () => {
     )
   })
 
-  test('collects notes as comments, skipping system notes', async () => {
-    const notes = [
-      { id: 1, body: '@chise-maru explain', author: { username: 'mcpie' }, system: false },
-      { id: 2, body: 'added 1 commit', author: { username: 'mcpie' }, system: true },
-    ]
-    const { exec } = remote()
-    const comments = await withFetch(
-      (path) => {
-        expect(path).toBe(`${project}/merge_requests/7/notes?per_page=100&page=1`)
-        return new Response(JSON.stringify(notes))
-      },
-      () => makePrDriver('gitlab', 'origin', exec).listComments('/repo', 7),
-    )
-    expect(comments).toEqual([{ id: '1', user: 'mcpie', body: '@chise-maru explain' }])
-  })
-
-  test('reads diff refs and changed files of a merge request', async () => {
-    const { exec } = remote()
-    const changes = await withFetch(
-      (path) => {
-        if (path === `${project}/merge_requests/7`) {
-          return new Response(
-            JSON.stringify(
-              mr({
-                diff_refs: { base_sha: 'base-sha', head_sha: 'head-sha' },
-                changes_count: '1000+',
-              }),
-            ),
-          )
-        }
-        if (path === `${project}/merge_requests/7/diffs?per_page=100`) {
-          return new Response(JSON.stringify([{ new_path: 'src/a.ts' }]))
-        }
-        return new Response('boom', { status: 500 })
-      },
-      () => makePrDriver('gitlab', 'origin', exec).getPrChanges('/repo', 7),
-    )
-    expect(changes).toEqual({
-      baseSha: 'base-sha',
-      headSha: 'head-sha',
-      changedFiles: ['src/a.ts'],
-      fileCount: 1000,
-    })
-  })
-
-  test('fetches the raw diff of a merge request', async () => {
-    const { exec } = remote()
-    const diff = await withFetch(
-      (path) =>
-        path === `${project}/merge_requests/7/raw_diffs`
-          ? new Response('diff --git a/x b/x\n')
-          : new Response('boom', { status: 500 }),
-      () => makePrDriver('gitlab', 'origin', exec).getPrDiff('/repo', 7),
-    )
-    expect(diff).toBe('diff --git a/x b/x\n')
-  })
-
-  test('closes with the reason as a note, and edits labels in place', async () => {
+  test('closes with the reason as a note', async () => {
     const { exec } = remote()
     const writes: Array<[string, string, unknown]> = []
     await withFetch(
@@ -1391,15 +1075,11 @@ describe('gitlabPr', () => {
       async () => {
         const driver = makePrDriver('gitlab', 'origin', exec)
         await driver.closePr('/repo', 7, 'superseded')
-        await driver.addLabel('/repo', 7, 'amagi/needs-closing')
-        await driver.removeLabel('/repo', 7, 'P2')
       },
     )
     expect(writes).toEqual([
       ['POST', `${project}/merge_requests/7/notes`, { body: 'superseded' }],
       ['PUT', `${project}/merge_requests/7`, { state_event: 'close' }],
-      ['PUT', `${project}/merge_requests/7`, { add_labels: 'amagi/needs-closing' }],
-      ['PUT', `${project}/merge_requests/7`, { remove_labels: 'P2' }],
     ])
   })
 

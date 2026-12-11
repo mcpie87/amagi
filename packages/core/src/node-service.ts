@@ -1,30 +1,36 @@
-import { Database } from 'bun:sqlite'
-import { closeSync, constants, fstatSync, mkdirSync, openSync } from 'node:fs'
-import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from 'node:http'
-import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
-import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { z } from 'zod'
 import type { EventBody } from './events.ts'
 import { hostSlots, type NodeConfig, readNodeToken } from './node-config.ts'
 import { sampleNodeHealth } from './node-health-linux.ts'
+import type {
+  NodePublish,
+  NodeTaskSpec,
+  NodeTrackerCall,
+  NodeUpload,
+  NodeUploaded,
+} from './node-protocol.ts'
 import {
   NODE_MAX_POLL_MS,
   NODE_PROTOCOL_VERSION,
-  type NodePublish,
-  type NodeTaskSpec,
-  type NodeTrackerCall,
-  type NodeUpload,
-  type NodeUploaded,
-  nodeEvents,
   nodeHello,
-  nodeId,
   nodePollResult,
   nodePublished,
   nodeTaskSpec,
   nodeUploaded,
 } from './node-protocol.ts'
 import { NODE_LEASE_TTL_MS, type NodeLease } from './node-registry.ts'
+import {
+  controllerClient,
+  Disconnected,
+  eventDelivery,
+  LeaseConflict,
+  NodeFailure,
+  openNodeState,
+  type Post,
+  RETRY_MS,
+  retrying,
+} from './node-service-client.ts'
 import type { WorkflowAgentStep, WorkflowIntervention } from './workflow.ts'
 
 type NodeCapabilities = Pick<
@@ -60,414 +66,6 @@ export type NodeExecutor = {
   step?(lease: NodeLease): WorkflowAgentStep | null
   /** Applies an operator intervention the controller relayed for the lease's run. */
   intervene?(lease: NodeLease, request: WorkflowIntervention): void
-}
-
-const POLL_INTERVAL_MS = 500
-const HELLO_REFRESH_MS = 30_000
-const RETRY_MS = 1_000
-const RPC_TIMEOUT_MS = NODE_MAX_POLL_MS + 5_000
-const MAX_BATCH_BYTES = 768 * 1024
-const MAX_BATCH_EVENTS = 32
-
-class Disconnected extends Error {}
-class LeaseConflict extends Error {}
-class NodeFailure extends Error {}
-
-function openStateDatabase(path: string): Database {
-  const fd = openSync(
-    path,
-    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    0o600,
-  )
-  try {
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o600) {
-      throw new NodeFailure('Unsafe node state database')
-    }
-  } finally {
-    closeSync(fd)
-  }
-  return new Database(path)
-}
-
-function openNodeState(config: NodeConfig) {
-  let lock: Database | undefined
-  let journal: Database | undefined
-  try {
-    mkdirSync(config.stateDir, { recursive: true, mode: 0o700 })
-    const dir = openSync(
-      config.stateDir,
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    )
-    try {
-      const stat = fstatSync(dir)
-      if (stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o700) {
-        throw new NodeFailure('Node state directory must be owned and mode 0700')
-      }
-    } finally {
-      closeSync(dir)
-    }
-    lock = openStateDatabase(join(config.stateDir, 'node.lock'))
-    lock.exec('pragma busy_timeout = 0')
-    try {
-      // A kernel-released SQLite write lock cannot be stranded by SIGKILL or PID reuse.
-      lock.exec('begin immediate')
-    } catch {
-      throw new NodeFailure('Node state is already locked or unavailable')
-    }
-    journal = openStateDatabase(join(config.stateDir, 'leases.db'))
-    journal.exec(`
-      pragma synchronous = full;
-      create table if not exists node_owner (singleton integer primary key check (singleton = 1), id text not null);
-      create table if not exists node_leases (id text primary key not null);
-    `)
-    journal.query('insert or ignore into node_owner values (1, ?)').run(config.id)
-    if (journal.query<{ id: string }, []>('select id from node_owner').get()?.id !== config.id) {
-      throw new NodeFailure('Node state directory belongs to another node')
-    }
-    return { lock, journal }
-  } catch (error) {
-    journal?.close()
-    lock?.close()
-    if (error instanceof NodeFailure) throw error
-    throw new NodeFailure('Cannot open private node state')
-  }
-}
-
-type Post = (
-  endpoint:
-    | 'hello'
-    | 'poll'
-    | 'events'
-    | 'complete'
-    | 'spec'
-    | 'park'
-    | 'publish'
-    | 'tracker'
-    | 'upload',
-  value: object,
-  signal: AbortSignal,
-  leaseScoped?: boolean,
-) => Promise<unknown>
-
-function controllerClient(config: NodeConfig, token: string) {
-  const origin = URL.parse(config.controller)
-  if (
-    !origin ||
-    (origin.protocol !== 'http:' && origin.protocol !== 'https:') ||
-    origin.origin !== config.controller ||
-    !nodeId.safeParse(config.id).success
-  ) {
-    throw new NodeFailure('Invalid node controller origin or node ID')
-  }
-  const secure = origin.protocol === 'https:'
-  const agent = secure
-    ? new HttpsAgent({ keepAlive: true, rejectUnauthorized: true })
-    : new HttpAgent({ keepAlive: true })
-  const request = secure ? httpsRequest : httpRequest
-  const base = new URL(`/api/node/v1/${config.id}/`, origin)
-
-  const post: Post = async (endpoint, value, signal, leaseScoped = false) => {
-    signal.throwIfAborted()
-    const body = JSON.stringify(value)
-    try {
-      const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>()
-      const call = request(
-        new URL(endpoint, base),
-        {
-          agent,
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${token}`,
-            'content-type': 'application/json',
-            'content-length': Buffer.byteLength(body),
-          },
-          signal: AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT_MS)]),
-        },
-        resolve,
-      )
-      call.once('error', reject)
-      call.end(body)
-      const response = await promise
-      const status = response.statusCode ?? 0
-      if (status !== 200) {
-        response.destroy()
-        if (status === 401 || status === 403)
-          throw new NodeFailure('Node credential rejected or revoked')
-        if (status === 426) throw new NodeFailure('Incompatible node protocol')
-        if (status >= 300 && status < 400)
-          throw new NodeFailure('Node controller redirects are not allowed')
-        if (leaseScoped && (status === 404 || status === 409)) throw new LeaseConflict()
-        if (status === 408 || status === 429 || status >= 500)
-          throw new Disconnected(`HTTP ${status}`)
-        throw new NodeFailure(`Node controller rejected ${endpoint} (HTTP ${status})`)
-      }
-      const chunks: Buffer[] = []
-      const limit = endpoint === 'spec' ? 32 * 1024 * 1024 : 2 * 1024 * 1024
-      let bytes = 0
-      for await (const chunk of response) {
-        const data = chunk as Buffer
-        bytes += data.length
-        if (bytes > limit) throw new NodeFailure('Node controller response exceeded the size limit')
-        chunks.push(data)
-      }
-      try {
-        return JSON.parse(
-          new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)),
-        ) as unknown
-      } catch {
-        throw new NodeFailure('Invalid node controller response')
-      }
-    } catch (error) {
-      if (error instanceof NodeFailure || error instanceof LeaseConflict) throw error
-      signal.throwIfAborted()
-      throw new Disconnected(error instanceof Error ? error.message : undefined)
-    }
-  }
-  return { post, close: () => agent.destroy() }
-}
-
-type QueuedEvent = {
-  record: { seq: number; event: EventBody }
-  bytes: number
-  ack: PromiseWithResolvers<void>
-}
-
-function eventDelivery(
-  post: Post,
-  leaseId: string,
-  signal: AbortSignal,
-  fail: (error: unknown) => void,
-) {
-  const pending: QueuedEvent[] = []
-  let sequence = 0
-  let flushing = false
-
-  async function flush() {
-    try {
-      while (pending.length > 0) {
-        signal.throwIfAborted()
-        const batch: QueuedEvent[] = []
-        let bytes = 1
-        for (const entry of pending) {
-          if (batch.length >= MAX_BATCH_EVENTS || bytes + entry.bytes > MAX_BATCH_BYTES) break
-          batch.push(entry)
-          bytes += entry.bytes
-        }
-        const events = batch.map(({ record }) => record)
-        try {
-          const response = await post('events', { leaseId, events }, signal, true)
-          if (
-            (response as { acknowledged?: unknown } | null)?.acknowledged !== events.at(-1)?.seq
-          ) {
-            throw new NodeFailure('Invalid node event acknowledgement')
-          }
-        } catch (error) {
-          if (!(error instanceof Disconnected)) throw error
-          await delay(RETRY_MS, undefined, { signal })
-          continue
-        }
-        pending.splice(0, batch.length)
-        for (const entry of batch) entry.ack.resolve()
-      }
-    } catch (error) {
-      fail(error)
-      for (const entry of pending.splice(0)) entry.ack.reject(error)
-    } finally {
-      flushing = false
-    }
-  }
-
-  // shortcut: the queue is unbounded while the controller is unreachable, bound it if nodes run out of memory.
-  return (event: EventBody): Promise<void> => {
-    signal.throwIfAborted()
-    const record = { seq: sequence + 1, event }
-    let checked = nodeEvents.safeParse({ leaseId, events: [record] })
-    if (!checked.success) {
-      const message = `Node event ${event.type} exceeds the delivery limit`
-      checked = nodeEvents.safeParse({
-        leaseId,
-        events: [{ ...record, event: { type: 'error', message, fatal: false } }],
-      })
-    }
-    const accepted = checked.success ? checked.data.events[0] : undefined
-    if (accepted === undefined) throw new Error('Node event exceeds delivery bounds')
-    const ack = Promise.withResolvers<void>()
-    void ack.promise.catch(() => undefined)
-    pending.push({ record: accepted, bytes: Buffer.byteLength(JSON.stringify(accepted)) + 1, ack })
-    sequence = record.seq
-    if (!flushing) {
-      flushing = true
-      queueMicrotask(() => void flush())
-    }
-    return ack.promise
-  }
-}
-
-async function retrying<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  for (;;) {
-    try {
-      return await call()
-    } catch (error) {
-      if (!(error instanceof Disconnected)) throw error
-      await delay(RETRY_MS, undefined, { signal })
-    }
-  }
-}
-
-/** Runs one lease to its end. Returns whether the controller accepted it as finished. */
-async function runLease(
-  lease: NodeLease,
-  issued: number,
-  executor: NodeExecutor,
-  post: Post,
-  hello: () => Promise<void>,
-  shutdown: AbortSignal,
-  cancel: AbortSignal,
-  fail: (error: unknown) => void,
-  parked: (value: boolean) => void,
-): Promise<boolean> {
-  const { leaseId } = lease
-  // Cancel, lease loss, expiry and shutdown all reach the run through this one signal.
-  const abort = new AbortController()
-  const signal = AbortSignal.any([shutdown, cancel, abort.signal])
-  const ended = new AbortController()
-  const polling = AbortSignal.any([signal, ended.signal])
-  let deadline = 0
-  let expiry: ReturnType<typeof setTimeout> | undefined
-  let delivered: Promise<void> = Promise.resolve()
-
-  function renew(started: number) {
-    clearTimeout(expiry)
-    deadline = started + NODE_LEASE_TTL_MS
-    const remaining = deadline - performance.now()
-    if (remaining <= 0) abort.abort()
-    else expiry = setTimeout(() => abort.abort(), remaining)
-  }
-
-  // Delivery outlives a cancel, so the controller still sees how the run unwound.
-  const send = eventDelivery(post, leaseId, shutdown, (error) => {
-    if (error instanceof NodeFailure) fail(error)
-    abort.abort()
-  })
-  const host: NodeTaskHost = {
-    async spec(callSignal) {
-      const spec = nodeTaskSpec.safeParse(
-        await retrying(() => post('spec', { leaseId }, callSignal, true), callSignal),
-      )
-      if (!spec.success) throw new NodeFailure('Invalid node task spec')
-      return spec.data
-    },
-    emit(event) {
-      delivered = send(event)
-      return delivered
-    },
-    async park(callSignal) {
-      // Counted as parked before the controller answers: an answer can resume it before the reply lands.
-      parked(true)
-      try {
-        await retrying(() => post('park', { leaseId }, callSignal, true), callSignal)
-      } catch (error) {
-        // An unparked run waits on an answer it can never receive.
-        abort.abort()
-        throw error
-      }
-    },
-    async publish(request, callSignal) {
-      const published = nodePublished.safeParse(
-        await post('publish', { ...request, leaseId }, callSignal, true),
-      )
-      if (!published.success) throw new NodeFailure('Invalid node publish response')
-      return published.data
-    },
-    async upload(request, callSignal) {
-      const uploaded = nodeUploaded.safeParse(
-        await post('upload', { ...request, leaseId }, callSignal, true),
-      )
-      if (!uploaded.success) throw new NodeFailure('Invalid node upload response')
-      return uploaded.data
-    },
-    async tracker(call, callSignal) {
-      const response = await post('tracker', { leaseId, call }, callSignal, true)
-      return (response as { result?: unknown } | null)?.result ?? null
-    },
-  }
-
-  async function heartbeat() {
-    while (!polling.aborted && performance.now() < deadline) {
-      const started = performance.now()
-      let response: unknown
-      try {
-        response = await post(
-          'poll',
-          { leaseId, step: executor.step?.(lease) ?? null },
-          polling,
-          true,
-        )
-      } catch (error) {
-        if (!(error instanceof Disconnected)) throw error
-        await delay(RETRY_MS, undefined, { signal: polling })
-        continue
-      }
-      if (polling.aborted || performance.now() >= deadline) break
-      const parsed = nodePollResult.safeParse(response)
-      if (!parsed.success) throw new NodeFailure('Invalid node poll response')
-      const reply = parsed.data
-      if (reply.kind === 'idle' && reply.reason === 'hello-required') {
-        void hello().catch((error: unknown) => {
-          if (!polling.aborted && !(error instanceof Disconnected)) fail(error)
-        })
-      } else if (reply.kind === 'idle' && reply.reason === 'revoked') {
-        throw new NodeFailure('Node credential rejected or revoked')
-      } else if (reply.kind === 'cancel' && reply.leaseId === leaseId) {
-        if (reply.reason === 'revoked') throw new NodeFailure('Node credential rejected or revoked')
-        break
-      } else if (reply.kind === 'heartbeat' && reply.leaseId === leaseId) {
-        renew(started)
-        for (const request of reply.interventions ?? []) executor.intervene?.(lease, request)
-      } else {
-        throw new NodeFailure('Node poll response did not match the live lease')
-      }
-      await delay(POLL_INTERVAL_MS, undefined, { signal: polling })
-    }
-  }
-
-  renew(issued)
-  const beating = heartbeat()
-    .catch((error: unknown) => {
-      if (!polling.aborted && !(error instanceof LeaseConflict)) fail(error)
-    })
-    .finally(() => {
-      if (!ended.signal.aborted) abort.abort()
-    })
-  let finished = false
-  try {
-    await executor.run(lease, host, signal)
-    finished = !signal.aborted
-  } catch (error) {
-    if (error instanceof NodeFailure) fail(error)
-  } finally {
-    ended.abort()
-    clearTimeout(expiry)
-    await beating
-    await delivered.catch(() => undefined)
-    try {
-      await executor.stop(lease)
-    } catch {
-      fail(new NodeFailure('Cannot clean node lease resources'))
-    }
-  }
-  if (!finished || shutdown.aborted) return false
-  try {
-    const result = await retrying(
-      () => post('complete', { leaseId, status: 'finished' }, shutdown, true),
-      shutdown,
-    )
-    return (result as { status?: unknown } | null)?.status === 'finished'
-  } catch (error) {
-    if (!(error instanceof LeaseConflict) && !shutdown.aborted) fail(error)
-    return false
-  }
 }
 
 export async function runNodeService(
@@ -535,27 +133,20 @@ export async function runNodeService(
     }
     const wasConnected = advertised !== undefined
     advertised = parsed.data
-    nextHello = performance.now() + HELLO_REFRESH_MS
+    nextHello = performance.now() + 30_000
     if (!wasConnected && log !== undefined) {
       loggedDisconnect = false
-      const readyWorkers = capabilities.workers.filter((worker) => worker.ready).length
       const missingRepos = Object.keys(config.repos).filter(
         (repo) => !capabilities.repos.includes(repo),
       )
-      const parts = [
-        `Connected node ${config.id} to ${config.controller}`,
-        `${capabilities.repos.length}/${Object.keys(config.repos).length} repos`,
-        `${readyWorkers}/${capabilities.workers.length} workers ready`,
-      ]
-      log(parts.join(' | '))
+      log(
+        `Connected node ${config.id} to ${config.controller} | ${capabilities.repos.length}/${Object.keys(config.repos).length} repos | ${capabilities.workers.filter((worker) => worker.ready).length}/${capabilities.workers.length} workers ready`,
+      )
       if (missingRepos.length > 0) {
         log(`Missing bare Git mirror for: ${missingRepos.join(', ')}`)
       }
-      for (const worker of capabilities.workers) {
-        if (!worker.ready) {
-          log(`Worker not ready: ${worker.id}${worker.reason ? ` (${worker.reason})` : ''}`)
-        }
-      }
+      for (const worker of capabilities.workers.filter((worker) => !worker.ready))
+        log(`Worker not ready: ${worker.id}${worker.reason ? ` (${worker.reason})` : ''}`)
     }
   }
 
@@ -623,13 +214,11 @@ export async function runNodeService(
         const parsed = nodePollResult.safeParse(result)
         if (!parsed.success) throw new NodeFailure('Invalid node poll response')
         const reply = parsed.data
+        if ((reply.kind === 'idle' || reply.kind === 'cancel') && reply.reason === 'revoked')
+          throw new NodeFailure('Node credential rejected or revoked')
         if (reply.kind === 'idle') {
-          if (reply.reason === 'revoked')
-            throw new NodeFailure('Node credential rejected or revoked')
           if (reply.reason === 'hello-required') await hello()
         } else if (reply.kind === 'cancel') {
-          if (reply.reason === 'revoked')
-            throw new NodeFailure('Node credential rejected or revoked')
           const current = active.get(reply.leaseId)
           if (current) {
             if (reply.reason !== 'finished') current.cancel.abort()
@@ -744,4 +333,159 @@ export async function runNodeService(
     }
   }
   if (failure) throw failure
+}
+
+export const POLL_INTERVAL_MS = 500
+
+/** Runs one lease to its end. Returns whether the controller accepted it as finished. */
+export async function runLease(
+  lease: NodeLease,
+  issued: number,
+  executor: NodeExecutor,
+  post: Post,
+  hello: () => Promise<void>,
+  shutdown: AbortSignal,
+  cancel: AbortSignal,
+  fail: (error: unknown) => void,
+  parked: (value: boolean) => void,
+): Promise<boolean> {
+  const { leaseId } = lease
+  // Cancel, lease loss, expiry and shutdown all reach the run through this one signal.
+  const abort = new AbortController()
+  const signal = AbortSignal.any([shutdown, cancel, abort.signal])
+  const ended = new AbortController()
+  const polling = AbortSignal.any([signal, ended.signal])
+  let deadline = 0
+  let expiry: ReturnType<typeof setTimeout> | undefined
+  let delivered: Promise<void> = Promise.resolve()
+
+  function renew(started: number) {
+    clearTimeout(expiry)
+    deadline = started + NODE_LEASE_TTL_MS
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) abort.abort()
+    else expiry = setTimeout(() => abort.abort(), remaining)
+  }
+
+  // Delivery outlives a cancel, so the controller still sees how the run unwound.
+  const send = eventDelivery(post, leaseId, shutdown, (error) => {
+    if (error instanceof NodeFailure) fail(error)
+    abort.abort()
+  })
+  const host: NodeTaskHost = {
+    async spec(callSignal) {
+      const response = await retrying(() => post('spec', { leaseId }, callSignal, true), callSignal)
+      const parsed = nodeTaskSpec.safeParse(response)
+      if (!parsed.success) throw new NodeFailure('Invalid node task spec')
+      return parsed.data
+    },
+    emit(event) {
+      delivered = send(event)
+      return delivered
+    },
+    async park(callSignal) {
+      // Counted as parked before the controller answers: an answer can resume it before the reply lands.
+      parked(true)
+      try {
+        await retrying(() => post('park', { leaseId }, callSignal, true), callSignal)
+      } catch (error) {
+        // An unparked run waits on an answer it can never receive.
+        abort.abort()
+        throw error
+      }
+    },
+    async publish(request, callSignal) {
+      const parsed = nodePublished.safeParse(
+        await post('publish', { ...request, leaseId }, callSignal, true),
+      )
+      if (!parsed.success) throw new NodeFailure('Invalid node publish response')
+      return parsed.data
+    },
+    async upload(request, callSignal) {
+      const parsed = nodeUploaded.safeParse(
+        await post('upload', { ...request, leaseId }, callSignal, true),
+      )
+      if (!parsed.success) throw new NodeFailure('Invalid node upload response')
+      return parsed.data
+    },
+    async tracker(call, callSignal) {
+      const response = await post('tracker', { leaseId, call }, callSignal, true)
+      return (response as { result?: unknown } | null)?.result ?? null
+    },
+  }
+
+  async function heartbeat() {
+    while (!polling.aborted && performance.now() < deadline) {
+      const started = performance.now()
+      let response: unknown
+      try {
+        response = await post(
+          'poll',
+          { leaseId, step: executor.step?.(lease) ?? null },
+          polling,
+          true,
+        )
+      } catch (error) {
+        if (!(error instanceof Disconnected)) throw error
+        await delay(RETRY_MS, undefined, { signal: polling })
+        continue
+      }
+      if (polling.aborted || performance.now() >= deadline) break
+      const parsed = nodePollResult.safeParse(response)
+      if (!parsed.success) throw new NodeFailure('Invalid node poll response')
+      const reply = parsed.data
+      if ((reply.kind === 'idle' || reply.kind === 'cancel') && reply.reason === 'revoked')
+        throw new NodeFailure('Node credential rejected or revoked')
+      if (reply.kind === 'idle' && reply.reason === 'hello-required') {
+        void hello().catch((error: unknown) => {
+          if (!polling.aborted && !(error instanceof Disconnected)) fail(error)
+        })
+      } else if (reply.kind === 'cancel' && reply.leaseId === leaseId) {
+        break
+      } else if (reply.kind === 'heartbeat' && reply.leaseId === leaseId) {
+        renew(started)
+        for (const request of reply.interventions ?? []) executor.intervene?.(lease, request)
+      } else {
+        throw new NodeFailure('Node poll response did not match the live lease')
+      }
+      await delay(POLL_INTERVAL_MS, undefined, { signal: polling })
+    }
+  }
+
+  renew(issued)
+  const beating = heartbeat()
+    .catch((error: unknown) => {
+      if (!polling.aborted && !(error instanceof LeaseConflict)) fail(error)
+    })
+    .finally(() => {
+      if (!ended.signal.aborted) abort.abort()
+    })
+  let finished = false
+  try {
+    await executor.run(lease, host, signal)
+    finished = !signal.aborted
+  } catch (error) {
+    if (error instanceof NodeFailure) fail(error)
+  } finally {
+    ended.abort()
+    clearTimeout(expiry)
+    await beating
+    await delivered.catch(() => undefined)
+    try {
+      await executor.stop(lease)
+    } catch {
+      fail(new NodeFailure('Cannot clean node lease resources'))
+    }
+  }
+  if (!finished || shutdown.aborted) return false
+  try {
+    const result = await retrying(
+      () => post('complete', { leaseId, status: 'finished' }, shutdown, true),
+      shutdown,
+    )
+    return (result as { status?: unknown } | null)?.status === 'finished'
+  } catch (error) {
+    if (!(error instanceof LeaseConflict) && !shutdown.aborted) fail(error)
+    return false
+  }
 }

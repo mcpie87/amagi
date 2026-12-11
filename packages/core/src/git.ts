@@ -1,4 +1,4 @@
-export class GitError extends Error {}
+class GitError extends Error {}
 
 export function git(args: string[], cwd: string = process.cwd()): string {
   const r = Bun.spawnSync(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' })

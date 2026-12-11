@@ -1,9 +1,16 @@
 import { z } from 'zod'
 import type { AgentEvent } from '../../events.ts'
-import { CommandError, exec } from '../../exec.ts'
 import { parseModelLines } from '../../models.ts'
 import type { AgentProcess, AgentStartOptions, AgentUsage, Harness } from '../types.ts'
-import { renderToolResult, spawnAgent } from './spawn.ts'
+import {
+  binOf,
+  execList,
+  renderToolResult,
+  resultEvent,
+  spawnHarness,
+  stdinPrompt,
+  usageEvent,
+} from './spawn.ts'
 
 const tokenCount = z.number().int().nonnegative()
 const streamEvent = z.discriminatedUnion('event', [
@@ -101,13 +108,9 @@ export class AgyTranslator {
             cachedTokens: cache_read_tokens ?? 0,
           }
           this.usage = { ...tokens, costUsd: null }
-          events.push({ kind: 'usage', ...tokens })
+          events.push(usageEvent({ ...tokens, costUsd: null }, false))
         }
-        events.push({
-          kind: 'result',
-          ok: this.ok,
-          ...(this.summary === null ? {} : { summary: this.summary }),
-        })
+        events.push(resultEvent(this.ok, this.summary))
         return events
       }
     }
@@ -128,7 +131,7 @@ export class AgyHarness implements Harness {
   private readonly seat: string | undefined
 
   constructor(opts: AgyHarnessOptions = {}) {
-    this.bin = [opts.bin ?? 'agy'].flat()
+    this.bin = binOf(opts.bin, 'agy')
     this.seat = opts.seat
   }
 
@@ -141,10 +144,7 @@ export class AgyHarness implements Harness {
   }
 
   async listModels(): Promise<string[]> {
-    const cmd = [...this.bin, 'models']
-    const result = await exec(cmd)
-    if (result.exitCode !== 0) throw new CommandError(cmd, result)
-    return parseModelLines(result.stdout)
+    return execList(this.bin, ['models'], parseModelLines)
   }
 
   async listEfforts(): Promise<string[]> {
@@ -165,19 +165,9 @@ export class AgyHarness implements Harness {
     return argv
   }
 
-  private static message(opts: AgentStartOptions): string {
-    return opts.systemPrompt ? `${opts.systemPrompt}\n\n${opts.prompt}` : opts.prompt
-  }
-
   private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
-    const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
-    opts = { ...opts, seat }
-    const translator = new AgyTranslator()
-    return spawnAgent(argv, opts, translator, {
-      seat,
-      model: () => opts.model ?? null,
-      effort: opts.effort ?? null,
-      stdin: AgyHarness.message(opts),
+    return spawnHarness(argv, opts, this.seat, this.kind, new AgyTranslator(), {
+      stdin: stdinPrompt(opts),
     })
   }
 }

@@ -261,10 +261,6 @@ export type AppearanceSnapshot = {
   colors: ThemeColors | null
 }
 
-export function useThemePref(): ThemePref {
-  return useSyncExternalStore(subscribe, () => snapshot.modePref)
-}
-
 export function useTheme(): Theme {
   return useSyncExternalStore(subscribe, () => snapshot.mode)
 }

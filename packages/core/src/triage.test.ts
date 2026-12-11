@@ -221,17 +221,17 @@ describe('actionFromAnswer', () => {
 })
 
 describe('Triage', () => {
+  const setup = () => ({ store: new Store(openDatabase(':memory:')), tracker: new FakeTracker() })
+
   test('nothing unclaimed returns null', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('a', issue({ id: 'a', status: 'closed' }))
     const triage = makeTriage(tracker, new StubHarness('{}'), store)
     expect(await triage.triageOnce()).toBeNull()
   })
 
   test('implement recommends a manual launch without claiming', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('t1', issue({ id: 't1', status: 'open', type: 'task' }))
     const triage = makeTriage(
       tracker,
@@ -246,8 +246,7 @@ describe('Triage', () => {
   })
 
   test('an epic with a decompose decision gets concrete subtasks under it', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('e1', issue({ id: 'e1', type: 'epic', status: 'open', childCount: 0 }))
     const triage = makeTriage(
       tracker,
@@ -271,8 +270,7 @@ describe('Triage', () => {
   })
 
   test('an epic with all children closed is closed automatically', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('e1', issue({ id: 'e1', type: 'epic', status: 'open', childCount: 2 }))
     tracker.childrenMap.set('e1', [
       issue({ id: 'c1', status: 'closed', parent: 'e1' }),
@@ -289,8 +287,7 @@ describe('Triage', () => {
   })
 
   test.each(['task', 'epic'])('a childless %s stays open without confirmation', async (type) => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('t1', issue({ id: 't1', type }))
     const triage = makeTriage(
       tracker,
@@ -302,8 +299,7 @@ describe('Triage', () => {
   })
 
   test('a skip decision records the reason as a comment', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('t1', issue({ id: 't1', type: 'task', status: 'open' }))
     const triage = makeTriage(
       tracker,
@@ -316,8 +312,7 @@ describe('Triage', () => {
   })
 
   test('an ask decision posts a question and is parked until the operator answers', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('t1', issue({ id: 't1', type: 'task', status: 'blocked' }))
     const triage = makeTriage(
       tracker,
@@ -336,8 +331,7 @@ describe('Triage', () => {
   })
 
   test('an answered ask can close a task after explicit confirmation', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('t1', issue({ id: 't1', type: 'task', status: 'blocked' }))
     const triage = new Triage({
       tracker,
@@ -368,8 +362,7 @@ describe('Triage', () => {
   })
 
   test('a harness failure degrades to a recorded skip, never a destructive guess', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('t1', issue({ id: 't1', type: 'task', status: 'open' }))
     const triage = makeTriage(tracker, new StubHarness('garbage reply'), store)
     const result = await triage.triageOnce()
@@ -379,8 +372,7 @@ describe('Triage', () => {
   })
 
   test('in_progress, closed, and running tasks are never picked', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('wip', issue({ id: 'wip', status: 'in_progress', priority: 0 }))
     tracker.issues.set('done', issue({ id: 'done', status: 'closed', priority: 0 }))
     tracker.issues.set('running', issue({ id: 'running', status: 'open', priority: 0 }))
@@ -390,8 +382,7 @@ describe('Triage', () => {
   })
 
   test('a decomposed container is re-triaged once all children close, then closed', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('e1', issue({ id: 'e1', type: 'epic', status: 'open', childCount: 1 }))
     tracker.childrenMap.set('e1', [issue({ id: 'c1', status: 'open', parent: 'e1' })])
     const triage = makeTriage(
@@ -419,8 +410,7 @@ describe('Triage', () => {
   })
 
   test('a handled leaf is not re-triaged, but a container with open children can be', async () => {
-    const store = new Store(openDatabase(':memory:'))
-    const tracker = new FakeTracker()
+    const { store, tracker } = setup()
     tracker.issues.set('leaf', issue({ id: 'leaf', status: 'open', priority: 0 }))
     tracker.issues.set('epic', issue({ id: 'epic', type: 'epic', status: 'open', childCount: 1 }))
     tracker.childrenMap.set('epic', [issue({ id: 'c1', status: 'open', parent: 'epic' })])

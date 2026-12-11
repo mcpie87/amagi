@@ -8,6 +8,17 @@ let store: Store
 
 const claim = (id = 'bd-1') =>
   store.append(id, { type: 'task.claimed', title: 'Add SSE endpoint', tracker: 'beads' })
+const startChat = (id: string, harness: string, seat: string) =>
+  store.append(id, {
+    type: 'agent.started',
+    role: 'chat',
+    harness,
+    seat,
+    model: null,
+    effort: null,
+    cwd: '/repo',
+    resumed: false,
+  })
 
 beforeEach(() => {
   store = new Store(openDatabase(':memory:'))
@@ -34,26 +45,8 @@ describe('Store', () => {
   })
 
   test('activeChatAgents reports only chats without an exit event', () => {
-    store.append('bd-1', {
-      type: 'agent.started',
-      role: 'chat',
-      harness: 'claude',
-      seat: 'claude-seat',
-      model: null,
-      effort: null,
-      cwd: '/repo',
-      resumed: false,
-    })
-    store.append('bd-2', {
-      type: 'agent.started',
-      role: 'chat',
-      harness: 'codex',
-      seat: 'codex-seat',
-      model: null,
-      effort: null,
-      cwd: '/repo',
-      resumed: false,
-    })
+    startChat('bd-1', 'claude', 'claude-seat')
+    startChat('bd-2', 'codex', 'codex-seat')
     expect(store.activeChatAgents()).toEqual([
       { taskId: 'bd-1', seat: 'claude-seat' },
       { taskId: 'bd-2', seat: 'codex-seat' },

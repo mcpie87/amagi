@@ -118,6 +118,7 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
     return copy
   }
   if (event.taskId === null) return state
+  const taskId = event.taskId
   // Copy-on-write: the clients fold tens of thousands of events, most of which
   // touch neither map, so copying both on every event made replay quadratic.
   let tasks = state.tasks
@@ -130,7 +131,28 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
     questions = own(questions)
     return questions
   }
-  const current = tasks[event.taskId]
+  const current = tasks[taskId]
+  const patch = (fields: Partial<ProjectedTask>) => {
+    if (current) writeTasks()[taskId] = { ...current, ...fields, updatedAt: event.ts }
+  }
+  const freshRun = {
+    branch: null,
+    worktree: null,
+    sessionId: null,
+    prUrl: null,
+    prNumber: null,
+    prMergeStatus: null,
+    lastError: null,
+    retryAt: null,
+    lastCommit: null,
+    checks: null,
+    checksOk: null,
+    reviewRound: 0,
+    reviewFindings: null,
+    reviewStopReason: null,
+    reviewUnresolved: 0,
+    reviewSkipped: null,
+  } satisfies Partial<ProjectedTask>
 
   switch (event.type) {
     case 'task.created':
@@ -138,84 +160,50 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
       const tracker = event.type === 'task.created' ? 'amagi' : event.tracker
       // A local claim carries no node, which clears one a previous attempt left behind.
       const executionNode = event.executionNode
-      writeTasks()[event.taskId] = current
-        ? {
-            ...current,
-            title: event.title,
-            tracker,
-            state: 'claimed',
-            executionNode,
-            retryCount: 0,
-            statusReason: null,
-            updatedAt: event.ts,
-          }
-        : {
-            id: event.taskId,
-            title: event.title,
-            tracker,
-            state: 'claimed',
-            ...(executionNode === undefined ? {} : { executionNode }),
-            branch: null,
-            worktree: null,
-            sessionId: null,
-            prUrl: null,
-            prNumber: null,
-            prMergeStatus: null,
-            statusReason: null,
-            lastError: null,
-            retryCount: 0,
-            retryAt: null,
-            lastCommit: null,
-            checks: null,
-            checksOk: null,
-            reviewRound: 0,
-            reviewFindings: null,
-            reviewStopReason: null,
-            reviewUnresolved: 0,
-            reviewSkipped: null,
-            attempt: 1,
-            createdAt: event.ts,
-            updatedAt: event.ts,
-          }
-      break
-    }
-
-    case 'task.reset':
       if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
+        patch({
+          title: event.title,
+          tracker,
           state: 'claimed',
-          branch: null,
-          worktree: null,
-          sessionId: null,
-          executionNode: undefined,
-          prUrl: null,
-          prNumber: null,
-          prMergeStatus: null,
-          statusReason: event.reason ?? null,
-          lastError: null,
+          executionNode,
           retryCount: 0,
-          retryAt: null,
-          lastCommit: null,
-          checks: null,
-          checksOk: null,
-          reviewRound: 0,
-          reviewFindings: null,
-          reviewStopReason: null,
-          reviewUnresolved: 0,
-          reviewSkipped: null,
-          attempt: current.attempt + 1,
+          statusReason: null,
+        })
+      } else {
+        writeTasks()[taskId] = {
+          id: event.taskId,
+          title: event.title,
+          tracker,
+          state: 'claimed',
+          ...(executionNode === undefined ? {} : { executionNode }),
+          ...freshRun,
+          statusReason: null,
+          retryCount: 0,
+          attempt: 1,
           createdAt: event.ts,
           updatedAt: event.ts,
         }
+      }
+      break
+    }
+    case 'task.reset':
+      if (current) {
+        patch({
+          ...freshRun,
+          state: 'claimed',
+          executionNode: undefined,
+          statusReason: event.reason ?? null,
+          retryCount: 0,
+          attempt: current.attempt + 1,
+          createdAt: event.ts,
+        })
         for (const q of Object.values(questions)) {
-          if (q.taskId === event.taskId && q.resolvedAt === null) {
+          if (q.taskId === taskId && q.resolvedAt === null) {
             writeQuestions()[q.id] = { ...q, resolvedAt: event.ts }
           }
         }
       }
       break
-
     case 'task.state':
       if (current) {
         // Issue-action workflows can publish an existing branch without a worktree or commit step.
@@ -224,175 +212,71 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
         if (!publishedFromClaim && !canTransition(current.state, event.to)) {
           throw new InvalidTransitionError(event.taskId, current.state, event.to)
         }
-        writeTasks()[event.taskId] = {
-          ...current,
-          state: event.to,
-          statusReason: event.reason ?? null,
-          updatedAt: event.ts,
-        }
+        patch({ state: event.to, statusReason: event.reason ?? null })
       }
       break
-
     case 'task.reclaimed':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          state: 'queued',
-          executionNode: undefined,
-          statusReason: event.reason ?? null,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ state: 'queued', executionNode: undefined, statusReason: event.reason ?? null })
       break
-
     case 'review.started':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          reviewRound: event.round,
-          reviewStopReason: null,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ reviewRound: event.round, reviewStopReason: null })
       break
-
     case 'review.finished':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          reviewRound: event.round,
-          reviewFindings: event.findings,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ reviewRound: event.round, reviewFindings: event.findings })
       break
-
     case 'review.stopped':
       if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
+        patch({
           reviewStopReason: event.reason,
           reviewFindings: event.findings ?? current.reviewFindings,
           reviewUnresolved: event.unresolvedIds.length,
-          updatedAt: event.ts,
-        }
+        })
       }
       break
-
     case 'review.skipped':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          reviewSkipped: event.reason,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ reviewSkipped: event.reason })
       break
-
     case 'worktree.created':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          worktree: event.path,
-          branch: event.branch,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ worktree: event.path, branch: event.branch })
       break
-
     case 'worktree.removed':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          worktree: null,
-          branch: null,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ worktree: null, branch: null })
       break
-
     case 'agent.exited':
-      if (current && event.sessionId !== null && event.role !== 'review') {
-        writeTasks()[event.taskId] = { ...current, sessionId: event.sessionId, updatedAt: event.ts }
-      }
+      if (event.sessionId !== null && event.role !== 'review') patch({ sessionId: event.sessionId })
       break
-
     case 'commit.created':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          lastCommit: { sha: event.sha, subject: event.subject },
-          updatedAt: event.ts,
-        }
-      }
+      patch({ lastCommit: { sha: event.sha, subject: event.subject } })
       break
-
     case 'pr.created':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          prUrl: event.url,
-          prNumber: event.number,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ prUrl: event.url, prNumber: event.number })
       break
-
     case 'pr.closed':
       if (current) {
         if (!canTransition(current.state, 'needs_human')) {
           throw new InvalidTransitionError(event.taskId, current.state, 'needs_human')
         }
-        writeTasks()[event.taskId] = {
-          ...current,
+        patch({
           state: 'needs_human',
           prUrl: null,
           prNumber: null,
           prMergeStatus: null,
           statusReason: event.reason,
-          updatedAt: event.ts,
-        }
+        })
       }
       break
-
     case 'pr.status':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          prMergeStatus: event.mergeStatus,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ prMergeStatus: event.mergeStatus })
       break
-
     case 'checks.finished':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          checks: event.results,
-          checksOk: event.ok,
-          updatedAt: event.ts,
-        }
-      }
+      patch({ checks: event.results, checksOk: event.ok })
       break
-
     case 'retry.scheduled':
-      if (current) {
-        writeTasks()[event.taskId] = {
-          ...current,
-          retryCount: current.retryCount + 1,
-          retryAt: event.ts + event.delayMs,
-          updatedAt: event.ts,
-        }
-      }
+      if (current) patch({ retryCount: current.retryCount + 1, retryAt: event.ts + event.delayMs })
       break
-
     case 'error':
-      if (current) {
-        writeTasks()[event.taskId] = { ...current, lastError: event.message, updatedAt: event.ts }
-      }
+      patch({ lastError: event.message })
       break
-
     case 'question.asked':
       writeQuestions()[event.questionId] = {
         id: event.questionId,
@@ -406,28 +290,23 @@ function fold(state: Projection, event: StoredEvent, scope: FoldScope): Projecti
         resolvedAt: null,
       }
       break
-
-    case 'question.answered':
-      {
-        const q = questions[event.questionId]
-        if (q) {
-          writeQuestions()[event.questionId] = {
-            ...q,
-            answer: event.answer,
-            answeredVia: event.via,
-            resolvedAt: event.ts,
-          }
+    case 'question.answered': {
+      const q = questions[event.questionId]
+      if (q) {
+        writeQuestions()[event.questionId] = {
+          ...q,
+          answer: event.answer,
+          answeredVia: event.via,
+          resolvedAt: event.ts,
         }
       }
       break
-
-    case 'question.timedout':
-      {
-        const q = questions[event.questionId]
-        if (q) writeQuestions()[event.questionId] = { ...q, resolvedAt: event.ts }
-      }
+    }
+    case 'question.timedout': {
+      const q = questions[event.questionId]
+      if (q) writeQuestions()[event.questionId] = { ...q, resolvedAt: event.ts }
       break
-
+    }
     default:
       break
   }

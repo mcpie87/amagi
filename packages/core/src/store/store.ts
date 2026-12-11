@@ -1,13 +1,5 @@
-import type { Database, SQLQueryBindings } from 'bun:sqlite'
-import type {
-  CheckResult,
-  EventBody,
-  Finding,
-  MergeStatus,
-  ReviewStopReason,
-  StoredEvent,
-  TaskState,
-} from '../events.ts'
+import type { Database } from 'bun:sqlite'
+import type { EventBody, StoredEvent, TaskState } from '../events.ts'
 import {
   emptyProjection,
   type ProjectedQuestion,
@@ -15,162 +7,18 @@ import {
   type Projection,
   project,
 } from '../project.ts'
+import {
+  questionRow,
+  type RawQuestion,
+  type RawTask,
+  taskRow,
+  toQuestion,
+  toTask,
+  upsert,
+} from './store-rows.ts'
 
 export { InvalidTransitionError } from '../project.ts'
 export type { ProjectedQuestion, ProjectedTask, Projection }
-
-type RawTask = {
-  id: string
-  title: string
-  tracker: string
-  state: string
-  branch: string | null
-  worktree: string | null
-  session_id: string | null
-  execution_node: string | null
-  pr_url: string | null
-  pr_number: number | null
-  pr_merge_status: string | null
-  status_reason: string | null
-  last_error: string | null
-  retry_count: number
-  retry_at: number | null
-  last_commit_sha: string | null
-  last_commit_subject: string | null
-  checks: string | null
-  checks_ok: number | null
-  attempt: number
-  review_round: number
-  review_findings: string | null
-  review_stop_reason: string | null
-  review_unresolved: number
-  review_skipped: string | null
-  created_at: number
-  updated_at: number
-  last_heartbeat_at: number | null
-}
-
-type RawQuestion = {
-  id: string
-  task_id: string
-  question: string
-  options: string
-  gate_ref: string | null
-  answer: string | null
-  answered_via: string | null
-  asked_at: number
-  resolved_at: number | null
-}
-
-const toTask = (r: RawTask): ProjectedTask => ({
-  id: r.id,
-  title: r.title,
-  tracker: r.tracker,
-  state: r.state as TaskState,
-  branch: r.branch,
-  worktree: r.worktree,
-  sessionId: r.session_id,
-  ...(r.execution_node === null
-    ? {}
-    : {
-        executionNode: JSON.parse(r.execution_node) as NonNullable<ProjectedTask['executionNode']>,
-      }),
-  prUrl: r.pr_url,
-  prNumber: r.pr_number,
-  prMergeStatus: r.pr_merge_status as MergeStatus | null,
-  statusReason: r.status_reason,
-  lastError: r.last_error,
-  retryCount: r.retry_count,
-  retryAt: r.retry_at,
-  lastCommit:
-    r.last_commit_sha === null
-      ? null
-      : { sha: r.last_commit_sha, subject: r.last_commit_subject ?? '' },
-  checks: r.checks === null ? null : (JSON.parse(r.checks) as CheckResult[]),
-  checksOk: r.checks_ok === null ? null : r.checks_ok === 1,
-  reviewRound: r.review_round,
-  reviewFindings: r.review_findings === null ? null : (JSON.parse(r.review_findings) as Finding[]),
-  reviewStopReason: r.review_stop_reason as ReviewStopReason | null,
-  reviewUnresolved: r.review_unresolved,
-  reviewSkipped: r.review_skipped,
-  attempt: r.attempt,
-  createdAt: r.created_at,
-  updatedAt: r.updated_at,
-})
-
-const toQuestion = (r: RawQuestion): ProjectedQuestion => ({
-  id: r.id,
-  taskId: r.task_id,
-  question: r.question,
-  options: JSON.parse(r.options) as string[],
-  gateRef: r.gate_ref,
-  answer: r.answer,
-  answeredVia: r.answered_via,
-  askedAt: r.asked_at,
-  resolvedAt: r.resolved_at,
-})
-
-type Row = Record<string, SQLQueryBindings>
-
-/** The projected row as SQL values keyed by column name: one map between the
- *  reducer shape and the schema, in place of a hand-kept column diff. Columns
- *  the projection doesn't carry (task_token, last_heartbeat_at) are omitted so
- *  an upsert leaves them untouched. */
-const taskRow = (t: ProjectedTask): Row => ({
-  id: t.id,
-  title: t.title,
-  tracker: t.tracker,
-  state: t.state,
-  branch: t.branch,
-  worktree: t.worktree,
-  session_id: t.sessionId,
-  execution_node: t.executionNode === undefined ? null : JSON.stringify(t.executionNode),
-  pr_url: t.prUrl,
-  pr_number: t.prNumber,
-  pr_merge_status: t.prMergeStatus,
-  status_reason: t.statusReason,
-  last_error: t.lastError,
-  retry_count: t.retryCount,
-  retry_at: t.retryAt,
-  created_at: t.createdAt,
-  updated_at: t.updatedAt,
-  last_commit_sha: t.lastCommit?.sha ?? null,
-  last_commit_subject: t.lastCommit?.subject ?? null,
-  checks: t.checks === null ? null : JSON.stringify(t.checks),
-  checks_ok: t.checksOk === null ? null : t.checksOk ? 1 : 0,
-  attempt: t.attempt,
-  review_round: t.reviewRound,
-  review_findings: t.reviewFindings === null ? null : JSON.stringify(t.reviewFindings),
-  review_stop_reason: t.reviewStopReason,
-  review_unresolved: t.reviewUnresolved,
-  review_skipped: t.reviewSkipped,
-})
-
-const questionRow = (q: ProjectedQuestion): Row => ({
-  id: q.id,
-  task_id: q.taskId,
-  question: q.question,
-  options: JSON.stringify(q.options),
-  gate_ref: q.gateRef,
-  answer: q.answer,
-  answered_via: q.answeredVia,
-  asked_at: q.askedAt,
-  resolved_at: q.resolvedAt,
-})
-
-/** Inserts on first sight, else rewrites the projected columns. The store is a
- *  local single-writer SQLite file, so an upsert beats a column diff. */
-function upsert(db: Database, table: string, key: string, row: Row): void {
-  const cols = Object.keys(row)
-  const set = cols
-    .filter((c) => c !== key)
-    .map((c) => `${c} = excluded.${c}`)
-    .join(', ')
-  db.query(
-    `insert into ${table} (${cols.join(', ')}) values (${cols.map(() => '?').join(', ')})
-     on conflict(${key}) do update set ${set}`,
-  ).run(...Object.values(row))
-}
 
 export type Listener = (event: StoredEvent) => void
 
@@ -194,6 +42,13 @@ export type ChatConversation = {
 }
 
 export type NewChatConversation = Omit<ChatConversation, 'updatedAt'>
+
+const isQuestionEvent = (
+  e: StoredEvent,
+): e is Extract<
+  StoredEvent,
+  { type: 'question.asked' | 'question.answered' | 'question.timedout' }
+> => e.type === 'question.asked' || e.type === 'question.answered' || e.type === 'question.timedout'
 
 /**
  * Event log is the source of truth; `tasks` and `questions` are projections
@@ -244,11 +99,7 @@ export class Store {
       const task = after.tasks[event.taskId]
       if (task) upsert(this.db, 'tasks', 'id', taskRow(task))
     }
-    if (
-      event.type === 'question.asked' ||
-      event.type === 'question.answered' ||
-      event.type === 'question.timedout'
-    ) {
+    if (isQuestionEvent(event)) {
       const question = after.questions[event.questionId]
       if (question) upsert(this.db, 'questions', 'id', questionRow(question))
     }
@@ -268,11 +119,7 @@ export class Store {
         .get(event.taskId) as RawTask | null
       if (row) projection.tasks[row.id] = toTask(row)
     }
-    if (
-      event.type === 'question.asked' ||
-      event.type === 'question.answered' ||
-      event.type === 'question.timedout'
-    ) {
+    if (isQuestionEvent(event)) {
       const row = this.db
         .query('select * from questions where id = ?')
         .get(event.questionId) as RawQuestion | null
@@ -380,12 +227,7 @@ export class Store {
             .query(`select * from events where seq > ?${logFilter} order by seq limit ?`)
             .all(since, limit)
     ) as { seq: number; ts: number; task_id: string | null; body: string }[]
-    return rows.map((r) => ({
-      seq: r.seq,
-      ts: r.ts,
-      taskId: r.task_id,
-      ...(JSON.parse(r.body) as EventBody),
-    }))
+    return this.toEvents(rows)
   }
 
   latestSeq(): number {
@@ -430,12 +272,7 @@ export class Store {
       if (row.type === 'task.reset') seen++
       else if (seen === attempt) picked.push(row)
     }
-    return picked.slice(-limit).map((r) => ({
-      seq: r.seq,
-      ts: r.ts,
-      taskId: r.task_id,
-      ...(JSON.parse(r.body) as EventBody),
-    }))
+    return this.toEvents(picked.slice(-limit))
   }
 
   eventsSince(ts: number): StoredEvent[] {
@@ -445,12 +282,7 @@ export class Store {
       task_id: string | null
       body: string
     }[]
-    return rows.map((r) => ({
-      seq: r.seq,
-      ts: r.ts,
-      taskId: r.task_id,
-      ...(JSON.parse(r.body) as EventBody),
-    }))
+    return this.toEvents(rows)
   }
 
   /**
@@ -462,7 +294,13 @@ export class Store {
     const rows = this.db
       .query('select * from events where task_id = ? order by seq desc limit ?')
       .all(taskId, limit) as { seq: number; ts: number; task_id: string | null; body: string }[]
-    return rows.reverse().map((r) => ({
+    return this.toEvents(rows.reverse())
+  }
+
+  private toEvents(
+    rows: { seq: number; ts: number; task_id: string | null; body: string }[],
+  ): StoredEvent[] {
+    return rows.map((r) => ({
       seq: r.seq,
       ts: r.ts,
       taskId: r.task_id,

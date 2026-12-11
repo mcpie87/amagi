@@ -8,7 +8,6 @@ export const red = wrap('31')
 export const green = wrap('32')
 export const yellow = wrap('33')
 export const blue = wrap('34')
-export const magenta = wrap('35')
 
 /** Prints text indented two spaces, collapsed of leading/trailing blank lines. */
 export function printBlock(text: string): void {

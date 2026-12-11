@@ -1,9 +1,9 @@
 import { fmtDuration } from '@amagi/core/format'
 import { Link } from '@tanstack/react-router'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { AgentLogView } from '../AgentLogView.tsx'
 import { useDashboard, useRepoSnapshots, useSeats } from '../store.tsx'
-import { EmptyState, Icon } from '../ui.tsx'
+import { EmptyState, Icon, useNow } from '../ui.tsx'
 import './seats.css'
 
 export function SeatsView() {
@@ -30,11 +30,7 @@ export function SeatsView() {
   )
   const [selectedSeat, setSelectedSeat] = useState<string | null>(null)
   const [logScope, setLogScope] = useState<'selected' | 'all'>('selected')
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
+  const now = useNow()
   const activeSeat =
     seats?.find((seat) => seat.seat === selectedSeat) ??
     seats?.find((seat) => seat.holder !== null || seat.waiters.length > 0) ??
@@ -167,10 +163,7 @@ export function SeatsView() {
                           : seat.state === 'held'
                             ? 'Holder details unavailable'
                             : 'No current holder'
-                        : (seat.holder.title ??
-                          seat.holder.taskId ??
-                          seat.holder.watcher ??
-                          'Agent')}
+                        : (seat.holder.title ?? seat.holder.taskId ?? 'Agent')}
                     </span>
                     {seat.holder !== null && (
                       <span className="seat-card-meta">
@@ -244,9 +237,7 @@ export function SeatsView() {
                       <div className="mt-3">
                         <p className="text-xs text-fg-muted break-all">{activeSeat.holder.repo}</p>
                         {activeSeat.holder.taskId === undefined ? (
-                          <p className="seat-holder-title">
-                            {activeSeat.holder.watcher ?? 'Agent'}
-                          </p>
+                          <p className="seat-holder-title">Agent</p>
                         ) : (
                           <Link
                             to="/tasks/$id"

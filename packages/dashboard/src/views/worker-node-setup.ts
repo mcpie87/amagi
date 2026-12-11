@@ -35,7 +35,6 @@ export type ResolvedWorkerDef = {
   profile: string
   model?: string
   effort?: string
-  unsupportedKind?: string
 }
 
 export type ResolvedProfileDef = {
@@ -57,11 +56,21 @@ export function defaultControllerOrigin(apiBase: string): string {
   return window.location.origin
 }
 
-export function resolveNodeRepos(node: Pick<NodeFleetEntry, 'allowedRepos'>): string[] {
-  return [...node.allowedRepos]
-}
-
 const SUPPORTED_NODE_KINDS = new Set<NodeProfileKind>(['claude', 'codex', 'opencode', 'omp', 'agy'])
+
+/** Items grouped by a string key, entries sorted by key. */
+export function groupBySorted<T, K extends string>(
+  items: readonly T[],
+  key: (item: T) => K,
+): [K, T[]][] {
+  const groups = new Map<K, T[]>()
+  for (const item of items) {
+    const list = groups.get(key(item))
+    if (list !== undefined) list.push(item)
+    else groups.set(key(item), [item])
+  }
+  return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
+}
 
 export function resolveNodeWorkers(
   node: Pick<NodeFleetEntry, 'allowedWorkers'>,
@@ -76,9 +85,6 @@ export function resolveNodeWorkers(
     if (known !== undefined && SUPPORTED_NODE_KINDS.has(known.kind as NodeProfileKind)) {
       const kind = known.kind as NodeProfileKind
       return { id, kind, profile: `native-${kind}`, ...meta }
-    }
-    if (known !== undefined) {
-      return { id, kind: 'codex', profile: 'native-codex', unsupportedKind: known.kind, ...meta }
     }
     return { id, kind: 'codex', profile: 'native-codex', ...meta }
   })
@@ -125,7 +131,7 @@ export function defaultNodeSetupConfig(
 ): NodeSetupConfig {
   const nodeId = node.id.trim() || 'linux-1'
   const repos: Record<string, NodeRepoSetup> = {}
-  for (const key of resolveNodeRepos(node)) {
+  for (const key of [...node.allowedRepos]) {
     repos[key] = defaultRepoSetup(key)
   }
   const profiles: Record<string, NodeProfileSetup> = {}
@@ -163,19 +169,11 @@ export function loadSavedNodeSetup(
     const parsed = JSON.parse(raw) as Partial<NodeSetupConfig> | null
     if (parsed === null || typeof parsed !== 'object') return defaults
 
-    return {
-      ...defaults,
-      slots:
-        typeof parsed.slots === 'number' && Number.isFinite(parsed.slots)
-          ? parsed.slots
-          : defaults.slots,
-      cpu:
-        typeof parsed.cpu === 'number' && Number.isFinite(parsed.cpu) ? parsed.cpu : defaults.cpu,
-      memoryMiB:
-        typeof parsed.memoryMiB === 'number' && Number.isFinite(parsed.memoryMiB)
-          ? parsed.memoryMiB
-          : defaults.memoryMiB,
+    for (const key of ['slots', 'cpu', 'memoryMiB'] as const) {
+      const value = parsed[key]
+      if (typeof value === 'number' && Number.isFinite(value)) defaults[key] = value
     }
+    return defaults
   } catch {
     return defaults
   }
@@ -275,24 +273,28 @@ export function validateNodeSetup(
     issues.push('Project tools image must be a valid container image reference.')
   }
 
-  if (!Number.isInteger(config.slots) || config.slots < 1 || config.slots > 128) {
-    issues.push('Slots must be a whole number between 1 and 128.')
-  }
-  if (!Number.isFinite(config.cpu) || config.cpu <= 0 || config.cpu > 1024) {
-    issues.push('CPU limit must be greater than 0 and at most 1024.')
-  }
-  if (
-    !Number.isInteger(config.memoryMiB) ||
-    config.memoryMiB < 1 ||
-    config.memoryMiB > 1024 * 1024
-  ) {
-    issues.push('Memory limit must be a whole number between 1 and 1048576 MiB.')
-  }
-  if (!Number.isInteger(config.pids) || config.pids < 1 || config.pids > 1_000_000) {
-    issues.push('PIDs limit must be a whole number between 1 and 1000000.')
+  for (const [key, msg, min, max, integer] of [
+    ['slots', 'Slots must be a whole number between 1 and 128.', 1, 128, true],
+    ['cpu', 'CPU limit must be greater than 0 and at most 1024.', 0, 1024, false],
+    [
+      'memoryMiB',
+      'Memory limit must be a whole number between 1 and 1048576 MiB.',
+      1,
+      1024 * 1024,
+      true,
+    ],
+    ['pids', 'PIDs limit must be a whole number between 1 and 1000000.', 1, 1_000_000, true],
+  ] as const) {
+    const value = config[key]
+    if (
+      (integer ? !Number.isInteger(value) : !Number.isFinite(value) || value <= 0) ||
+      value < min ||
+      value > max
+    )
+      issues.push(msg)
   }
 
-  for (const key of resolveNodeRepos(node)) {
+  for (const key of [...node.allowedRepos]) {
     const repo = config.repos[key] ?? defaultRepoSetup(key)
     if (repo.mirrorPath.trim() === '') {
       issues.push(`Repository "${key}" needs a bare Git mirror path.`)
@@ -338,7 +340,7 @@ export function buildNodeYaml(
       ? Math.min(1_000_000, Math.floor(config.pids))
       : 256
 
-  const repos = resolveNodeRepos(node)
+  const repos = [...node.allowedRepos]
   const workerDefs = resolveNodeWorkers(node, fleet)
   const profiles = resolveNodeProfiles(workerDefs)
 
@@ -365,15 +367,9 @@ export function buildNodeYaml(
 
   const profileLines: string[] = []
   if (workerDefs.length > 0) {
-    const byKind = new Map<NodeProfileKind, ResolvedWorkerDef[]>()
-    for (const worker of workerDefs) {
-      const list = byKind.get(worker.kind)
-      if (list !== undefined) list.push(worker)
-      else byKind.set(worker.kind, [worker])
-    }
-    for (const kind of [...byKind.keys()].sort()) {
+    for (const [kind, workersOfKind] of groupBySorted(workerDefs, (worker) => worker.kind)) {
       profileLines.push(`  ${kind}:`)
-      for (const worker of byKind.get(kind) ?? []) {
+      for (const worker of workersOfKind) {
         profileLines.push(`    - name: ${yamlValue(worker.id)}`)
         if (worker.model) profileLines.push(`      model: ${yamlValue(worker.model)}`)
         if (worker.effort) profileLines.push(`      effort: ${yamlValue(worker.effort)}`)

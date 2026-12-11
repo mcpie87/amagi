@@ -1,0 +1,16 @@
+export const NAV_ITEMS = [
+  { to: '/', label: 'Overview', icon: 'overview' },
+  { to: '/chat', label: 'Chat', icon: 'chat' },
+  { to: '/issues', label: 'Tasks', icon: 'tasks' },
+  { to: '/workflows', label: 'Workflows', icon: 'branch' },
+  { to: '/inbox', label: 'Inbox', icon: 'inbox' },
+  { to: '/activity', label: 'Activity', icon: 'activity' },
+  { to: '/git', label: 'Git history', icon: 'activity' },
+  { to: '/sessions', label: 'Sessions', icon: 'sessions' },
+  { to: '/seats', label: 'Seats', icon: 'agent' },
+  { to: '/worker-nodes', label: 'Worker nodes', icon: 'gauge' },
+  { to: '/worker-profiles', label: 'Worker profiles', icon: 'agent' },
+  { to: '/settings', label: 'Settings', icon: 'settings' },
+  { to: '/diagnostics', label: 'Diagnostics', icon: 'gauge' },
+  { to: '/manual', label: 'Manual', icon: 'book' },
+] as const

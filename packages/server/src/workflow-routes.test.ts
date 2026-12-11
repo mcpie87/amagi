@@ -2,13 +2,12 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { TaskWorkflow, workflowBlock } from '@amagi/core/workflow'
 import {
   MAX_WORKFLOW_COORDINATE,
   MAX_WORKFLOW_CUSTOM_STEPS,
-  TaskWorkflow,
   WORKFLOW_ROLE_NODES,
-  workflowBlock,
-} from '@amagi/core/workflow'
+} from '@amagi/core/workflow-schema'
 import type { Hono } from 'hono'
 import { createWorkflowAutomation, type WorkflowIssue } from './workflow-automation.ts'
 import type { SavedWorkflow } from './workflow-library.ts'

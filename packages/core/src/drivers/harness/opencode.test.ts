@@ -18,8 +18,8 @@ async function replay(): Promise<{ events: AgentEvent[]; translator: OpencodeTra
 }
 
 describe('OpencodeTranslator against a recorded transcript', () => {
-  test('normalizes the stream into the shared event union', async () => {
-    const { events } = await replay()
+  test('normalizes the recorded stream: events, session, tools, usage totals and summary', async () => {
+    const { events, translator } = await replay()
     expect(events.map((e) => e.kind)).toEqual([
       'tool_use',
       'tool_result',
@@ -38,30 +38,18 @@ describe('OpencodeTranslator against a recorded transcript', () => {
       'usage',
       'result',
     ])
-  })
-
-  test('the session id is read off every message', async () => {
-    const { translator } = await replay()
     expect(translator.sessionId).toBe('ses_f3f8a1909ffektVhOtgdIkDGpo')
-  })
-
-  test('a completed tool_use pairs into tool_use/tool_result with its own output', async () => {
-    const { events } = await replay()
-    const use = events.find((e) => e.kind === 'tool_use' && e.name === 'write')
-    const result = events.find((e) => e.kind === 'tool_result' && e.name === 'write')
-    expect(use).toMatchObject({ kind: 'tool_use', name: 'write' })
-    expect(result).toEqual({
+    expect(events.find((e) => e.kind === 'tool_use' && e.name === 'write')).toMatchObject({
+      kind: 'tool_use',
+      name: 'write',
+    })
+    expect(events.find((e) => e.kind === 'tool_result' && e.name === 'write')).toEqual({
       kind: 'tool_result',
       name: 'write',
       ok: true,
       output: 'Wrote file successfully.',
     })
-  })
-
-  test('a bash tool_use carries its own command output, unlike claude tool_result', async () => {
-    const { events } = await replay()
-    const results = events.filter((e) => e.kind === 'tool_result' && e.name === 'bash')
-    expect(results).toEqual([
+    expect(events.filter((e) => e.kind === 'tool_result' && e.name === 'bash')).toEqual([
       { kind: 'tool_result', name: 'bash', ok: true, output: '(no output)' },
       {
         kind: 'tool_result',
@@ -70,12 +58,7 @@ describe('OpencodeTranslator against a recorded transcript', () => {
         output: '2 hello.txt\n0000000   h   i\n0000002\n',
       },
     ])
-  })
-
-  test('usage is emitted per step_finish, but the translator accumulates the running total', async () => {
-    const { events, translator } = await replay()
-    const usageEvents = events.filter((e) => e.kind === 'usage')
-    expect(usageEvents).toEqual([
+    expect(events.filter((e) => e.kind === 'usage')).toEqual([
       { kind: 'usage', inputTokens: 12067, outputTokens: 68, cachedTokens: 1792, costUsd: 0 },
       { kind: 'usage', inputTokens: 118, outputTokens: 67, cachedTokens: 13824, costUsd: 0 },
       { kind: 'usage', inputTokens: 198, outputTokens: 54, cachedTokens: 13824, costUsd: 0 },
@@ -87,15 +70,7 @@ describe('OpencodeTranslator against a recorded transcript', () => {
       cachedTokens: 43264,
       costUsd: 0,
     })
-  })
-
-  test('the final text is captured as the summary', async () => {
-    const { translator } = await replay()
     expect(translator.summary).toContain('hello.txt')
-  })
-
-  test('finalize synthesizes the closing result, which opencode never sends itself', async () => {
-    const { translator } = await replay()
     expect(translator.ok).toBe(true)
   })
 

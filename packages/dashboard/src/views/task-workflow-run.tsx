@@ -1,22 +1,17 @@
 import { linesForAgentEvent } from '@amagi/core/agent-log'
 import type { StoredEvent } from '@amagi/core/events'
+import type { WorkflowAgentStep } from '@amagi/core/workflow'
 import {
   WORKFLOW_HUMAN_QUESTION_PREFIX,
-  type WorkflowAgentStep,
   type WorkflowNode,
   type WorkflowStepKind,
   workflowNodeKinds,
-} from '@amagi/core/workflow'
+} from '@amagi/core/workflow-schema'
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
 import { ChatComposer, ChatEmpty, type ChatMessage, ChatTranscript } from './chat-window.tsx'
 import { input, secondary } from './settings-ui.tsx'
-import type { DiscussionIntervention } from './task-actions.tsx'
-
-const LOG_LIMIT = 64_000
-
-type DiscussionMessage = Extract<StoredEvent, { type: 'workflow.discussion.message' }>
-type DiscussionStep = Extract<WorkflowAgentStep, { stepSeq: number }>
+import type { DiscussionIntervention } from './task-workflow-controls.tsx'
 
 type Visit = {
   seq: number
@@ -55,16 +50,6 @@ function StepType({ kind }: { kind: WorkflowStepKind | undefined }) {
     <span className="col-start-2 row-span-2 row-start-1 max-w-22 text-right text-xs font-medium text-fg-muted">
       {kind === undefined ? 'Unknown' : stepTypeLabel[kind]}
     </span>
-  )
-}
-
-function replacesRun(event: StoredEvent) {
-  return (
-    event.type === 'workflow.started' ||
-    event.type === 'task.created' ||
-    event.type === 'task.claimed' ||
-    event.type === 'task.reclaimed' ||
-    event.type === 'task.reset'
   )
 }
 
@@ -125,11 +110,7 @@ function workflowRuns(events: readonly StoredEvent[]): Run[] {
       } else if (step && step.outcome === undefined) {
         // Older runs disclose custom step types only when they leave matching events.
         if (step.kind === undefined) {
-          if (
-            event.type === 'agent.started' &&
-            event.role !== 'chat' &&
-            event.watcherRunId === undefined
-          ) {
+          if (event.type === 'agent.started' && event.role !== 'chat') {
             step.kind = 'agent'
           } else if (
             event.type === 'question.asked' &&
@@ -152,53 +133,205 @@ function workflowRuns(events: readonly StoredEvent[]): Run[] {
   return runs
 }
 
+type DiscussionMessage = Extract<StoredEvent, { type: 'workflow.discussion.message' }>
+export type DiscussionStep = Extract<WorkflowAgentStep, { stepSeq: number }>
+
+function DiscussionComposer({
+  live,
+  intervention,
+  locked,
+}: {
+  live: DiscussionStep
+  intervention: DiscussionIntervention
+  locked: boolean
+}) {
+  const [text, setText] = useState('')
+  const [summary, setSummary] = useState('')
+  const opening = live.state === 'waitingForOpening'
+  const waitingForReply = live.state === 'waitingForReply'
+  return (
+    <>
+      {waitingForReply && (
+        <details className="peer mb-2 px-2 text-sm">
+          <summary className="cursor-pointer text-fg-muted hover:text-fg-strong">
+            Review handoff summary
+          </summary>
+          <form
+            className="mt-2 space-y-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (!locked && summary.trim()) {
+                void intervention.submit({
+                  action: 'finishDiscussion',
+                  stepId: live.id,
+                  message: summary.trim(),
+                })
+              }
+            }}
+          >
+            <label className="block text-fg-muted">
+              Handoff summary
+              <textarea
+                className={input}
+                placeholder="Write what the next step should know…"
+                rows={3}
+                maxLength={8000}
+                value={summary}
+                disabled={locked}
+                onChange={(event) => setSummary(event.target.value)}
+              />
+            </label>
+            <button type="submit" className={secondary} disabled={locked || !summary.trim()}>
+              Finish discussion
+            </button>
+          </form>
+        </details>
+      )}
+      <div className="peer-open:hidden">
+        <ChatComposer
+          text={text}
+          onTextChange={setText}
+          onSend={(message) =>
+            void intervention.submit({ action: 'reply', stepId: live.id, message })
+          }
+          label={opening ? 'Opening message' : 'Reply to the agent'}
+          sendLabel={opening ? 'Start discussion' : 'Send reply'}
+          placeholder={opening ? 'Write an opening message…' : 'Reply…'}
+          maxLength={8000}
+          disabled={locked || live.state === 'discussing'}
+        />
+        <p className="mt-2 text-center text-[11px] text-fg-faint">
+          Enter to send, Shift+Enter for a new line.
+        </p>
+      </div>
+    </>
+  )
+}
+
+function Discussion({
+  messages,
+  live,
+  intervention,
+}: {
+  messages: DiscussionMessage[] | undefined
+  live: DiscussionStep | undefined
+  intervention: DiscussionIntervention | undefined
+}) {
+  const transcript = useMemo<ChatMessage[]>(
+    () =>
+      messages?.map(({ seq, author, text }) => ({
+        id: seq,
+        role: author === 'agent' ? 'assistant' : 'user',
+        content: text,
+        ...(author === 'summary' ? { label: 'Handoff summary' } : {}),
+      })) ?? [],
+    [messages],
+  )
+  const request = intervention?.submitted
+  const submitted = request?.stepId === live?.id ? request : undefined
+  const locked = submitted?.locked ?? false
+  const activity =
+    live?.state === 'discussing'
+      ? 'Thinking…'
+      : locked && submitted?.error === null
+        ? submitted.action === 'reply'
+          ? 'Sending message…'
+          : 'Finishing discussion…'
+        : null
+  return (
+    <div className="flex h-[clamp(18rem,calc(100dvh-18rem),50rem)] min-w-0 flex-col overflow-hidden bg-app">
+      {transcript.length === 0 && activity === null ? (
+        <ChatEmpty>
+          <h3 className="text-2xl font-normal tracking-tight text-fg-strong">
+            Start the discussion
+          </h3>
+          <p className="mt-2 max-w-md text-sm text-fg-faint">
+            The agent starts when you send your first message.
+          </p>
+        </ChatEmpty>
+      ) : (
+        <ChatTranscript messages={transcript} activity={activity} />
+      )}
+      {live !== undefined && intervention !== undefined && (
+        <div className="shrink-0 px-4 pb-3 sm:px-6">
+          <div className="mx-auto max-w-3xl">
+            {submitted?.error && (
+              <p
+                role="alert"
+                className="mb-2 rounded-xl border border-red-edge bg-red-soft px-3 py-2 text-xs text-red-ink"
+              >
+                {submitted.error}
+              </p>
+            )}
+            <DiscussionComposer
+              key={live.id}
+              live={live}
+              intervention={intervention}
+              locked={locked}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const LOG_LIMIT = 64_000
+
+function replacesRun(event: StoredEvent) {
+  return (
+    event.type === 'workflow.started' ||
+    event.type === 'task.created' ||
+    event.type === 'task.claimed' ||
+    event.type === 'task.reclaimed' ||
+    event.type === 'task.reset'
+  )
+}
+
+type LogHandlers = {
+  [K in StoredEvent['type']]?: (
+    event: Extract<StoredEvent, { type: K }>,
+    streamedChecks: boolean,
+  ) => string
+}
+
+const LOG_TEXT: LogHandlers = {
+  'agent.started': (e) =>
+    e.role === 'chat'
+      ? ''
+      : `${e.role}: ${e.profile ? `${e.profile}, ` : ''}${e.harness}${e.model ? ` (${e.model})` : ''}`,
+  'agent.stream': (e) =>
+    e.role === 'chat'
+      ? ''
+      : (e.event.kind === 'error' ? 'Error: ' : '') + linesForAgentEvent(e.event).join('\n'),
+  'agent.exited': (e) => (e.role === 'chat' ? '' : `${e.role} exited with code ${e.exitCode}`),
+  'checks.finished': (e, streamedChecks) =>
+    e.results
+      .map(
+        ({ command, exitCode, output }) =>
+          `Exit ${exitCode}: ${command}${!streamedChecks && output ? `\n${output}` : ''}`,
+      )
+      .join('\n'),
+  'question.asked': (e) =>
+    `Question: ${e.question}${e.options.length ? `\nOptions: ${e.options.join(', ')}` : ''}`,
+  'question.answered': (e) => `Answer (${e.via}): ${e.answer}`,
+  'question.timedout': () => 'Question timed out.',
+  'question.parked': () => 'Waiting for an answer.',
+  'workflow.intervention': (e) => (e.action === 'paused' ? 'Agent paused.' : 'Agent resumed.'),
+  'worktree.created': (e) => `Worktree: ${e.path} (${e.branch ?? 'detached'})`,
+  'setup.started': (e) => `Setup: $ ${e.command}`,
+  'setup.finished': (e) => `Setup exited with code ${e.exitCode}${e.output ? `\n${e.output}` : ''}`,
+  'commit.created': (e) => `Commit ${e.sha}: ${e.subject}`,
+  'pr.created': (e) => `PR #${e.number}: ${e.url}`,
+  'review.failed': (e) => `Review failed: ${e.reason}`,
+  error: (e) => `Error: ${e.message}`,
+}
+
 function logText(event: StoredEvent, streamedChecks: boolean): string {
-  switch (event.type) {
-    case 'agent.started':
-      return event.role === 'chat'
-        ? ''
-        : `${event.role}: ${event.profile ? `${event.profile}, ` : ''}${event.harness}${event.model ? ` (${event.model})` : ''}`
-    case 'agent.stream': {
-      if (event.role === 'chat') return ''
-      const prefix = event.event.kind === 'error' ? 'Error: ' : ''
-      return prefix + linesForAgentEvent(event.event).join('\n')
-    }
-    case 'agent.exited':
-      return event.role === 'chat' ? '' : `${event.role} exited with code ${event.exitCode}`
-    case 'checks.finished':
-      return event.results
-        .map(
-          ({ command, exitCode, output }) =>
-            `Exit ${exitCode}: ${command}${!streamedChecks && output ? `\n${output}` : ''}`,
-        )
-        .join('\n')
-    case 'question.asked':
-      return `Question: ${event.question}${event.options.length ? `\nOptions: ${event.options.join(', ')}` : ''}`
-    case 'question.answered':
-      return `Answer (${event.via}): ${event.answer}`
-    case 'question.timedout':
-      return 'Question timed out.'
-    case 'question.parked':
-      return 'Waiting for an answer.'
-    case 'workflow.intervention':
-      return event.action === 'paused' ? 'Agent paused.' : 'Agent resumed.'
-    case 'worktree.created':
-      return `Worktree: ${event.path} (${event.branch ?? 'detached'})`
-    case 'setup.started':
-      return `Setup: $ ${event.command}`
-    case 'setup.finished':
-      return `Setup exited with code ${event.exitCode}${event.output ? `\n${event.output}` : ''}`
-    case 'commit.created':
-      return `Commit ${event.sha}: ${event.subject}`
-    case 'pr.created':
-      return `PR #${event.number}: ${event.url}`
-    case 'review.failed':
-      return `Review failed: ${event.reason}`
-    case 'error':
-      return `Error: ${event.message}`
-    default:
-      return ''
-  }
+  const handler = LOG_TEXT[event.type] as
+    | ((e: StoredEvent, streamedChecks: boolean) => string)
+    | undefined
+  return handler?.(event, streamedChecks) ?? ''
 }
 
 function StepLog({
@@ -355,154 +488,7 @@ function StepLog({
   )
 }
 
-function DiscussionComposer({
-  live,
-  intervention,
-  locked,
-}: {
-  live: DiscussionStep
-  intervention: DiscussionIntervention
-  locked: boolean
-}) {
-  const [text, setText] = useState('')
-  const [summary, setSummary] = useState('')
-  const opening = live.state === 'waitingForOpening'
-  const waitingForReply = live.state === 'waitingForReply'
-  return (
-    <>
-      {waitingForReply && (
-        <details className="peer mb-2 px-2 text-sm">
-          <summary className="cursor-pointer text-fg-muted hover:text-fg-strong">
-            Review handoff summary
-          </summary>
-          <form
-            className="mt-2 space-y-2"
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!locked && summary.trim()) {
-                void intervention.submit({
-                  action: 'finishDiscussion',
-                  stepId: live.id,
-                  message: summary.trim(),
-                })
-              }
-            }}
-          >
-            <label className="block text-fg-muted">
-              Handoff summary
-              <textarea
-                className={input}
-                placeholder="Write what the next step should know…"
-                rows={3}
-                maxLength={8000}
-                value={summary}
-                disabled={locked}
-                onChange={(event) => setSummary(event.target.value)}
-              />
-            </label>
-            <button type="submit" className={secondary} disabled={locked || !summary.trim()}>
-              Finish discussion
-            </button>
-          </form>
-        </details>
-      )}
-      <div className="peer-open:hidden">
-        <ChatComposer
-          text={text}
-          onTextChange={setText}
-          onSend={(message) =>
-            void intervention.submit({ action: 'reply', stepId: live.id, message })
-          }
-          label={opening ? 'Opening message' : 'Reply to the agent'}
-          sendLabel={opening ? 'Start discussion' : 'Send reply'}
-          placeholder={opening ? 'Write an opening message…' : 'Reply…'}
-          maxLength={8000}
-          disabled={locked || live.state === 'discussing'}
-        />
-        <p className="mt-2 text-center text-[11px] text-fg-faint">
-          Enter to send, Shift+Enter for a new line.
-        </p>
-      </div>
-    </>
-  )
-}
-
-function Discussion({
-  messages,
-  live,
-  intervention,
-}: {
-  messages: DiscussionMessage[] | undefined
-  live: DiscussionStep | undefined
-  intervention: DiscussionIntervention | undefined
-}) {
-  const transcript = useMemo<ChatMessage[]>(
-    () =>
-      messages?.map(({ seq, author, text }) => ({
-        id: seq,
-        role: author === 'agent' ? 'assistant' : 'user',
-        content: text,
-        ...(author === 'summary' ? { label: 'Handoff summary' } : {}),
-      })) ?? [],
-    [messages],
-  )
-  const request = intervention?.submitted
-  const submitted = request?.stepId === live?.id ? request : undefined
-  const locked = submitted?.locked ?? false
-  const activity =
-    live?.state === 'discussing'
-      ? 'Thinking…'
-      : locked && submitted?.error === null
-        ? submitted.action === 'reply'
-          ? 'Sending message…'
-          : 'Finishing discussion…'
-        : null
-  return (
-    <div className="flex h-[clamp(18rem,calc(100dvh-18rem),50rem)] min-w-0 flex-col overflow-hidden bg-app">
-      {transcript.length === 0 && activity === null ? (
-        <ChatEmpty>
-          <h3 className="text-2xl font-normal tracking-tight text-fg-strong">
-            Start the discussion
-          </h3>
-          <p className="mt-2 max-w-md text-sm text-fg-faint">
-            The agent starts when you send your first message.
-          </p>
-        </ChatEmpty>
-      ) : (
-        <ChatTranscript messages={transcript} activity={activity} />
-      )}
-      {live !== undefined && intervention !== undefined && (
-        <div className="shrink-0 px-4 pb-3 sm:px-6">
-          <div className="mx-auto max-w-3xl">
-            {submitted?.error && (
-              <p
-                role="alert"
-                className="mb-2 rounded-xl border border-red-edge bg-red-soft px-3 py-2 text-xs text-red-ink"
-              >
-                {submitted.error}
-              </p>
-            )}
-            <DiscussionComposer
-              key={live.id}
-              live={live}
-              intervention={intervention}
-              locked={locked}
-            />
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
-
-export function TaskWorkflowRun({
-  repo,
-  taskId,
-  events,
-  activeDiscussion,
-  discussionIntervention,
-  details,
-}: {
+export function TaskWorkflowRun(props: {
   repo: string
   taskId: string
   events: readonly StoredEvent[]
@@ -510,6 +496,7 @@ export function TaskWorkflowRun({
   discussionIntervention?: DiscussionIntervention | undefined
   details?: ReactNode
 }) {
+  const { repo, taskId, events, activeDiscussion, discussionIntervention, details } = props
   const runs = useMemo(() => workflowRuns(events), [events])
   const [runSeq, setRunSeq] = useState<number | null>(null)
   const [pinned, setPinned] = useState<{ runSeq: number; stepSeq: number } | null>(null)

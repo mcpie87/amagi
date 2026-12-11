@@ -1,10 +1,6 @@
 import { expect, test } from 'bun:test'
-import {
-  incompleteWorkflow,
-  TaskWorkflow,
-  WORKFLOW_ROLE_NODES,
-  type WorkflowCustomStep,
-} from './workflow.ts'
+import { incompleteWorkflow, TaskWorkflow } from './workflow.ts'
+import { WORKFLOW_ROLE_NODES, type WorkflowCustomStep } from './workflow-schema.ts'
 
 // The check reads only kinds, roles and titles, so fixtures skip layout fields.
 const graph = (fields: object) => fields as TaskWorkflow['graph']

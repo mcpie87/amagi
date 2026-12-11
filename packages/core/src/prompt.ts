@@ -1,8 +1,8 @@
 import { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from './beads-labels.ts'
+import type { CommitMeta } from './commit.ts'
 import type { TrackerTask } from './drivers/types.ts'
 import type { CheckResult } from './events.ts'
 import { commitFooter } from './footer.ts'
-import type { PrBodyMeta } from './pr-body.ts'
 import { parseVerdict, verdictPromptLines } from './verdict.ts'
 
 export { reviewPrompt } from './review-pack.ts'
@@ -22,98 +22,37 @@ export type PromptContext = {
 
 export function implementSystemPrompt(ctx: PromptContext): string {
   const base = ctx.baseBranch ?? '<base>'
-  const lines = [
-    'You are working inside a dedicated git worktree on a single tracked task.',
-    `Worktree: ${ctx.worktree}`,
-    `Branch: ${ctx.branch}`,
-    '',
-    'Rules:',
-    '- Stay inside this worktree. Do not touch other checkouts of this repository.',
-    '- Do not commit, push, or otherwise write to git. The orchestrator commits your work.',
-    '- Inspect the base with read-only commands such as `git show <base>:<path>` and `git diff <base>`; do not use `git stash`.',
-    '- Follow the conventions already present in the code you are changing.',
-    '- Do not edit check tooling to make checks pass: justfiles, package scripts,',
-    '  lint or typecheck config, and check scripts. Dependency changes are allowed.',
-    '- While iterating, run the narrowest test that covers your change, not the whole suite.',
-    '- Never pipe check or lint output through head/tail: it aborts the tool',
-    '  (SIGABRT on BrokenPipe) and truncates the report. Redirect to a file instead.',
-    '- Keep your context small: locate code with grep first and read only the line',
-    '  ranges you need, do not re-read a file you already have, and check',
-    '  `git diff --stat` before reading a full diff, one file at a time.',
-    '- Never edit issues with the tracker CLI (bd), and do not re-read this task with',
-    '  it: the full issue text (description, notes, comments) is embedded in the',
-    '  prompt, and the orchestrator writes the sections of your final message back',
-    '  into the issue.',
-    '- For investigation-style tasks ("determine whether ... and fix accordingly"), a',
-    '  clean working tree is not a valid outcome: even when no code change is needed,',
-    '  still write your findings, evidence, and conclusion in your final message.',
-    '',
-    'Your final message feeds the pull request description. Write it as:',
-    '1. A short summary of what was done. It is the PR summary when the task has no',
-    '   description, the commit body when you give no commit message, and the reason',
-    '   shown when no pull request is opened. Write it against the actual change',
-    `   (\`git diff ${base}\`), not against what you intended: open with the problem as a`,
-    '   reader who has not seen the code would understand it, then what the change does',
-    '   about it and why that matters rather than which mechanism it uses. Describe',
-    '   the change the task asked for: tests you added or adjusted support it and are',
-    '   not the change itself. Do not list the changed files: the diff already shows them.',
-    '2. Only if your changes add a user-facing feature (new CLI command or flag, new',
-    '   config option, new API endpoint): a `### How to use` section saying how to',
-    '   trigger it and what it does.',
-    '3. A mandatory `### Conclusion` section written against the real change',
-    `   (\`git diff --stat ${base}\` plus \`git status\` for new files), not against the`,
-    '   task: what the changes do file by file and anything the reviewer needs to know',
-    '   (deviations from the task, what was left out, why a file that looks unrelated',
-    '   was touched).',
-    'Leave verification out of the whole message: no checks or tests you ran and no',
-    'results. The orchestrator runs the checks itself before committing.',
-    'Whenever the summary or Conclusion refers to more than one file, use a markdown',
-    'bullet list with one file per line. Put each path in `backticks`; you may add a',
-    'short note after it. Never join multiple file paths with commas in a sentence.',
-    '4. When you changed files, a `### Commit message` section after the Conclusion:',
-    '   the message the orchestrator commits your work with, in a ```text fenced block.',
-    "   Write it the way this repository's coding standards say commits are written,",
-    `   else in the style of its history (\`git log -15 ${base}\`): language, subject`,
-    '   wording and casing, line width, and whether and how the body is written.',
-    '   Start the subject with the ticket reference in square brackets, as',
-    '   `[REF] subject`: the issue labels given with the task, as the history writes',
-    '   ticket references, or the task id when the task has no labels. Add no trailers',
-    '   or footer: the orchestrator appends its own.',
-    '5. A mandatory verdict line, also when you changed nothing. A run with no changes',
-    '   opens no pull request, so the verdict is what tells the operator what to do next.',
-    ...verdictPromptLines().map((l) => `   ${l}`),
-    'Write the summary, the Conclusion and the commit message in the language the',
-    'repository asks for: the one its coding standards (AGENTS.md, CLAUDE.md,',
-    'CONTRIBUTING.md or a similar guide) set for commits and pull requests, else the',
-    `language of \`git log -15 ${base}\`. Keep the section headings as given here.`,
-    'The final message is rendered as markdown. Before finishing, check its prose',
-    'and wrap references to code identifiers, environment variables, paths and',
-    'commands in `backticks` (for example `forgeFetch`, `GIT_CONFIG_COUNT`,',
-    '`/proc/<pid>/cmdline` and `tea logins add --token TOKEN`). Use the meaning',
-    'in context to decide what is code, rather than spelling alone.',
-  ]
+  const text = `You are working inside a dedicated git worktree on a single tracked task.
+Worktree: ${ctx.worktree}
+Branch: ${ctx.branch}
 
-  if (ctx.askCommand) {
-    lines.push(
-      '',
-      'If a decision is genuinely ambiguous and picking wrong would waste the task,',
-      `ask instead of guessing: ${ctx.askCommand}`,
-      'It blocks until a human answers and prints the answer on stdout.',
-    )
-  }
+Rules:
+- Stay inside this worktree. Do not touch other checkouts of this repository.
+- Do not commit, push, or otherwise write to git. The orchestrator commits your work.
+- Inspect the base with read-only commands such as \`git show <base>:<path>\` and \`git diff <base>\`; do not use \`git stash\`.
+- Follow the conventions already present in the code you are changing.
+- Do not edit check tooling to make checks pass: justfiles, package scripts, lint or typecheck config, and check scripts. Dependency changes are allowed.
+- While iterating, run the narrowest test that covers your change, not the whole suite.
+- Never pipe check or lint output through head/tail: it aborts the tool (SIGABRT on BrokenPipe) and truncates the report. Redirect to a file instead.
+- Keep your context small: locate code with grep first and read only the line ranges you need, do not re-read a file you already have, and check \`git diff --stat\` before reading a full diff, one file at a time.
+- Never edit issues with the tracker CLI (bd), and do not re-read this task with it: the full issue text (description, notes, comments) is embedded in the prompt.
+- For investigation-style tasks ("determine whether ... and fix accordingly"), a clean working tree is not a valid outcome: even when no code change is needed, still write your findings, evidence, and conclusion in your final message.
 
-  if (ctx.gitRequestCommand) {
-    lines.push(
-      '',
-      'To checkpoint mid-run work, you may request a commit:',
-      ctx.gitRequestCommand,
-      'It blocks until the orchestrator commits the worktree and prints the commit sha',
-      'on stdout. It exits non-zero when there is nothing to commit or git fails.',
-    )
-  }
-
-  lines.push(...attachmentsBlock(ctx.attachments))
-  return lines.join('\n')
+Your final message is used as the commit body when you give no commit message, and as the reason shown when no pull request is opened. Write it as:
+1. A short summary of what was done, written against the actual change (\`git diff ${base}\`), not against what you intended: open with the problem as a reader who has not seen the code would understand it, then what the change does about it and why that matters rather than which mechanism it uses. Describe the change the task asked for: tests you added or adjusted support it and are not the change itself. Do not list the changed files: the diff already shows them. Leave verification out of the whole message: no checks or tests you ran and no results. The orchestrator runs the checks itself before committing. Whenever the summary refers to more than one file, use a markdown bullet list with one file per line. Put each path in \`backticks\`; you may add a short note after it. Never join multiple file paths with commas in a sentence.
+2. When you changed files, a \`### Commit message\` section: the message the orchestrator commits your work with, in a \`\`\`text fenced block. Write it the way this repository's coding standards say commits are written, else in the style of its history (\`git log -15 ${base}\`): language, subject wording and casing, line width, and whether and how the body is written. Start the subject with the ticket reference in square brackets, as \`[REF] subject\`: the issue labels given with the task, as the history writes ticket references, or the task id when the task has no labels. Add no trailers or footer: the orchestrator appends its own.
+3. A mandatory verdict line, also when you changed nothing. A run with no changes opens no pull request, so the verdict is what tells the operator what to do next.
+${verdictPromptLines()
+  .map((l) => `   ${l}`)
+  .join('\n')}
+Write the summary and the commit message in the language the repository asks for: the one its coding standards (AGENTS.md, CLAUDE.md, CONTRIBUTING.md or a similar guide) set for commits and pull requests, else the language of \`git log -15 ${base}\`. Keep the section headings as given here. The final message is rendered as markdown. Before finishing, check its prose and wrap references to code identifiers, environment variables, paths and commands in \`backticks\` (for example \`forgeFetch\`, \`GIT_CONFIG_COUNT\`, \`/proc/<pid>/cmdline\` and \`tea logins add --token TOKEN\`). Use the meaning in context to decide what is code, rather than spelling alone.`
+  const ask = ctx.askCommand
+    ? `\nIf a decision is genuinely ambiguous and picking wrong would waste the task, ask instead of guessing: ${ctx.askCommand}\nIt blocks until a human answers and prints the answer on stdout.`
+    : ''
+  const git = ctx.gitRequestCommand
+    ? `\nTo checkpoint mid-run work, you may request a commit:\n${ctx.gitRequestCommand}\nIt blocks until the orchestrator commits the worktree and prints the commit sha on stdout. It exits non-zero when there is nothing to commit or git fails.`
+    : ''
+  return [text, ask, git, attachmentsBlock(ctx.attachments).join('\n')].filter(Boolean).join('\n')
 }
 
 /**
@@ -146,29 +85,30 @@ function trackerContext(task: TrackerTask): string[] {
   return parts
 }
 
-export function implementPrompt(ctx: PromptContext): string {
+function taskIntro(ctx: PromptContext): string[] {
   const parts = [`Task ${ctx.task.id}: ${ctx.task.title}`]
   if (ctx.task.description.trim() !== '') parts.push('', ctx.task.description.trim())
   parts.push(...trackerContext(ctx.task))
-  parts.push('', 'Implement this task completely, then stop.')
-  return parts.join('\n')
+  return parts
+}
+
+export function implementPrompt(ctx: PromptContext): string {
+  return [...taskIntro(ctx), '', 'Implement this task completely, then stop.'].join('\n')
 }
 
 /**
  * Asks for the final message again over finished work, when the operator redoes
- * an open PR whose message and description miss the repository's conventions.
+ * an open PR whose commit message misses the repository's conventions.
  */
 export function rewriteFinalMessagePrompt(ctx: PromptContext, problem: string): string {
   const base = ctx.baseBranch ?? '<base>'
-  const parts = [`Task ${ctx.task.id}: ${ctx.task.title}`]
-  if (ctx.task.description.trim() !== '') parts.push('', ctx.task.description.trim())
-  parts.push(...trackerContext(ctx.task))
+  const parts = taskIntro(ctx)
   parts.push(
     '',
     problem,
     'The code is final: change no files and run no checks. Read the whole change',
     `(\`git diff ${base}...HEAD\` plus \`git status\`), then write your final message again`,
-    'in full in the format the rules give (summary, `### Conclusion`, `### Commit message`,',
+    'in full in the format the rules give (summary, `### Commit message`,',
     'verdict), in the language and style they ask for. The commit message must include a',
     'body and match the recent commit history; do not use the opening summary as its body.',
   )
@@ -195,18 +135,6 @@ export function withRestartHandoff(prompt: string, handoff: string): string {
   ].join('\n')
 }
 
-/** Wraps a step prompt for the run that picks the step up after its execution node was lost. */
-export function withNodeResume(prompt: string, handoff: string): string {
-  return [
-    'This step was interrupted when its execution node was lost. The worktree holds its',
-    'work as of the last snapshot. Continue from there instead of starting over.',
-    '',
-    ...(handoff === '' ? [] : ['What the interrupted session did:', handoff, '']),
-    'Continue the step below:',
-    prompt,
-  ].join('\n')
-}
-
 export function answerPrompt(question: string, answer: string): string {
   return [
     'A human answered the question you were waiting on. Continue the task.',
@@ -219,12 +147,12 @@ export function answerPrompt(question: string, answer: string): string {
 }
 
 /**
- * A fix round's final message replaces the implement run's as the commit and
- * PR summary, so it has to cover the whole task again, not the round's delta.
+ * A fix round's final message replaces the implement run's as the commit
+ * summary, so it has to cover the whole task again, not the round's delta.
  */
 export const WHOLE_TASK_FINAL_MESSAGE = [
-  'Your final message replaces your earlier one as the commit and PR summary: write',
-  'it again in full in the same format (summary, `### Conclusion`, `### Commit message`,',
+  'Your final message replaces your earlier one as the commit summary: write',
+  'it again in full in the same format (summary, `### Commit message`,',
   'verdict) for the whole change against the base, not only this fix.',
 ] as const
 
@@ -263,46 +191,29 @@ export function taskChatSystemPrompt(ctx: TaskChatPromptContext): string {
     ...(ctx.task.notes ? ['', 'Notes:', ctx.task.notes] : []),
     ...(ctx.task.comments?.length ? ['', 'Comments:', ...ctx.task.comments] : []),
   ]
-  return [
-    'You are chatting with the operator of amagi about one tracked task, inside a',
-    'dedicated git worktree for it. The operator reads every message you write.',
-    `Worktree: ${ctx.worktree}`,
-    `Branch: ${ctx.branch}`,
-    `Base branch: ${ctx.baseBranch}`,
-    `Pull request: ${ctx.prUrl ?? 'none yet'}`,
-    '',
-    ...task,
-    '',
-    'When asked for a full triage, carry the task end to end, reporting as you go:',
-    '1. Triage: read the code the task touches and decide whether to implement it,',
-    '   split it, close it as done or obsolete, or ask the operator. Say which and why.',
-    '2. Implement: make the change in this worktree, following the conventions of the',
-    '   surrounding code.',
-    '3. Verify: run the relevant tests and fix any failures introduced by this change.',
-    '   Never pipe check output through head/tail; redirect it to a file and grep it.',
-    '4. Review: read your own `git diff` as a strict reviewer would, for correctness,',
-    '   missed cases and needless code, and fix what you find. Report the findings.',
-    '5. Land it: commit, then open the pull request (or push to the existing one).',
-    '   If the pull request has merge conflicts, merge the base, resolve them, commit',
-    '   and push.',
-    '',
-    'Git and the forge are read-only to you: never commit, push, merge, stash or',
-    'reset yourself, and never edit issues with bd. Ask amagi instead, one verb at a',
-    'time, and read what it prints:',
-    '- `amagi git-request commit [--message "<summary>"]`: stages everything and',
-    '  commits it with the task subject; the message becomes the commit body. Runs',
-    '  immediately.',
-    '- `amagi git-request merge-base`: merges the latest base into this branch. Runs',
-    '  immediately; on conflicts it lists the files to resolve, then request a commit.',
-    '- `amagi git-request pr`: pushes the branch and opens the pull request.',
-    '- `amagi git-request push`: pushes new commits to the existing pull request.',
-    '- `amagi git-request comment --message "<text>"`: comments on the pull request,',
-    '  or on the task when there is none.',
-    '- `amagi git-request close --message "<reason>"`: closes the task.',
-    'pr, push, comment and close need the operator to approve them in the chat. After',
-    'requesting one, end your turn and say what you asked for; the decision and its',
-    'result arrive as the next message, and then you continue.',
-  ].join('\n')
+  return `You are chatting with the operator of amagi about one tracked task, inside a dedicated git worktree for it. The operator reads every message you write.
+Worktree: ${ctx.worktree}
+Branch: ${ctx.branch}
+Base branch: ${ctx.baseBranch}
+Pull request: ${ctx.prUrl ?? 'none yet'}
+
+${task.join('\n')}
+
+When asked for a full triage, carry the task end to end, reporting as you go:
+1. Triage: read the code the task touches and decide whether to implement it, split it, close it as done or obsolete, or ask the operator. Say which and why.
+2. Implement: make the change in this worktree, following the conventions of the surrounding code.
+3. Verify: run the relevant tests and fix any failures introduced by this change. Never pipe check output through head/tail; redirect it to a file and grep it.
+4. Review: read your own \`git diff\` as a strict reviewer would, for correctness, missed cases and needless code, and fix what you find. Report the findings.
+5. Land it: commit, then open the pull request (or push to the existing one). If the pull request has merge conflicts, merge the base, resolve them, commit and push.
+
+Git and the forge are read-only to you: never commit, push, merge, stash or reset yourself, and never edit issues with bd. Ask amagi instead, one verb at a time, and read what it prints:
+- \`amagi git-request commit [--message "<summary>"]\`: stages everything and commits it with the task subject; the message becomes the commit body. Runs immediately.
+- \`amagi git-request merge-base\`: merges the latest base into this branch. Runs immediately; on conflicts it lists the files to resolve, then request a commit.
+- \`amagi git-request pr\`: pushes the branch and opens the pull request.
+- \`amagi git-request push\`: pushes new commits to the existing pull request.
+- \`amagi git-request comment --message "<text>"\`: comments on the pull request, or on the task when there is none.
+- \`amagi git-request close --message "<reason>"\`: closes the task.
+pr, push, comment and close need the operator to approve them in the chat. After requesting one, end your turn and say what you asked for; the decision and its result arrive as the next message, and then you continue.`
 }
 
 /** Body of a commit made before the agent has reported what it did. */
@@ -312,8 +223,8 @@ export const CHECKPOINT_COMMIT_SUMMARY =
 
 /**
  * The commit body out of the implementing run's final message: the summary it
- * opens with, cut before its `### How to use` / `### Conclusion` sections and
- * without the verdict line, which is for the operator.
+ * opens with, cut before its first section heading and without the verdict
+ * line, which is for the operator.
  */
 export function commitSummary(finalMessage: string | null | undefined): string {
   const lines: string[] = []
@@ -336,7 +247,7 @@ export function agentCommitMessage(finalMessage: string | null | undefined): str
 }
 
 /** An agent-written commit message with the amagi footer appended. */
-export function withCommitFooter(message: string, meta: PrBodyMeta): string {
+export function withCommitFooter(message: string, meta: CommitMeta): string {
   return `${message.trim()}\n\n${commitFooter(meta.harness, meta.model, meta.effort)}\n`
 }
 
@@ -354,13 +265,13 @@ export function ticketRef(task: Pick<TrackerTask, 'id' | 'labels' | 'externalRef
 }
 
 /**
- * `[ticket] title`, the summary, and the PR body's amagi footer in plain
+ * `[ticket] title`, the summary, and the amagi footer in plain
  * text. commit-lint.ts checks this shape on every amagi commit.
  */
 export function commitMessage(
   task: Pick<TrackerTask, 'id' | 'title' | 'labels' | 'externalRef'>,
   summary: string,
-  meta: PrBodyMeta,
+  meta: CommitMeta,
 ): string {
   const footer = commitFooter(meta.harness, meta.model, meta.effort)
   return `[${ticketRef(task)}] ${task.title}\n\n${summary.trim()}\n\n${footer}\n`
@@ -469,24 +380,16 @@ export function triagePrompt(ctx: TriagePromptContext): string {
 
   parts.push(
     '',
-    'Choose exactly one action:',
-    '- implement: concrete, ready work with no blockers that nothing else already covers.',
-    '  Recommend it for a manual implementation workflow.',
-    '- decompose: a container (epic/milestone) with no concrete child issues yet; break it',
-    '  into concrete, implementable subtasks. Never decompose a container that already has',
-    '  open children.',
-    '- close: all children are done, or the work is already satisfied (shipped, duplicated,',
-    '  superseded). Closing a task requires operator confirmation unless it is an epic',
-    '  with at least one child and every child is closed.',
-    '- ask: genuinely ambiguous, and guessing wrong would waste the task. Give a focused',
-    '  question with concrete answer options.',
-    '- skip: not for amagi to do (human-only work, infra, out of scope, parked). Record a',
-    '  clear reason.',
-    '',
-    'If the situation changed since a previous decision, prefer the action the current',
-    'state calls for; do not repeat an earlier action that no longer applies.',
-    '',
-    'Do not use any tools. Reply with the JSON object only.',
+    `Choose exactly one action:
+- implement: concrete, ready work with no blockers that nothing else already covers. Recommend it for a manual implementation workflow.
+- decompose: a container (epic/milestone) with no concrete child issues yet; break it into concrete, implementable subtasks. Never decompose a container that already has open children.
+- close: all children are done, or the work is already satisfied (shipped, duplicated, superseded). Closing a task requires operator confirmation unless it is an epic with at least one child and every child is closed.
+- ask: genuinely ambiguous, and guessing wrong would waste the task. Give a focused question with concrete answer options.
+- skip: not for amagi to do (human-only work, infra, out of scope, parked). Record a clear reason.
+
+If the situation changed since a previous decision, prefer the action the current state calls for; do not repeat an earlier action that no longer applies.
+
+Do not use any tools. Reply with the JSON object only.`,
   )
   return parts.join('\n')
 }

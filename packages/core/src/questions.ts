@@ -1,7 +1,7 @@
 import { canTransition } from './events.ts'
 import type { ProjectedQuestion } from './project.ts'
 import type { Store } from './store/store.ts'
-import { WORKFLOW_HUMAN_QUESTION_PREFIX, WORKFLOW_PLAN_QUESTION_PREFIX } from './workflow.ts'
+import { WORKFLOW_HUMAN_QUESTION_PREFIX, WORKFLOW_PLAN_QUESTION_PREFIX } from './workflow-schema.ts'
 
 /**
  * agent: asked by a local agent over the task channel. human: a workflow Human

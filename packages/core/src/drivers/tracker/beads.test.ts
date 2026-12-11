@@ -22,50 +22,27 @@ const READY_JSON = `[
   }
 ]`
 
-const READY_WITH_DIFFICULTY_JSON = `[
+const readyIssue = JSON.parse(READY_JSON)[0] as Record<string, unknown>
+const READY_WITH_DIFFICULTY_JSON = JSON.stringify([
   {
-    "id": "tst-dif",
-    "title": "Harden the merge path",
-    "description": "Handle edge cases",
-    "status": "open",
-    "priority": 2,
-    "issue_type": "feature",
-    "metadata": {
-      "difficulty": "high"
-    }
-  }
-]`
-
-const READY_WITHOUT_CREATED_AT_JSON = `[
+    ...readyIssue,
+    id: 'tst-dif',
+    title: 'Harden the merge path',
+    description: 'Handle edge cases',
+    issue_type: 'feature',
+    metadata: { difficulty: 'high' },
+  },
+])
+const READY_WITHOUT_CREATED_AT_JSON = JSON.stringify([
   {
-    "id": "tst-noc",
-    "title": "No creation stamp",
-    "description": "Tracker omitted the date",
-    "status": "open",
-    "priority": 3,
-    "issue_type": "task"
-  }
-]`
-
-const CLAIMED_JSON = `[
-  {
-    "id": "tst-lmc",
-    "title": "Add SSE endpoint to the server",
-    "description": "Stream events to the dashboard",
-    "status": "in_progress",
-    "priority": 1,
-    "issue_type": "task",
-    "assignee": "Someone",
-    "created_at": "2026-09-20T14:02:53Z",
-    "updated_at": "2026-09-20T14:03:00Z",
-    "started_at": "2026-09-20T14:03:00Z",
-    "lease_expires_at": "2026-09-20T14:08:00Z",
-    "heartbeat_at": "2026-09-20T14:03:00Z",
-    "dependency_count": 0,
-    "dependent_count": 0,
-    "comment_count": 0
-  }
-]`
+    ...readyIssue,
+    id: 'tst-noc',
+    title: 'No creation stamp',
+    description: 'Tracker omitted the date',
+    created_at: undefined,
+  },
+])
+const CLAIMED_JSON = JSON.stringify([{ ...readyIssue, status: 'in_progress', assignee: 'Someone' }])
 
 const GATE_CREATE_STDOUT = `✓ Created gate tst-77h (type: human)
   Blocks: tst-lmc (Add SSE endpoint to the server)
@@ -454,51 +431,25 @@ describe('BeadsTracker', () => {
     )
   })
 
-  test('release is a no-op for an already-closed issue', async () => {
-    const { exec, calls } = fake((c) =>
-      c.includes('show') ? ok('[{"id":"tst-lmc","title":"x","status":"closed"}]') : undefined,
-    )
-    const tracker = new BeadsTracker({ cwd: '/repo', exec })
-    await tracker.release('tst-lmc')
-
-    expect(calls.some((c) => c.includes('unclaim'))).toBe(false)
-  })
-
-  test('release unclaims a claimed in-progress issue', async () => {
-    const { exec, calls } = fake((c) =>
-      c.includes('show')
-        ? ok('[{"id":"tst-lmc","title":"x","status":"in_progress","assignee":"amagi"}]')
-        : undefined,
-    )
-    const tracker = new BeadsTracker({ cwd: '/repo', exec })
-    await tracker.release('tst-lmc')
-
-    const unclaim = calls.find((c) => c.includes('unclaim'))
-    expect(unclaim).toBeDefined()
-  })
-
-  // bd unclaim exits 1 on an unassigned issue, which the stall watcher turns
-  // into a needs_human park for a task that needed no human at all.
-  test('release reopens an in-progress issue with no assignee without unclaiming', async () => {
-    const { exec, calls } = fake((c) =>
-      c.includes('show') ? ok('[{"id":"tst-lmc","title":"x","status":"in_progress"}]') : undefined,
-    )
-    const tracker = new BeadsTracker({ cwd: '/repo', exec })
-    await tracker.release('tst-lmc')
-
-    expect(calls.some((c) => c.includes('unclaim'))).toBe(false)
-    expect(calls.some((c) => c.join(' ').includes('update tst-lmc --status open'))).toBe(true)
-  })
-
-  test('release leaves an open unassigned issue alone', async () => {
-    const { exec, calls } = fake((c) =>
-      c.includes('show') ? ok('[{"id":"tst-lmc","title":"x","status":"open"}]') : undefined,
-    )
-    const tracker = new BeadsTracker({ cwd: '/repo', exec })
-    await tracker.release('tst-lmc')
-
-    expect(calls.some((c) => c.includes('unclaim') || c.includes('update'))).toBe(false)
-  })
+  test.each([
+    ['closed', '[{"id":"tst-lmc","title":"x","status":"closed"}]', false, false],
+    [
+      'claimed',
+      '[{"id":"tst-lmc","title":"x","status":"in_progress","assignee":"amagi"}]',
+      true,
+      false,
+    ],
+    ['orphaned in_progress', '[{"id":"tst-lmc","title":"x","status":"in_progress"}]', false, true],
+    ['open unassigned', '[{"id":"tst-lmc","title":"x","status":"open"}]', false, false],
+  ] as const)(
+    'release on a %s issue: unclaim=%s reopen=%s',
+    async (_name, show, unclaims, reopens) => {
+      const { exec, calls } = fake((c) => (c.includes('show') ? ok(show) : undefined))
+      await new BeadsTracker({ cwd: '/repo', exec }).release('tst-lmc')
+      expect(calls.some((c) => c.includes('unclaim'))).toBe(unclaims)
+      expect(calls.some((c) => c.join(' ').includes('update tst-lmc --status open'))).toBe(reopens)
+    },
+  )
 
   test('reclaims only expired native claims amagi does not track', async () => {
     const { exec, calls } = fake((c) =>
@@ -522,16 +473,13 @@ describe('BeadsTracker', () => {
     expect(calls.some((c) => c.includes('reclaim'))).toBe(false)
   })
 
-  test('a closed gate reads as resolved', async () => {
-    const { exec } = fake(() => ok('[{"id":"tst-77h","title":"g","status":"closed"}]'))
+  test.each([
+    ['closed', true],
+    ['open', false],
+  ] as const)('a %s gate resolves only when closed', async (status, resolved) => {
+    const { exec } = fake(() => ok(`[{"id":"tst-77h","title":"g","status":"${status}"}]`))
     const tracker = new BeadsTracker({ cwd: '/repo', exec })
-    expect(await tracker.gateResolved({ id: 'tst-77h', advisory: false })).toBe(true)
-  })
-
-  test('a still-open gate keeps blocking', async () => {
-    const { exec } = fake(() => ok('[{"id":"tst-77h","title":"g","status":"open"}]'))
-    const tracker = new BeadsTracker({ cwd: '/repo', exec })
-    expect(await tracker.gateResolved({ id: 'tst-77h', advisory: false })).toBe(false)
+    expect(await tracker.gateResolved({ id: 'tst-77h', advisory: false })).toBe(resolved)
   })
 
   test('a nonzero exit surfaces stderr', async () => {

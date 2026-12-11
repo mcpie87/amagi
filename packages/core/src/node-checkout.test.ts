@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { exec, execOk } from './exec.ts'
-import { createCommitBundle, NodeCheckout } from './node-checkout.ts'
+import { createCommitBundle } from './node-checkout.ts'
+import { NodeCheckout } from './node-checkout-workspace.ts'
 
 let root: string
 let base: string
@@ -14,18 +15,13 @@ beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'amagi-checkout-'))
   const repo = join(root, 'repo')
   mkdirSync(repo)
-  await execOk(exec, ['git', 'init', '-q', '-b', 'main'], { cwd: repo })
+  const git = (...args: string[]) => execOk(exec, ['git', ...args], { cwd: repo })
+  await git('init', '-q', '-b', 'main')
   writeFileSync(join(repo, 'a.txt'), 'base\n')
   writeFileSync(join(repo, 'gone.txt'), 'base\n')
-  await execOk(exec, ['git', 'add', '.'], { cwd: repo })
-  await execOk(
-    exec,
-    ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base'],
-    {
-      cwd: repo,
-    },
-  )
-  base = (await execOk(exec, ['git', 'rev-parse', 'HEAD'], { cwd: repo })).trim()
+  await git('add', '.')
+  await git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base')
+  base = (await git('rev-parse', 'HEAD')).trim()
   source = await createCommitBundle(repo, base)
 })
 

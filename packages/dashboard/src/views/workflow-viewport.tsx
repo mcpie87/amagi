@@ -19,10 +19,23 @@ type Drag =
   | ({ kind: 'move' } & Move)
   | ({ kind: 'connect' } & Outlet)
   | ({ kind: 'resize' } & Resize)
-type Preview =
+export type Preview =
   | ({ kind: 'move' } & Move)
   | ({ kind: 'connect'; point: Point; target: string | undefined } & Outlet)
   | { kind: 'resize'; id: string; position: Point; width: number }
+export type WorkflowControls = {
+  beginMove: (event: PointerEvent<HTMLButtonElement>, id: string, position: Point) => void
+  beginResize: (
+    event: PointerEvent<HTMLElement>,
+    id: string,
+    position: Point,
+    width: number,
+    edge: ResizeEdge,
+  ) => void
+  beginConnection: (event: PointerEvent<HTMLButtonElement>, outlet: Outlet) => void
+  leaveFit: () => void
+}
+
 type Gesture = {
   pointer: number
   capture: HTMLElement
@@ -44,21 +57,7 @@ export function WorkflowViewport({
 }: {
   actions: (fit: () => void) => ReactNode
   bounds: { left: number; top: number; right: number; bottom: number }
-  children: (
-    preview: Preview | undefined,
-    controls: {
-      beginMove: (event: PointerEvent<HTMLButtonElement>, id: string, position: Point) => void
-      beginResize: (
-        event: PointerEvent<HTMLElement>,
-        id: string,
-        position: Point,
-        width: number,
-        edge: ResizeEdge,
-      ) => void
-      beginConnection: (event: PointerEvent<HTMLButtonElement>, outlet: Outlet) => void
-      leaveFit: () => void
-    },
-  ) => ReactNode
+  children: (preview: Preview | undefined, controls: WorkflowControls) => ReactNode
   onConnect: (outlet: Outlet, target: string) => void
   onMove: (id: string, position: Point) => void
   onResize: (id: string, width: number, position: Point) => void
@@ -208,24 +207,23 @@ export function WorkflowViewport({
         <button type="button" className={secondary} onClick={() => setManualView(undefined)}>
           Fit
         </button>
-        <button
-          type="button"
-          aria-label="Zoom out"
-          className={secondary}
-          disabled={view.scale <= minZoom}
-          onClick={() => zoom(1 / 1.25)}
-        >
-          −
-        </button>
-        <button
-          type="button"
-          aria-label="Zoom in"
-          className={secondary}
-          disabled={view.scale >= 2}
-          onClick={() => zoom(1.25)}
-        >
-          +
-        </button>
+        {(
+          [
+            ['Zoom out', '−', 1 / 1.25, view.scale <= minZoom],
+            ['Zoom in', '+', 1.25, view.scale >= 2],
+          ] as const
+        ).map(([label, text, factor, disabled]) => (
+          <button
+            key={label}
+            type="button"
+            aria-label={label}
+            className={secondary}
+            disabled={disabled}
+            onClick={() => zoom(factor)}
+          >
+            {text}
+          </button>
+        ))}
         <span id={instructions} className="text-xs text-fg-muted">
           Drag an output to a highlighted input. Select a wire to delete it. Drag a step edge to
           resize it. Drag the background to pan, scroll to zoom, or use the arrow keys to move a

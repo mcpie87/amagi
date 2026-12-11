@@ -1,28 +1,29 @@
 import { expect, test } from 'bun:test'
 import type { ProjectedQuestion } from '@amagi/core/view'
-import { WORKFLOW_PLAN_QUESTION_PREFIX } from '@amagi/core/workflow'
+import { WORKFLOW_PLAN_QUESTION_PREFIX } from '@amagi/core/workflow-schema'
+import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { AlertDialogProvider } from '../components/ui/alert-dialog.tsx'
 import { AnswerBox, ReclaimButton, ResetButton } from './task-actions.tsx'
 
+const render = (ui: ReactNode) =>
+  renderToStaticMarkup(<AlertDialogProvider>{ui}</AlertDialogProvider>)
+
+const question = (patch: Partial<ProjectedQuestion> = {}): ProjectedQuestion => ({
+  id: 'question',
+  taskId: 'task',
+  question: 'Continue?',
+  options: ['Continue'],
+  askedAt: 0,
+  gateRef: null,
+  answer: null,
+  answeredVia: null,
+  resolvedAt: null,
+  ...patch,
+})
+
 test('operator answer controls render without fetching an agent task token', () => {
-  const markup = renderToStaticMarkup(
-    <AnswerBox
-      repo="repo"
-      taskId="task"
-      question={{
-        id: 'question',
-        taskId: 'task',
-        question: 'Continue?',
-        options: ['Continue'],
-        askedAt: 0,
-        gateRef: null,
-        answer: null,
-        answeredVia: null,
-        resolvedAt: null,
-      }}
-    />,
-  )
+  const markup = render(<AnswerBox repo="repo" taskId="task" question={question()} />)
   expect(markup).toContain('Continue')
   expect(markup).toContain('Answer')
   expect(markup).toContain('placeholder="answer"')
@@ -30,57 +31,36 @@ test('operator answer controls render without fetching an agent task token', () 
 })
 
 test('a workflow plan requires an explicit approval or rejection', () => {
-  const question: ProjectedQuestion = {
+  const plan = question({
     id: `${WORKFLOW_PLAN_QUESTION_PREFIX}1`,
-    taskId: 'task',
     question: 'Plan proposal',
     options: ['Approve', 'Reject'],
-    askedAt: 0,
-    gateRef: null,
-    answer: null,
-    answeredVia: null,
-    resolvedAt: null,
-  }
-  const markup = renderToStaticMarkup(<AnswerBox repo="repo" taskId="task" question={question} />)
+  })
+  const markup = render(<AnswerBox repo="repo" taskId="task" question={plan} />)
   expect(markup).toContain('>Approve</button>')
   expect(markup).toContain('>Reject</button>')
   expect(markup).not.toContain('<form')
   expect(
-    renderToStaticMarkup(
-      <AnswerBox repo="repo" taskId="task" question={{ ...question, resolvedAt: 1 }} />,
-    ),
+    render(<AnswerBox repo="repo" taskId="task" question={{ ...plan, resolvedAt: 1 }} />),
   ).toBe('')
 })
 
 test('parked tasks can be reclaimed before a worktree exists', () => {
-  const markup = renderToStaticMarkup(
-    <AlertDialogProvider>
-      <ReclaimButton repo="enilex" taskId="enilex-5bl" state="needs_human" />
-    </AlertDialogProvider>,
+  expect(render(<ReclaimButton repo="enilex" taskId="enilex-5bl" state="needs_human" />)).toContain(
+    'Reclaim',
   )
-  expect(markup).toContain('Reclaim')
 })
 
 test('completed tasks cannot be reclaimed', () => {
-  const markup = renderToStaticMarkup(
-    <AlertDialogProvider>
-      <ReclaimButton repo="enilex" taskId="enilex-5bl" state="done" />
-    </AlertDialogProvider>,
+  expect(render(<ReclaimButton repo="enilex" taskId="enilex-5bl" state="done" />)).not.toContain(
+    'Reclaim',
   )
-  expect(markup).not.toContain('Reclaim')
 })
 
 test('reset prepares a new attempt without starting it', () => {
-  const withoutWorktree = renderToStaticMarkup(
-    <AlertDialogProvider>
-      <ResetButton repo="enilex" taskId="enilex-5bl" state="needs_human" worktree={null} />
-    </AlertDialogProvider>,
+  const button = (worktree: string | null) => (
+    <ResetButton repo="enilex" taskId="enilex-5bl" state="needs_human" worktree={worktree} />
   )
-  const withWorktree = renderToStaticMarkup(
-    <AlertDialogProvider>
-      <ResetButton repo="enilex" taskId="enilex-5bl" state="needs_human" worktree="/wt" />
-    </AlertDialogProvider>,
-  )
-  expect(withoutWorktree).toContain('prepare a new attempt without starting it')
-  expect(withWorktree).toContain('without starting a new run')
+  expect(render(button(null))).toContain('prepare a new attempt without starting it')
+  expect(render(button('/wt'))).toContain('without starting a new run')
 })

@@ -2,7 +2,7 @@ import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
 import { getIssueFilingTarget, type IssueFilingTarget } from '../workflows-api.ts'
 import type { Issue } from './issue-model.ts'
-import { secondary } from './settings-ui.tsx'
+import { input, field as label, secondary } from './settings-ui.tsx'
 
 type IssueFormProps = {
   repo: string
@@ -121,10 +121,6 @@ export function IssueForm({
       setBusy(false)
     }
   }
-
-  const input =
-    'w-full rounded border border-line-strong bg-sunken px-3 py-1 text-sm text-fg-strong'
-  const label = 'mb-1 block text-sm text-fg-muted'
 
   return (
     <div

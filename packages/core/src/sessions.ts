@@ -7,8 +7,6 @@ import type { AgentRole, StoredEvent } from './events.ts'
  */
 export type SessionView = {
   taskId: string | null
-  watcherRunId: string | null
-  watcherSource: string | null
   sessionId: string | null
   role: AgentRole
   harness: string
@@ -25,8 +23,7 @@ export type SessionView = {
 /**
  * Folds the event log into one session per agent run: agent.started opens a
  * session, usage streams accumulate into it, and agent.exited closes it with a
- * duration. Task runs are keyed by taskId; watcher runs use their unique run id
- * because they intentionally have no task projection.
+ * duration. Sessions are keyed by taskId.
  */
 export function sessionsFromEvents(events: StoredEvent[]): SessionView[] {
   const sessions: SessionView[] = []
@@ -35,12 +32,10 @@ export function sessionsFromEvents(events: StoredEvent[]): SessionView[] {
   for (const event of events) {
     switch (event.type) {
       case 'agent.started': {
-        const key = event.taskId ?? (event.watcherRunId ? `watcher:${event.watcherRunId}` : null)
+        const key = event.taskId
         if (key === null) break
         const session: SessionView = {
           taskId: event.taskId,
-          watcherRunId: event.watcherRunId ?? null,
-          watcherSource: event.watcherSource ?? null,
           sessionId: null,
           role: event.role,
           harness: event.harness,
@@ -59,7 +54,7 @@ export function sessionsFromEvents(events: StoredEvent[]): SessionView[] {
       }
       case 'agent.stream': {
         if (event.event.kind !== 'usage') break
-        const key = event.taskId ?? (event.watcherRunId ? `watcher:${event.watcherRunId}` : null)
+        const key = event.taskId
         if (key === null) break
         const session = open.get(key)
         if (session === undefined) break
@@ -69,7 +64,7 @@ export function sessionsFromEvents(events: StoredEvent[]): SessionView[] {
         break
       }
       case 'agent.exited': {
-        const key = event.taskId ?? (event.watcherRunId ? `watcher:${event.watcherRunId}` : null)
+        const key = event.taskId
         if (key === null) break
         const session = open.get(key)
         if (session === undefined) break

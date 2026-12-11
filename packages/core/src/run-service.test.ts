@@ -19,7 +19,8 @@ import { NODE_LEASE_TTL_MS, NodeRegistry } from './node-registry.ts'
 import { type RunOptions, RunService, type RunServiceOptions } from './run-service.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
-import { TaskWorkflow, WORKFLOW_ROLE_NODES } from './workflow.ts'
+import { TaskWorkflow } from './workflow.ts'
+import { WORKFLOW_ROLE_NODES } from './workflow-schema.ts'
 
 const TASK: TrackerTask = {
   id: 'bd-a1b2',

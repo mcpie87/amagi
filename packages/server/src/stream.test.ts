@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { Store, type StoredEvent } from '@amagi/core'
+import { type EventBody, Store, type StoredEvent } from '@amagi/core'
 import { type AppType, createApp } from './app.ts'
 import { type TestWorkspaces, testWorkspaces } from './test-util.ts'
 
@@ -9,6 +9,11 @@ let app: AppType
 
 const claim = (id: string) =>
   store.append(id, { type: 'task.claimed', title: `work on ${id}`, tracker: 'beads' })
+const state = (
+  id: string,
+  from: Extract<EventBody, { type: 'task.state' }>['from'],
+  to: Extract<EventBody, { type: 'task.state' }>['to'],
+) => store.append(id, { type: 'task.state', from, to })
 
 beforeEach(() => {
   ws = testWorkspaces(['repo1'])
@@ -16,7 +21,8 @@ beforeEach(() => {
   app = createApp({ workspaces: ws.workspaces })
 })
 
-afterEach(() => {
+afterEach(async () => {
+  for (const s of streams.splice(0)) await s.close()
   ws.cleanup()
 })
 
@@ -57,8 +63,11 @@ function sse(res: Response) {
     return frames.splice(0, count)
   }
 
-  return { take, close: () => reader.cancel() }
+  const stream = { take, close: () => reader.cancel() }
+  streams.push(stream)
+  return stream
 }
+const streams: { close: () => Promise<unknown> }[] = []
 
 const noise = (i: number) =>
   store.append(null, { type: 'notify.sent', channel: 'test', title: `line ${i}` })
@@ -75,78 +84,57 @@ describe('GET /api/repos/repo1/stream', () => {
     const [pushed] = await stream.take(1)
     expect(pushed?.event.seq).toBe(live.seq)
     expect(pushed?.id).toBe(String(live.seq))
-
-    await stream.close()
   })
 
-  test('pushes idle notifications to connected clients without replaying old ones', async () => {
-    store.append(null, { type: 'notify.idle', title: 'Queue is idle', body: 'No tasks remain' })
-    const stream = sse(await app.request('/api/repos/repo1/stream'))
-    const live = store.append(null, {
-      type: 'notify.idle',
-      title: 'Queue is idle',
-      body: 'No tasks remain',
-    })
-
-    const [pushed] = await stream.take(1)
-    expect(pushed?.event.seq).toBe(live.seq)
-    expect(pushed?.event.type).toBe('notify.idle')
-    await stream.close()
-  })
-
-  test('pushes desktop failure alerts without replaying old ones', async () => {
-    store.append(null, {
-      type: 'notify.failed',
-      channel: 'libnotify',
-      title: 'Task needs input',
-      detail: 'notify-send unavailable',
-    })
-    const stream = sse(await app.request('/api/repos/repo1/stream'))
-    const live = store.append(null, {
-      type: 'notify.failed',
-      channel: 'libnotify',
-      title: 'Another task needs input',
-      detail: 'notify-send unavailable',
-    })
-
-    const [pushed] = await stream.take(1)
-    expect(pushed?.event.seq).toBe(live.seq)
-    expect(pushed?.event.type).toBe('notify.failed')
-    await stream.close()
-  })
+  test.each([
+    [
+      { type: 'notify.idle', title: 'Queue is idle', body: 'No tasks remain' },
+      { type: 'notify.idle', title: 'Queue is idle', body: 'No tasks remain' },
+    ],
+    [
+      {
+        type: 'notify.failed',
+        channel: 'libnotify',
+        title: 'Task needs input',
+        detail: 'notify-send unavailable',
+      },
+      {
+        type: 'notify.failed',
+        channel: 'libnotify',
+        title: 'Another',
+        detail: 'notify-send unavailable',
+      },
+    ],
+  ] as const)(
+    'pushes a live %s notification without replaying the old one',
+    async (before, live) => {
+      store.append(null, before)
+      const stream = sse(await app.request('/api/repos/repo1/stream'))
+      const pushedEvent = store.append(null, live)
+      const [pushed] = await stream.take(1)
+      expect(pushed?.event.seq).toBe(pushedEvent.seq)
+      expect(pushed?.event.type).toBe(live.type)
+    },
+  )
 
   test('resumes from Last-Event-ID with no gap and no duplicate', async () => {
     const first = claim('bd-1')
-    const missed = store.append('bd-1', {
-      type: 'task.state',
-      from: 'claimed',
-      to: 'worktree_ready',
-    })
+    const missed = state('bd-1', 'claimed', 'worktree_ready')
 
     const stream = sse(
       await app.request('/api/repos/repo1/stream', {
         headers: { 'Last-Event-ID': String(first.seq) },
       }),
     )
-    const live = store.append('bd-1', {
-      type: 'task.state',
-      from: 'worktree_ready',
-      to: 'implementing',
-    })
+    const live = state('bd-1', 'worktree_ready', 'implementing')
 
     const seqs = (await stream.take(2)).map((f) => f.event.seq)
     expect(seqs).toEqual([missed.seq, live.seq])
-
-    await stream.close()
   })
 
   test('the header wins over a stale sinceSeq baked into the url', async () => {
     const first = claim('bd-1')
-    const second = store.append('bd-1', {
-      type: 'task.state',
-      from: 'claimed',
-      to: 'worktree_ready',
-    })
+    const second = state('bd-1', 'claimed', 'worktree_ready')
 
     const stream = sse(
       await app.request('/api/repos/repo1/stream?sinceSeq=0', {
@@ -155,8 +143,6 @@ describe('GET /api/repos/repo1/stream', () => {
     )
     const [frame] = await stream.take(1)
     expect(frame?.event.seq).toBe(second.seq)
-
-    await stream.close()
   })
 
   test('scopes both the replay and the live feed to one task', async () => {
@@ -172,8 +158,6 @@ describe('GET /api/repos/repo1/stream', () => {
 
     const [pushed] = await stream.take(1)
     expect(pushed?.event.seq).toBe(live.seq)
-
-    await stream.close()
   })
 
   test('pages a backlog longer than one store read', async () => {
@@ -183,8 +167,6 @@ describe('GET /api/repos/repo1/stream', () => {
     const stream = sse(await app.request('/api/repos/repo1/stream'))
     const frames = await stream.take(601)
     expect(frames.map((f) => f.event.seq)).toEqual(Array.from({ length: 601 }, (_, i) => i + 1))
-
-    await stream.close()
   })
 
   /**
@@ -218,8 +200,6 @@ describe('GET /api/repos/repo1/stream', () => {
     const sentinel = noise(601)
     const [next] = await stream.take(1)
     expect(next?.event.seq).toBe(sentinel.seq)
-
-    await stream.close()
   })
 
   /** Another process sharing the database: its appends never reach this store's subscribers. */
@@ -239,8 +219,6 @@ describe('GET /api/repos/repo1/stream', () => {
 
     const seqs = (await stream.take(2)).map((f) => f.event.seq)
     expect(seqs).toEqual([claimed.seq, live.seq])
-
-    await stream.close()
   })
 
   test('a compact connect still delivers what another process appended as the replay ended', async () => {
@@ -264,15 +242,9 @@ describe('GET /api/repos/repo1/stream', () => {
     expect(claimed?.event.type).toBe('task.claimed')
     expect(marker?.event as unknown).toBe(late.seq)
 
-    const live = store.append('bd-1', {
-      type: 'task.state',
-      from: 'worktree_ready',
-      to: 'implementing',
-    })
+    const live = state('bd-1', 'worktree_ready', 'implementing')
     const seqs = (await stream.take(2)).map((f) => f.event.seq)
     expect(seqs).toEqual([late.seq, live.seq])
-
-    await stream.close()
   })
 
   test("delivers another process's events while the server itself is quiet", async () => {
@@ -287,8 +259,6 @@ describe('GET /api/repos/repo1/stream', () => {
     })
     const [pushed] = await stream.take(1)
     expect(pushed?.event.seq).toBe(state.seq)
-
-    await stream.close()
   })
 
   test('rejects a malformed sinceSeq', async () => {
@@ -316,8 +286,6 @@ describe('GET /api/repos/repo1/stream', () => {
     const live = line('live')
     const [pushed] = await stream.take(1)
     expect(pushed?.event.seq).toBe(live.seq)
-
-    await stream.close()
   })
 
   test('a compact replay leaves out check output, live events keep it', async () => {
@@ -342,7 +310,5 @@ describe('GET /api/repos/repo1/stream', () => {
     checks()
     const [liveChecks] = await stream.take(1)
     expect(liveChecks?.event).toMatchObject({ results: [{ output: 'boom' }] })
-
-    await stream.close()
   })
 })

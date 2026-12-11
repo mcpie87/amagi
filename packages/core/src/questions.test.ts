@@ -8,7 +8,7 @@ import {
 } from './questions.ts'
 import { openDatabase } from './store/db.ts'
 import { Store } from './store/store.ts'
-import { WORKFLOW_HUMAN_QUESTION_PREFIX, WORKFLOW_PLAN_QUESTION_PREFIX } from './workflow.ts'
+import { WORKFLOW_HUMAN_QUESTION_PREFIX, WORKFLOW_PLAN_QUESTION_PREFIX } from './workflow-schema.ts'
 
 let store: Store
 

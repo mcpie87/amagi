@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { loadGlobalConfig, type RunServiceApi, type Workspace } from '@amagi/core'
+import { loadGlobalConfig, type Workspace } from '@amagi/core'
 import { createConfigRoutes } from './config-routes.ts'
-import { type TestWorkspaces, testWorkspaces } from './test-util.ts'
+import { stubRunner, type TestWorkspaces, testWorkspaces } from './test-util.ts'
 
 let ws: TestWorkspaces
 let home: string
@@ -24,24 +24,7 @@ afterEach(() => {
   else process.env.XDG_CONFIG_HOME = savedXdg
 })
 
-const runner = (running: string[]): RunServiceApi => ({
-  status: async () => ({
-    name: 'repo1',
-    available: true,
-    capacity: 1,
-    busySeats: running.length,
-    totalSeats: 1,
-    running,
-    startedAt: {},
-    resources: {},
-    queued: [],
-    tasks: {},
-    autoQueue: false,
-  }),
-  start: async () => ({ ok: true, taskId: 'bd-1' }),
-  stop: async () => ({ ok: true, taskId: 'bd-1' }),
-  retryNow: async () => ({ ok: true, taskId: 'bd-1' }),
-})
+const runner = (running: string[]) => stubRunner({ status: { running, busySeats: running.length } })
 
 const app = (running: string[] = []) =>
   createConfigRoutes({ workspaces: ws.workspaces, runnerFor: () => runner(running) })

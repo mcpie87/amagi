@@ -1,6 +1,17 @@
 import {
+  accessSync,
+  constants as fsConstants,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
+import {
   addForgeCredential,
   errMsg,
+  expandTilde,
   ForgeKind,
   forgeTokenStates,
   type GitIdentity,
@@ -28,6 +39,35 @@ import {
   SettingsBody,
 } from './schemas.ts'
 
+export function validateGitIdentity(identity: GitIdentity | null): GitIdentity | null {
+  if (identity === null) return null
+  if (identity.mode === 'path') {
+    const file = resolve(expandTilde(identity.value))
+    try {
+      accessSync(file, fsConstants.R_OK)
+      if (!statSync(file).isFile()) throw new Error('not a file')
+    } catch {
+      throw new Error(`gitconfig file is not readable: ${file}`)
+    }
+    return { mode: 'path', value: file }
+  }
+  const dir = mkdtempSync(`${tmpdir()}/amagi-gitconfig-`)
+  const file = `${dir}/identity.gitconfig`
+  try {
+    writeFileSync(file, identity.value)
+    const result = Bun.spawnSync(['git', 'config', '--file', file, '--list'], {
+      cwd: dir,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    if (result.exitCode !== 0)
+      throw new Error(result.stderr.toString().trim() || 'invalid gitconfig')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return identity
+}
+
 function gitRemotes(root: string): string[] {
   try {
     const result = Bun.spawnSync(['git', 'remote'], { cwd: root, stdout: 'pipe', stderr: 'pipe' })
@@ -42,25 +82,30 @@ export type FleetRouteDeps = {
   validateGitIdentity: (identity: GitIdentity | null) => GitIdentity | null
 }
 
+function settingsBody(ws: ReturnType<typeof resolveSetup>, remotes: string[]) {
+  return {
+    autoQueue: false,
+    epicCloseEnabled: ws.config.watchers.epicClose.enabled,
+    epicCloseAvailable: ws.config.tracker.kind === 'beads',
+    ntfyTopic: ws.config.notify.ntfyTopic,
+    ntfyServer: ws.config.notify.ntfyServer,
+    desktopFailureAlerts: ws.config.notify.desktopFailureAlerts,
+    reviewMaxRounds: ws.config.review.maxRounds,
+    forgeKind: ws.config.forge.kind,
+    forgeRemote: ws.config.forge.remote,
+    forgeRemotePinned: hasPinnedForgeRemote(ws.root),
+    remotes,
+    forgeCredentials: forgeTokenStates(ws.root),
+  }
+}
+
 export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRouteDeps) {
   return new Hono()
     .get('/api/repos/:repo/settings', valid('param', RepoParam), (c) => {
-      const { repo } = c.req.valid('param')
-      const ws = resolveSetup(workspaces, repo)
+      const ws = resolveSetup(workspaces, c.req.valid('param').repo)
       return c.json({
-        autoQueue: false,
-        epicCloseEnabled: ws.config.watchers.epicClose.enabled,
-        epicCloseAvailable: ws.config.tracker.kind === 'beads',
-        ntfyTopic: ws.config.notify.ntfyTopic,
-        ntfyServer: ws.config.notify.ntfyServer,
-        desktopFailureAlerts: ws.config.notify.desktopFailureAlerts,
-        reviewMaxRounds: ws.config.review.maxRounds,
+        ...settingsBody(ws, gitRemotes(ws.root)),
         staleMaxParallel: hasStaleMaxParallel(ws.root),
-        forgeKind: ws.config.forge.kind,
-        forgeRemote: ws.config.forge.remote,
-        forgeRemotePinned: hasPinnedForgeRemote(ws.root),
-        remotes: gitRemotes(ws.root),
-        forgeCredentials: forgeTokenStates(ws.root),
       })
     })
 
@@ -137,20 +182,7 @@ export function createFleetRoutes({ workspaces, validateGitIdentity }: FleetRout
           ws.config.forge.kind = kind
           ws.config.forge.remote = remote
         }
-        return c.json({
-          autoQueue: false,
-          epicCloseEnabled: ws.config.watchers.epicClose.enabled,
-          epicCloseAvailable: ws.config.tracker.kind === 'beads',
-          ntfyTopic: ws.config.notify.ntfyTopic,
-          ntfyServer: ws.config.notify.ntfyServer,
-          desktopFailureAlerts: ws.config.notify.desktopFailureAlerts,
-          reviewMaxRounds: ws.config.review.maxRounds,
-          forgeKind: ws.config.forge.kind,
-          forgeRemote: ws.config.forge.remote,
-          forgeRemotePinned: hasPinnedForgeRemote(ws.root),
-          remotes,
-          forgeCredentials: forgeTokenStates(ws.root),
-        })
+        return c.json(settingsBody(ws, remotes))
       },
     )
 

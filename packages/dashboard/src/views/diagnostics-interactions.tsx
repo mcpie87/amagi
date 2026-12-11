@@ -7,17 +7,16 @@ import { useState } from 'react'
 import { fmtAgo } from '../format.ts'
 import { EmptyState, Time } from '../ui.tsx'
 import {
+  DataTable,
+  type DiagColumn,
   Field,
   fmtMs,
   inputClass,
   Modal,
+  msColumn,
   msTone,
-  SortHeader,
-  type SortState,
-  type SortValue,
+  numColumn,
   Stat,
-  sortedRows,
-  toggleSort,
   usePolled,
 } from './diagnostics-ui.tsx'
 
@@ -40,56 +39,6 @@ function ActionLabel({ action, context }: { action: string; context: string | nu
   )
 }
 
-function sampleSortValue(sample: InteractionSample, column: string): SortValue {
-  switch (column) {
-    case 'at':
-      return sample.at
-    case 'action':
-      return `${sample.action} ${sample.context ?? ''}`
-    case 'page':
-      return sample.path
-    case 'paint':
-      return sample.paintMs ?? -1
-    case 'duration':
-      return sample.ms
-    case 'outcome':
-      return sample.outcome
-    case 'requests':
-      return sample.requests.length
-    default:
-      return ''
-  }
-}
-
-function actionSortValue(action: ActionTiming, column: string): SortValue {
-  switch (column) {
-    case 'action':
-      return `${action.action} ${action.context ?? ''}`
-    case 'page':
-      return action.route
-    case 'count':
-      return action.count
-    case 'unsettled':
-      return action.unsettled
-    case 'paint50':
-      return action.p50PaintMs
-    case 'paint95':
-      return action.p95PaintMs
-    case 'p50':
-      return action.p50Ms
-    case 'p95':
-      return action.p95Ms
-    case 'max':
-      return action.maxMs
-    case 'total':
-      return action.totalMs
-    default:
-      return ''
-  }
-}
-
-const right = 'px-4 py-2 text-right font-medium'
-
 function SampleTable({
   title,
   samples,
@@ -99,69 +48,65 @@ function SampleTable({
   samples: InteractionSample[]
   onSelect: (sample: InteractionSample) => void
 }) {
-  const [sort, setSort] = useState<SortState | null>(null)
-  const rows = sortedRows(samples, sort, sampleSortValue)
-  const onSort = (column: string) => setSort((current) => toggleSort(current, column))
+  const columns: DiagColumn<InteractionSample>[] = [
+    {
+      id: 'at',
+      label: 'At',
+      value: (s) => s.at,
+      cell: (s) => <Time ts={s.at} />,
+      tdClass: 'whitespace-nowrap px-4 py-2 text-xs text-fg-muted',
+    },
+    {
+      id: 'action',
+      label: 'Action',
+      value: (s) => `${s.action} ${s.context ?? ''}`,
+      cell: (s) => (
+        <button type="button" onClick={() => onSelect(s)} className="text-left">
+          <ActionLabel action={s.action} context={s.context} />
+        </button>
+      ),
+      tdClass: 'break-all px-4 py-2 font-mono text-xs',
+    },
+    {
+      id: 'page',
+      label: 'Page',
+      value: (s) => s.path,
+      cell: (s) => s.path,
+      tdClass: 'break-all px-4 py-2 font-mono text-xs text-fg-muted',
+    },
+    {
+      id: 'paint',
+      label: 'Paint',
+      right: true,
+      value: (s) => s.paintMs ?? -1,
+      cell: (s) => fmtPaint(s.paintMs),
+      tdClass: (s) => `px-4 py-2 text-right tabular-nums ${paintTone(s.paintMs)}`,
+    },
+    {
+      id: 'duration',
+      label: 'Duration',
+      right: true,
+      value: (s) => s.ms,
+      cell: (s) => fmtMs(s.ms),
+      tdClass: (s) => `px-4 py-2 text-right tabular-nums ${settledTone(s.ms)}`,
+    },
+    {
+      id: 'outcome',
+      label: 'Outcome',
+      value: (s) => s.outcome,
+      cell: (s) => s.outcome,
+      tdClass: (s) => `px-4 py-2 text-xs ${OUTCOME_TONE[s.outcome]}`,
+    },
+    numColumn('requests', 'Requests', (s) => s.requests.length),
+  ]
   return (
-    <section className="mt-6">
-      <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-fg-muted">{title}</h2>
-      <div className="overflow-x-auto rounded-lg border border-line bg-surface">
-        <table className="w-full text-sm">
-          <thead className="border-b border-line text-left text-xs text-fg-faint">
-            <tr>
-              <SortHeader column="at" label="At" sort={sort} onSort={onSort} />
-              <SortHeader column="action" label="Action" sort={sort} onSort={onSort} />
-              <SortHeader column="page" label="Page" sort={sort} onSort={onSort} />
-              <SortHeader
-                column="paint"
-                label="Paint"
-                sort={sort}
-                onSort={onSort}
-                className={right}
-              />
-              <SortHeader
-                column="duration"
-                label="Duration"
-                sort={sort}
-                onSort={onSort}
-                className={right}
-              />
-              <SortHeader column="outcome" label="Outcome" sort={sort} onSort={onSort} />
-              <SortHeader
-                column="requests"
-                label="Requests"
-                sort={sort}
-                onSort={onSort}
-                className={right}
-              />
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {rows.map((s) => (
-              <tr key={s.id} onClick={() => onSelect(s)} className="cursor-pointer hover:bg-raised">
-                <td className="whitespace-nowrap px-4 py-2 text-xs text-fg-muted">
-                  <Time ts={s.at} />
-                </td>
-                <td className="break-all px-4 py-2 font-mono text-xs">
-                  <button type="button" onClick={() => onSelect(s)} className="text-left">
-                    <ActionLabel action={s.action} context={s.context} />
-                  </button>
-                </td>
-                <td className="break-all px-4 py-2 font-mono text-xs text-fg-muted">{s.path}</td>
-                <td className={`px-4 py-2 text-right tabular-nums ${paintTone(s.paintMs)}`}>
-                  {fmtPaint(s.paintMs)}
-                </td>
-                <td className={`px-4 py-2 text-right tabular-nums ${settledTone(s.ms)}`}>
-                  {fmtMs(s.ms)}
-                </td>
-                <td className={`px-4 py-2 text-xs ${OUTCOME_TONE[s.outcome]}`}>{s.outcome}</td>
-                <td className="px-4 py-2 text-right tabular-nums">{s.requests.length}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <DataTable
+      title={title}
+      rows={samples}
+      columns={columns}
+      rowKey={(s) => s.id}
+      onRow={onSelect}
+    />
   )
 }
 
@@ -181,14 +126,8 @@ function InteractionDetailDialog({
   return (
     <Modal title={sample.action} wide onClose={onClose}>
       <dl className="mt-4 grid grid-cols-4 gap-x-6 gap-y-3 text-sm">
-        <Field label="Paint">
-          <span className={`tabular-nums ${paintTone(sample.paintMs)}`}>
-            {fmtPaint(sample.paintMs)}
-          </span>
-        </Field>
-        <Field label="Duration">
-          <span className={`tabular-nums ${settledTone(sample.ms)}`}>{fmtMs(sample.ms)}</span>
-        </Field>
+        <Field label="Paint" value={fmtPaint(sample.paintMs)} tone={paintTone(sample.paintMs)} />
+        <Field label="Duration" value={fmtMs(sample.ms)} tone={settledTone(sample.ms)} />
         <Field label="Outcome">
           <span className={OUTCOME_TONE[sample.outcome]}>{sample.outcome}</span>
         </Field>
@@ -279,37 +218,66 @@ function filterQuery(filters: Filters): string {
 export function InteractionsPanel({ paused }: { paused: boolean }) {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS)
   const [selected, setSelected] = useState<InteractionSample | null>(null)
-  const [sort, setSort] = useState<SortState | null>(null)
   const query = filterQuery(filters)
   const snapshot = usePolled<InteractionSnapshot>(
     paused,
     `/api/diagnostics/interactions${query === '' ? '' : `?${query}`}`,
   )
-  const actions =
-    snapshot === null || snapshot === 'error'
-      ? []
-      : sortedRows(snapshot.actions, sort, actionSortValue)
-  const onSort = (column: string) => setSort((current) => toggleSort(current, column))
+  const actionColumns: DiagColumn<ActionTiming>[] = [
+    {
+      id: 'action',
+      label: 'Action',
+      value: (a) => `${a.action} ${a.context ?? ''}`,
+      cell: (a) => <ActionLabel action={a.action} context={a.context} />,
+      tdClass: 'break-all px-4 py-2 font-mono text-xs',
+    },
+    {
+      id: 'page',
+      label: 'Page',
+      value: (a) => a.route,
+      cell: (a) => a.route,
+      tdClass: 'break-all px-4 py-2 font-mono text-xs text-fg-muted',
+    },
+    numColumn('count', 'Count', (a) => a.count),
+    numColumn(
+      'unsettled',
+      'Unsettled',
+      (a) => a.unsettled,
+      (a) => (a.unsettled > 0 ? '' : 'text-fg-faint'),
+    ),
+    msColumn('paint50', 'Paint p50', (a) => a.p50PaintMs, paintTone),
+    msColumn('paint95', 'Paint p95', (a) => a.p95PaintMs, paintTone),
+    msColumn('p50', 'p50', (a) => a.p50Ms, settledTone),
+    msColumn('p95', 'p95', (a) => a.p95Ms, settledTone),
+    msColumn('max', 'Max', (a) => a.maxMs, settledTone),
+    msColumn(
+      'total',
+      'Total',
+      (a) => a.totalMs,
+      () => '',
+    ),
+  ]
   const setFilter = (key: keyof Filters) => (e: { target: { value: string } }) =>
     setFilters((f) => ({ ...f, [key]: e.target.value }))
 
   return (
     <>
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <input
-          type="search"
-          value={filters.action}
-          onChange={setFilter('action')}
-          placeholder="Search actions…"
-          className={`w-60 ${inputClass}`}
-        />
-        <input
-          type="search"
-          value={filters.page}
-          onChange={setFilter('page')}
-          placeholder="Search pages…"
-          className={`w-48 ${inputClass}`}
-        />
+        {(
+          [
+            ['action', 'Search actions…', 'w-60'],
+            ['page', 'Search pages…', 'w-48'],
+          ] as const
+        ).map(([key, placeholder, width]) => (
+          <input
+            key={key}
+            type="search"
+            value={filters[key]}
+            onChange={setFilter(key)}
+            placeholder={placeholder}
+            className={`${width} ${inputClass}`}
+          />
+        ))}
         <select
           value={filters.kind}
           onChange={setFilter('kind')}
@@ -352,26 +320,16 @@ export function InteractionsPanel({ paused }: { paused: boolean }) {
       ) : (
         <>
           <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-5">
-            <Stat
-              label="Paint p50"
-              value={fmtMs(snapshot.p50PaintMs)}
-              tone={paintTone(snapshot.p50PaintMs)}
-            />
-            <Stat
-              label="Paint p95"
-              value={fmtMs(snapshot.p95PaintMs)}
-              tone={paintTone(snapshot.p95PaintMs)}
-            />
-            <Stat
-              label="Settled p50"
-              value={fmtMs(snapshot.p50Ms)}
-              tone={settledTone(snapshot.p50Ms)}
-            />
-            <Stat
-              label="Settled p95"
-              value={fmtMs(snapshot.p95Ms)}
-              tone={settledTone(snapshot.p95Ms)}
-            />
+            {(
+              [
+                ['Paint p50', fmtMs(snapshot.p50PaintMs), paintTone(snapshot.p50PaintMs)],
+                ['Paint p95', fmtMs(snapshot.p95PaintMs), paintTone(snapshot.p95PaintMs)],
+                ['Settled p50', fmtMs(snapshot.p50Ms), settledTone(snapshot.p50Ms)],
+                ['Settled p95', fmtMs(snapshot.p95Ms), settledTone(snapshot.p95Ms)],
+              ] as const
+            ).map(([label, value, tone]) => (
+              <Stat key={label} label={label} value={value} tone={tone} />
+            ))}
             <Stat
               label={`Interactions held, ${Math.round(snapshot.retentionMs / 86_400_000)}d`}
               value={String(snapshot.total)}
@@ -397,121 +355,12 @@ export function InteractionsPanel({ paused }: { paused: boolean }) {
                   interactions.
                 </p>
               )}
-              <section className="mt-6">
-                <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-fg-muted">
-                  By action
-                </h2>
-                <div className="overflow-x-auto rounded-lg border border-line bg-surface">
-                  <table className="w-full text-sm">
-                    <thead className="border-b border-line text-left text-xs text-fg-faint">
-                      <tr>
-                        <SortHeader column="action" label="Action" sort={sort} onSort={onSort} />
-                        <SortHeader column="page" label="Page" sort={sort} onSort={onSort} />
-                        <SortHeader
-                          column="count"
-                          label="Count"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="unsettled"
-                          label="Unsettled"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="paint50"
-                          label="Paint p50"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="paint95"
-                          label="Paint p95"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="p50"
-                          label="p50"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="p95"
-                          label="p95"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="max"
-                          label="Max"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                        <SortHeader
-                          column="total"
-                          label="Total"
-                          sort={sort}
-                          onSort={onSort}
-                          className={right}
-                        />
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line">
-                      {actions.map((a) => (
-                        <tr key={JSON.stringify([a.kind, a.action, a.context, a.route])}>
-                          <td className="break-all px-4 py-2 font-mono text-xs">
-                            <ActionLabel action={a.action} context={a.context} />
-                          </td>
-                          <td className="break-all px-4 py-2 font-mono text-xs text-fg-muted">
-                            {a.route}
-                          </td>
-                          <td className="px-4 py-2 text-right tabular-nums">{a.count}</td>
-                          <td
-                            className={`px-4 py-2 text-right tabular-nums ${a.unsettled > 0 ? '' : 'text-fg-faint'}`}
-                          >
-                            {a.unsettled}
-                          </td>
-                          <td
-                            className={`px-4 py-2 text-right tabular-nums ${paintTone(a.p50PaintMs)}`}
-                          >
-                            {fmtMs(a.p50PaintMs)}
-                          </td>
-                          <td
-                            className={`px-4 py-2 text-right tabular-nums ${paintTone(a.p95PaintMs)}`}
-                          >
-                            {fmtMs(a.p95PaintMs)}
-                          </td>
-                          <td
-                            className={`px-4 py-2 text-right tabular-nums ${settledTone(a.p50Ms)}`}
-                          >
-                            {fmtMs(a.p50Ms)}
-                          </td>
-                          <td
-                            className={`px-4 py-2 text-right tabular-nums ${settledTone(a.p95Ms)}`}
-                          >
-                            {fmtMs(a.p95Ms)}
-                          </td>
-                          <td
-                            className={`px-4 py-2 text-right tabular-nums ${settledTone(a.maxMs)}`}
-                          >
-                            {fmtMs(a.maxMs)}
-                          </td>
-                          <td className="px-4 py-2 text-right tabular-nums">{fmtMs(a.totalMs)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+              <DataTable
+                title="By action"
+                rows={snapshot.actions}
+                columns={actionColumns}
+                rowKey={(a) => JSON.stringify([a.kind, a.action, a.context, a.route])}
+              />
               <SampleTable
                 title="Slowest interactions"
                 samples={snapshot.slowest}

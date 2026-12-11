@@ -1,7 +1,7 @@
 import { AsyncQueue } from '../../async-queue.ts'
 import { errMsg } from '../../errors.ts'
 import type { AgentEvent } from '../../events.ts'
-import { readText } from '../../exec.ts'
+import { CommandError, exec, readText } from '../../exec.ts'
 import { jsonLines } from '../../jsonl.ts'
 import { killTree } from '../../process.ts'
 import { findRegistryEntryByPath, repoKey } from '../../registry.ts'
@@ -26,6 +26,49 @@ export function setHarnessProcessCap(cap: number | null): void {
  * through, arrays of content blocks join their `text` fields, anything else
  * falls back to JSON. Shared by every translator.
  */
+export const binOf = (bin: string | string[] | undefined, fallback: string): string[] =>
+  [bin ?? fallback].flat()
+
+export const resultEvent = (ok: boolean, summary: string | null): AgentEvent => ({
+  kind: 'result',
+  ok,
+  ...(summary === null ? {} : { summary }),
+})
+
+export const usageEvent = (usage: AgentUsage, omitZeroCached = true): AgentEvent => ({
+  kind: 'usage',
+  inputTokens: usage.inputTokens,
+  outputTokens: usage.outputTokens,
+  ...(usage.cachedTokens === 0 && omitZeroCached ? {} : { cachedTokens: usage.cachedTokens }),
+  ...(usage.costUsd === null ? {} : { costUsd: usage.costUsd }),
+})
+
+export async function execList(
+  bin: string[],
+  args: string[],
+  parse: (stdout: string) => string[],
+  env?: Record<string, string>,
+): Promise<string[]> {
+  const cmd = [...bin, ...args]
+  const result = await exec(cmd, env === undefined ? undefined : { env })
+  if (result.exitCode !== 0) throw new CommandError(cmd, result)
+  return parse(result.stdout)
+}
+
+/** The credential seat for a spawn: an explicit null opts out, else the per-run, per-harness, then kind default. */
+export function seatFor(
+  opts: AgentStartOptions,
+  fallback: string | undefined,
+  kind: string,
+): string | null {
+  return opts.seat === null ? null : (opts.seat ?? fallback ?? kind)
+}
+
+/** The message fed over stdin: the system prompt rides in it where the harness has no separate flag. */
+export function stdinPrompt(opts: AgentStartOptions): string {
+  return opts.systemPrompt ? `${opts.systemPrompt}\n\n${opts.prompt}` : opts.prompt
+}
+
 export function renderToolResult(content: unknown): string {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
@@ -152,6 +195,25 @@ export function spawnAgent(
       return child?.sessionId ?? null
     },
   }
+}
+
+/** spawnAgent with the seat/model/effort defaults every harness repeats. */
+export function spawnHarness(
+  argv: string[],
+  opts: AgentStartOptions,
+  fallbackSeat: string | undefined,
+  kind: string,
+  translator: Translator,
+  options: SpawnAgentOptions = {},
+): AgentProcess {
+  const seat = seatFor(opts, fallbackSeat, kind)
+  return spawnAgent(argv, { ...opts, seat }, translator, {
+    model: () => opts.model ?? null,
+    effort: opts.effort ?? null,
+    stdin: opts.prompt,
+    ...options,
+    seat,
+  })
 }
 
 function cancelledOutcome(): AgentOutcome {

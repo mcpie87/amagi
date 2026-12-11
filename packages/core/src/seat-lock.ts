@@ -51,7 +51,7 @@ export type SeatLockOptions = {
   signal?: AbortSignal
 }
 
-export class SeatAcquireAbortedError extends Error {
+class SeatAcquireAbortedError extends Error {
   constructor(seat: string) {
     super(`aborted while waiting for seat ${seat}`)
     this.name = 'SeatAcquireAbortedError'
@@ -66,7 +66,7 @@ export type SeatLease = {
   release(): void
 }
 
-export class SeatWaitTimeoutError extends Error {
+class SeatWaitTimeoutError extends Error {
   constructor(seat: string, maxWaitMs: number) {
     super(`timed out waiting ${maxWaitMs}ms for seat ${seat}`)
     this.name = 'SeatWaitTimeoutError'

@@ -12,7 +12,6 @@ import {
   type NodeLease,
   NodeRegistry,
 } from './node-registry.ts'
-import { workspaceCommand } from './node-workspace-wire.ts'
 
 const ready = {
   version: NODE_PROTOCOL_VERSION,
@@ -31,24 +30,21 @@ const pin = {
   profiles: [],
 }
 const spec = { task: { id: pin.taskId }, workflow: {}, config: {}, events: [] }
+const unexpected =
+  (name: string): (() => never) =>
+  () => {
+    throw new Error(`unexpected ${name}`)
+  }
 const host = (): NodeAttemptHost => ({
   spec: () => spec,
   events() {},
-  async publish() {
-    throw new Error('unexpected publish')
-  },
+  publish: unexpected('publish'),
   parked() {},
   ended() {},
   heartbeat: () => [],
-  async tracker() {
-    throw new Error('unexpected tracker call')
-  },
-  async upload() {
-    throw new Error('unexpected upload')
-  },
-  snapshot() {
-    throw new Error('unexpected snapshot')
-  },
+  tracker: unexpected('tracker call'),
+  upload: unexpected('upload'),
+  snapshot: unexpected('snapshot'),
 })
 let registry: NodeRegistry
 let now: number
@@ -115,6 +111,15 @@ function claim(task: Parameters<NodeRegistry['enqueue']>[0] = pin, node = 'node-
   return result.lease
 }
 
+function withDb<T>(path: string, use: (db: Database) => T): T {
+  const db = new Database(path, { readonly: true })
+  try {
+    return use(db)
+  } finally {
+    db.close()
+  }
+}
+
 function fileRegistry(): string {
   dir = mkdtempSync(join(tmpdir(), 'amagi-nodes-'))
   const path = join(dir, 'nodes.db')
@@ -150,18 +155,15 @@ test('enrollment rolls back on provisioning failure and stores verifier and toke
   expect(registry.authenticate('node-missing', token)).toBe(false)
   expect(registry.readCapabilities('node-one')?.token).toBe(token)
   expect(statSync(path).mode & 0o777).toBe(0o600)
-  const db = new Database(path, { readonly: true })
-  try {
-    const row = db
+  const row = withDb(path, (db) =>
+    db
       .query<{ verifier: Uint8Array; token: string | null }, []>(
         "select verifier, token from nodes where id = 'node-one'",
       )
-      .get()
-    expect(Buffer.from(row?.verifier ?? [])).toEqual(createHash('sha256').update(token).digest())
-    expect(row?.token).toBe(token)
-  } finally {
-    db.close()
-  }
+      .get(),
+  )
+  expect(Buffer.from(row?.verifier ?? [])).toEqual(createHash('sha256').update(token).digest())
+  expect(row?.token).toBe(token)
   expect(registry.revoke('node-one')).toBe(true)
   expect(registry.readCapabilities('node-one')?.token).toBeNull()
 })
@@ -487,14 +489,11 @@ test('restart preserves authentication, issued and cancelled leases, and the eve
   registry = open(path)
   reject(409, () => enqueue(pin, host))
   reject(409, () => enqueue({ ...pin, taskId: 'bd-2', seat: 'other' }, host))
-  const db = new Database(path, { readonly: true })
-  try {
-    expect(
+  expect(
+    withDb(path, (db) =>
       db.query('select state, event_cursor from node_leases where id = ?').get(one.leaseId),
-    ).toEqual({ state: 'succeeded', event_cursor: 1 })
-  } finally {
-    db.close()
-  }
+    ),
+  ).toEqual({ state: 'succeeded', event_cursor: 1 })
 })
 
 test('a node claims only work matching its repo setup, base and worker kind', () => {
@@ -535,13 +534,6 @@ test('fences issued work at server startup', () => {
   const issued = claim()
   const other = claim({ ...pin, taskId: 'bd-2', seat: 'second' })
   const { leaseId } = issued
-  expect(workspaceCommand.safeParse({ kind: 'exec', command: 'ls' }).success).toBe(false)
-  expect(
-    workspaceCommand.safeParse({
-      kind: 'attach',
-      entries: [{ path: '../escape', content: 'eA==' }],
-    }).success,
-  ).toBe(false)
   registry.close()
   registry = open(path)
   registry.fenceOrphanedLeases()

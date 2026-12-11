@@ -1,10 +1,16 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AgentEvent } from '../../events.ts'
-import { CommandError, exec } from '../../exec.ts'
 import { parseClaudeModelHint } from '../../models.ts'
 import type { AgentProcess, AgentStartOptions, AgentUsage, Harness } from '../types.ts'
-import { renderToolResult, spawnAgent } from './spawn.ts'
+import {
+  binOf,
+  execList,
+  renderToolResult,
+  resultEvent,
+  spawnHarness,
+  usageEvent,
+} from './spawn.ts'
 
 /**
  * Enough to implement a task and call `amagi ask`, without handing over the
@@ -141,19 +147,9 @@ export class ClaudeTranslator {
         cachedTokens: msg.usage.cache_read_input_tokens ?? 0,
         costUsd: msg.total_cost_usd ?? null,
       }
-      events.push({
-        kind: 'usage',
-        inputTokens: this.usage.inputTokens,
-        outputTokens: this.usage.outputTokens,
-        ...(this.usage.cachedTokens === 0 ? {} : { cachedTokens: this.usage.cachedTokens }),
-        ...(this.usage.costUsd === null ? {} : { costUsd: this.usage.costUsd }),
-      })
+      events.push(usageEvent(this.usage))
     }
-    events.push({
-      kind: 'result',
-      ok: this.ok,
-      ...(this.summary === null ? {} : { summary: this.summary }),
-    })
+    events.push(resultEvent(this.ok, this.summary))
     return events
   }
 }
@@ -172,7 +168,7 @@ export class ClaudeHarness implements Harness {
   private readonly defaultEffort: string | null
 
   constructor(opts: ClaudeHarnessOptions = {}) {
-    this.bin = [opts.bin ?? 'claude'].flat()
+    this.bin = binOf(opts.bin, 'claude')
     this.seat = opts.seat
     // claude does not report effort over the stream, so the harness reads the
     // same settings file claude reads to know what effort is in effect.
@@ -197,10 +193,7 @@ export class ClaudeHarness implements Harness {
     // claude has no `model list` subcommand; `-p "/model"` runs the slash
     // command non-interactively (a free local_command, no API call) and its
     // reply names the available models.
-    const cmd = [...this.bin, '-p', '/model']
-    const result = await exec(cmd)
-    if (result.exitCode !== 0) throw new CommandError(cmd, result)
-    return parseClaudeModelHint(result.stdout)
+    return execList(this.bin, ['-p', '/model'], parseClaudeModelHint)
   }
 
   async listEfforts(): Promise<string[]> {
@@ -247,16 +240,12 @@ export class ClaudeHarness implements Harness {
   }
 
   private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
-    const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
-    opts = { ...opts, seat }
     const translator = new ClaudeTranslator()
-    return spawnAgent(argv, opts, translator, {
-      seat,
+    return spawnHarness(argv, opts, this.seat, this.kind, translator, {
       // claude reads its effort from the CLAUDE_EFFORT env var, not a flag.
       env: opts.effort ? { CLAUDE_EFFORT: opts.effort } : {},
       model: () => translator.model,
       effort: opts.effort ?? this.defaultEffort,
-      stdin: opts.prompt,
     })
   }
 }

@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { BeadsTracker, type Exec } from '@amagi/core'
-import { startEpicClosePoller } from './epic-close-poller.ts'
+import { startEpicClosePoller } from './poller.ts'
 
 const pollers: ReturnType<typeof startEpicClosePoller>[] = []
 

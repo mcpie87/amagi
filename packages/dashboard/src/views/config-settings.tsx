@@ -3,175 +3,22 @@ import {
   type EditableSetting,
   type EditableSettingPath,
 } from '@amagi/core/settings'
-import { useEffect, useState } from 'react'
-import { apiBase } from '../api.ts'
-import { card, field, input, ListEditor, secondary } from './settings-ui.tsx'
+import { useState } from 'react'
+import { FIELDS, type Field, type Group } from './settings-fields.tsx'
+import {
+  ContextOverrides,
+  type Harness,
+  HarnessDefinitions,
+  HarnessFields,
+} from './settings-harness.tsx'
+import { card, field, input, ListEditor, secondary, sendJson, useJson } from './settings-ui.tsx'
 
 type Values = Record<EditableSettingPath, unknown>
 type ConfigView = {
   values: Values
   server: { host: string; port: number }
   personas: string[]
-  running: boolean
   origins: Record<string, 'repo' | 'global' | 'default'>
-}
-
-type Harness = {
-  kind: string
-  seat?: string
-  bin?: string | string[]
-  model?: string
-  effort?: string
-  permissions?: string
-  allowedTools?: string[]
-  extraArgs?: string[]
-}
-
-type Group =
-  | 'Repository'
-  | 'Tracker'
-  | 'Review'
-  | 'Run limits'
-  | 'Watcher intervals'
-  | 'Questions and retries'
-  | 'Context budget'
-  | 'Notifications'
-  | 'Maintenance and difficulty (all repositories)'
-  | 'Harnesses (all repositories)'
-
-type Field = { group: Group; label: string; help?: string } & (
-  | { kind: 'bool' | 'int' | 'number' | 'text' | 'optionalText' | 'list' | 'ports' | 'persona' }
-  | { kind: 'select'; options: readonly string[] }
-  | { kind: 'harness'; optional?: true }
-  | { kind: 'harnesses' | 'contextOverrides' }
-)
-
-const HARNESS_KINDS = ['claude', 'codex', 'opencode', 'omp', 'agy'] as const
-
-const FIELDS: Record<EditableSettingPath, Field> = {
-  'repo.baseBranch': { group: 'Repository', label: 'Base branch', kind: 'text' },
-  'repo.worktreeRoot': { group: 'Repository', label: 'Worktree root', kind: 'text' },
-  'repo.setupCmd': {
-    group: 'Repository',
-    label: 'Setup command',
-    help: 'Runs in every fresh worktree before the agent starts.',
-    kind: 'optionalText',
-  },
-  'services.start': {
-    group: 'Repository',
-    label: 'Services start command',
-    help: 'Runs on the host from the repository checkout before setup, with COMPOSE_PROJECT_NAME per worktree and AMAGI_PORT_<port> host ports to publish on.',
-    kind: 'optionalText',
-  },
-  'services.stop': {
-    group: 'Repository',
-    label: 'Services stop command',
-    help: 'Runs with the same COMPOSE_PROJECT_NAME when the worktree is removed.',
-    kind: 'optionalText',
-  },
-  'services.ports': {
-    group: 'Repository',
-    label: 'Service ports',
-    help: 'Ports setup and workflow Terminal steps reach on 127.0.0.1; each forwards to its AMAGI_PORT_<port> host port.',
-    kind: 'ports',
-  },
-  'repo.persona': {
-    group: 'Repository',
-    label: 'Git persona',
-    help: 'Identity fragment under ~/.config/git/personas applied to worktrees.',
-    kind: 'persona',
-  },
-  'tracker.kind': {
-    group: 'Tracker',
-    label: 'Tracker',
-    kind: 'select',
-    options: ['beads', 'github', 'forgejo'],
-  },
-  'loop.maxRunMinutes': {
-    group: 'Run limits',
-    label: 'Max run minutes (0 = unbounded)',
-    kind: 'int',
-  },
-  'loop.maxCostUsd': {
-    group: 'Run limits',
-    label: 'Max cost per task, USD (0 = unbounded)',
-    kind: 'number',
-  },
-  'review.threshold': {
-    group: 'Review',
-    label: 'Blocking severity',
-    kind: 'select',
-    options: ['blocker', 'major', 'minor', 'nit'],
-  },
-  'review.finalPass': { group: 'Review', label: 'Final clean pass', kind: 'bool' },
-  'review.maxTokens': { group: 'Review', label: 'Review token budget', kind: 'int' },
-  'review.lenses': { group: 'Review', label: 'Review lenses', kind: 'list' },
-  'loop.epicCloseIntervalSec': {
-    group: 'Watcher intervals',
-    label: 'Epic close, seconds',
-    kind: 'int',
-  },
-  'loop.beadsGcIntervalSec': {
-    group: 'Watcher intervals',
-    label: 'Beads garbage collection, seconds',
-    kind: 'int',
-  },
-  'loop.questionTimeoutSec': {
-    group: 'Questions and retries',
-    label: 'Question poll timeout, seconds',
-    kind: 'int',
-  },
-  'loop.questionParkTimeoutSec': {
-    group: 'Questions and retries',
-    label: 'Parked question timeout, seconds',
-    kind: 'int',
-  },
-  'loop.maxRetries': { group: 'Questions and retries', label: 'Transient retries', kind: 'int' },
-  'loop.retryBaseMs': { group: 'Questions and retries', label: 'Retry base, ms', kind: 'int' },
-  'loop.retryMaxMs': { group: 'Questions and retries', label: 'Retry cap, ms', kind: 'int' },
-  'loop.contextWarnTokens': { group: 'Context budget', label: 'Warn at tokens', kind: 'int' },
-  'loop.contextMaxTokens': { group: 'Context budget', label: 'Restart at tokens', kind: 'int' },
-  'loop.contextMaxRestarts': {
-    group: 'Context budget',
-    label: 'Fresh-context restarts',
-    kind: 'int',
-  },
-  'loop.contextOverrides': {
-    group: 'Context budget',
-    label: 'Per-harness overrides',
-    kind: 'contextOverrides',
-  },
-  'notify.desktop': { group: 'Notifications', label: 'Desktop notifications', kind: 'bool' },
-  'watchers.beadsGc.enabled': {
-    group: 'Maintenance and difficulty (all repositories)',
-    label: 'Beads garbage collection',
-    kind: 'bool',
-  },
-  'difficulty.enabled': {
-    group: 'Maintenance and difficulty (all repositories)',
-    label: 'Difficulty triage',
-    kind: 'bool',
-  },
-  'difficulty.levels': {
-    group: 'Maintenance and difficulty (all repositories)',
-    label: 'Difficulty levels',
-    kind: 'list',
-  },
-  'harness.implement': {
-    group: 'Harnesses (all repositories)',
-    label: 'Implement role',
-    kind: 'harness',
-  },
-  'harness.triage': {
-    group: 'Harnesses (all repositories)',
-    label: 'Triage role',
-    kind: 'harness',
-  },
-  'harness.definitions': {
-    group: 'Harnesses (all repositories)',
-    label: 'Named definitions (amagi run picker)',
-    kind: 'harnesses',
-  },
 }
 
 const GROUPS = [...new Set(Object.values(FIELDS).map((f) => f.group))]
@@ -191,33 +38,13 @@ export function ConfigSettings({
   groups?: readonly Group[]
   onChanged?: () => void
 }) {
-  const [view, setView] = useState<ConfigView | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  useEffect(() => {
-    let active = true
-    setView(null)
-    setError(null)
-    fetch(
-      scope === 'global'
-        ? `${apiBase}/api/config`
-        : `${apiBase}/api/repos/${encodeURIComponent(repo ?? '')}/config`,
-    )
-      .then(async (res) => {
-        if (!res.ok)
-          throw new Error((await res.json().catch(() => null))?.error ?? `HTTP ${res.status}`)
-        return res.json() as Promise<ConfigView>
-      })
-      .then((loaded) => {
-        if (active) setView(loaded)
-      })
-      .catch((err: unknown) => {
-        if (active)
-          setError(err instanceof Error ? err.message : 'could not reach the amagi server')
-      })
-    return () => {
-      active = false
-    }
-  }, [repo, scope])
+  const {
+    data: view,
+    setData: setView,
+    error,
+  } = useJson<ConfigView>(
+    scope === 'global' ? '/api/config' : `/api/repos/${encodeURIComponent(repo ?? '')}/config`,
+  )
 
   if (error !== null) {
     return (
@@ -298,26 +125,16 @@ function GroupCard({
     setBusy(true)
     setError(null)
     try {
-      const res = await fetch(
-        scope === 'global'
-          ? `${apiBase}/api/config`
-          : `${apiBase}/api/repos/${encodeURIComponent(repo ?? '')}/config`,
-        {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ values: draft }),
-        },
+      const body = await sendJson<ConfigView>(
+        'PATCH',
+        scope === 'global' ? '/api/config' : `/api/repos/${encodeURIComponent(repo ?? '')}/config`,
+        { values: draft },
       )
-      const body = (await res.json().catch(() => null)) as (ConfigView & { error?: string }) | null
-      if (!res.ok || body === null) {
-        setError(body?.error ?? `HTTP ${res.status}`)
-        return
-      }
       setDraft({})
       setSaved(true)
       onSaved(body)
-    } catch {
-      setError('could not reach the amagi server')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'could not reach the amagi server')
     } finally {
       setBusy(false)
     }
@@ -405,6 +222,11 @@ function FieldControl({
   onChange: (value: unknown) => void
 }) {
   const id = `config-${path.replaceAll('.', '-')}`
+  const label = (
+    <label className={field} htmlFor={id}>
+      {spec.label}
+    </label>
+  )
   switch (spec.kind) {
     case 'bool':
       return (
@@ -422,9 +244,7 @@ function FieldControl({
     case 'number':
       return (
         <>
-          <label className={field} htmlFor={id}>
-            {spec.label}
-          </label>
+          {label}
           <input
             id={id}
             type="number"
@@ -441,9 +261,7 @@ function FieldControl({
     case 'optionalText':
       return (
         <>
-          <label className={field} htmlFor={id}>
-            {spec.label}
-          </label>
+          {label}
           <input
             id={id}
             value={typeof value === 'string' ? value : ''}
@@ -457,9 +275,7 @@ function FieldControl({
       const options = spec.kind === 'select' ? spec.options : personas
       return (
         <>
-          <label className={field} htmlFor={id}>
-            {spec.label}
-          </label>
+          {label}
           <select
             id={id}
             value={typeof value === 'string' ? value : ''}
@@ -477,29 +293,17 @@ function FieldControl({
       )
     }
     case 'list':
-      return (
-        <ListEditor
-          label={spec.label}
-          items={Array.isArray(value) ? (value as string[]) : []}
-          onChange={onChange}
-        />
-      )
     case 'ports':
       return (
         <ListEditor
           label={spec.label}
-          items={Array.isArray(value) ? (value as number[]).map(String) : []}
-          onChange={(items) => onChange(items.map(Number))}
+          items={Array.isArray(value) ? (value as (string | number)[]).map(String) : []}
+          onChange={spec.kind === 'ports' ? (items) => onChange(items.map(Number)) : onChange}
         />
       )
     case 'harness':
       return (
-        <HarnessFields
-          label={spec.label}
-          harness={value as Harness | null}
-          optional={spec.optional === true}
-          onChange={onChange}
-        />
+        <HarnessFields label={spec.label} harness={value as Harness | null} onChange={onChange} />
       )
     case 'harnesses':
       return (
@@ -517,200 +321,4 @@ function FieldControl({
         />
       )
   }
-}
-
-/** Optional string keys are dropped when blank, so the config falls back to the harness default. */
-function withKey<T extends object>(harness: T, key: string, next: string): T {
-  const { [key]: _, ...rest } = harness as Record<string, unknown>
-  return (next.trim() === '' ? rest : { ...rest, [key]: next.trim() }) as T
-}
-
-function HarnessFields({
-  label,
-  harness,
-  optional,
-  onChange,
-}: {
-  label: string
-  harness: Harness | null
-  optional: boolean
-  onChange: (harness: Harness | null) => void
-}) {
-  if (harness === null) {
-    return (
-      <div className="text-sm text-fg">
-        {label}: automatic{' '}
-        <button type="button" className={secondary} onClick={() => onChange({ kind: 'claude' })}>
-          Configure
-        </button>
-      </div>
-    )
-  }
-  return (
-    <fieldset className="space-y-2 rounded border border-line p-3">
-      <legend className={field}>{label}</legend>
-      <div className="grid grid-cols-2 gap-2">
-        <label className="text-sm text-fg-muted">
-          Kind
-          <select
-            value={harness.kind}
-            onChange={(event) => onChange({ ...harness, kind: event.target.value })}
-            className={input}
-          >
-            {HARNESS_KINDS.map((kind) => (
-              <option key={kind} value={kind}>
-                {kind}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="text-sm text-fg-muted">
-          Permissions
-          <select
-            value={harness.permissions ?? 'workspace-write'}
-            onChange={(event) => onChange({ ...harness, permissions: event.target.value })}
-            className={input}
-          >
-            <option value="workspace-write">workspace-write</option>
-            <option value="bypass">bypass</option>
-          </select>
-        </label>
-        {(['model', 'effort', 'seat'] as const).map((key) => (
-          <label key={key} className="text-sm text-fg-muted">
-            {key}
-            <input
-              value={harness[key] ?? ''}
-              placeholder="default"
-              onChange={(event) => onChange(withKey(harness, key, event.target.value))}
-              className={`${input} font-mono`}
-            />
-          </label>
-        ))}
-      </div>
-      <ListEditor
-        label="Command, one argument per row (empty: the kind's own binary)"
-        items={harness.bin === undefined ? [] : [harness.bin].flat()}
-        placeholder={harness.kind}
-        onChange={(items) => {
-          const { bin: _, ...rest } = harness
-          if (items.length === 0) onChange(rest)
-          else onChange({ ...rest, bin: items.length === 1 ? (items[0] as string) : items })
-        }}
-      />
-      <ListEditor
-        label="Allowed tools (empty: harness default)"
-        items={harness.allowedTools ?? []}
-        onChange={(items) => {
-          const { allowedTools: _, ...rest } = harness
-          onChange(items.length === 0 ? rest : { ...rest, allowedTools: items })
-        }}
-      />
-      <ListEditor
-        label="Extra arguments"
-        items={harness.extraArgs ?? []}
-        onChange={(items) => onChange({ ...harness, extraArgs: items })}
-      />
-      {optional && (
-        <button type="button" className={secondary} onClick={() => onChange(null)}>
-          Back to automatic
-        </button>
-      )}
-    </fieldset>
-  )
-}
-
-function HarnessDefinitions({
-  label,
-  value,
-  onChange,
-}: {
-  label: string
-  value: Record<string, Harness>
-  onChange: (value: Record<string, Harness>) => void
-}) {
-  const [name, setName] = useState('')
-  const taken = name.trim() === '' || name.trim() in value
-  return (
-    <div className="space-y-2">
-      <span className={field}>{label}</span>
-      {Object.entries(value).map(([key, harness]) => (
-        <div key={key} className="space-y-1">
-          <HarnessFields
-            label={key}
-            harness={harness}
-            optional={false}
-            onChange={(next) => onChange({ ...value, [key]: next ?? harness })}
-          />
-          <button
-            type="button"
-            className={secondary}
-            onClick={() => {
-              const { [key]: _, ...rest } = value
-              onChange(rest)
-            }}
-          >
-            Remove {key}
-          </button>
-        </div>
-      ))}
-      <div className="flex gap-2">
-        <input
-          aria-label="New definition name"
-          value={name}
-          placeholder="name"
-          onChange={(event) => setName(event.target.value)}
-          className={`${input} font-mono`}
-        />
-        <button
-          type="button"
-          disabled={taken}
-          className={secondary}
-          onClick={() => {
-            onChange({ ...value, [name.trim()]: { kind: 'claude' } })
-            setName('')
-          }}
-        >
-          Add definition
-        </button>
-      </div>
-    </div>
-  )
-}
-
-function ContextOverrides({
-  value,
-  onChange,
-}: {
-  value: Record<string, { warnTokens?: number; maxTokens?: number }>
-  onChange: (value: Record<string, { warnTokens?: number; maxTokens?: number }>) => void
-}) {
-  const set = (kind: string, key: 'warnTokens' | 'maxTokens', raw: string) => {
-    const { [key]: _, ...rest } = value[kind] ?? {}
-    const entry = raw === '' ? rest : { ...rest, [key]: Number(raw) }
-    const { [kind]: __, ...others } = value
-    onChange(Object.keys(entry).length === 0 ? others : { ...others, [kind]: entry })
-  }
-  return (
-    <fieldset>
-      <legend className={field}>Per-harness overrides (blank: use the limits above)</legend>
-      <div className="grid grid-cols-3 gap-2 text-sm text-fg-muted">
-        {HARNESS_KINDS.map((kind) => (
-          <div key={kind} className="space-y-1">
-            <span>{kind}</span>
-            {(['warnTokens', 'maxTokens'] as const).map((key) => (
-              <input
-                key={key}
-                type="number"
-                aria-label={`${kind} ${key}`}
-                placeholder={key === 'warnTokens' ? 'warn' : 'restart'}
-                value={value[kind]?.[key] ?? ''}
-                onChange={(event) => set(kind, key, event.target.value)}
-                className={input}
-              />
-            ))}
-          </div>
-        ))}
-      </div>
-    </fieldset>
-  )
 }

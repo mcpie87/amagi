@@ -45,25 +45,6 @@ export function fmtLastRun(epochMs: number): string {
   return h < 24 ? `${h}h ago` : `${Math.floor(h / 24)}d ago`
 }
 
-/** Compact "in x" for a worker's next scheduled tick. */
-export function fmtUntil(epochMs: number): string {
-  const s = Math.floor((epochMs - Date.now()) / 1000)
-  if (s <= 0) return 'due now'
-  if (s < 60) return `in ${s}s`
-  const m = Math.floor(s / 60)
-  if (m < 60) return `in ${m}m`
-  return `in ${Math.floor(m / 60)}h`
-}
-
-/** Human tick cadence, e.g. 5m for the default watcher interval. */
-export function fmtInterval(ms: number): string {
-  const s = Math.round(ms / 1000)
-  if (s < 60) return `${s}s`
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m}m`
-  return `${Math.round(m / 60)}h`
-}
-
 export function fmtAgo(ts: number): string {
   const s = Math.floor((Date.now() - ts) / 1000)
   if (s < 10) return 'just now'

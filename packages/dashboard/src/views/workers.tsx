@@ -6,15 +6,10 @@ import type {
   RunnerStatus,
   RunnerTask,
 } from '@amagi/core/run-service'
-import {
-  currentAgentFor,
-  currentUsageFor,
-  type DashboardState,
-  runHealth,
-  runHealthNearLimit,
-} from '@amagi/core/view'
+import { runHealth, runHealthNearLimit } from '@amagi/core/task-view-activity'
+import { currentAgentFor, currentUsageFor, type DashboardState } from '@amagi/core/view'
 import { Link } from '@tanstack/react-router'
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useSyncExternalStore } from 'react'
 import { apiBase } from '../api.ts'
 import { Badge, PILL } from '../badges.tsx'
 import { fmtElapsed } from '../format.ts'
@@ -26,6 +21,7 @@ import {
   useRepoState,
   useRunner,
 } from '../store.tsx'
+import { useNow } from '../ui.tsx'
 
 /** The tail of one task's ring buffer, live from the rAF-batched log store. */
 function LastLogLine({ repo, taskId, attempt }: { repo: string; taskId: string; attempt: number }) {
@@ -52,7 +48,7 @@ function WorkerSlot({
   selected,
 }: {
   worker: FleetWorkerStatus | null
-  taskId: string | null
+  taskId: string
   startedAt: number | undefined
   /** Wall-clock snapshot, advanced by one shared 1s interval in WorkersPanel. */
   now: number
@@ -62,30 +58,7 @@ function WorkerSlot({
   state: DashboardState
   selected: string | null
 }) {
-  const task = taskId === null ? undefined : state.tasks[taskId]
-  if (taskId === null) {
-    return (
-      <div className="rounded-lg border border-line bg-surface/60 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-medium text-fg">{worker?.name ?? 'Worker'}</span>
-          <span className={`${PILL} bg-raised text-fg-muted ring-line`}>
-            {worker === null ? 'idle' : worker.enabled ? 'idle' : 'disabled'}
-          </span>
-        </div>
-        {worker !== null && (
-          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-muted">
-            <span>
-              harness: {worker.kind}-#{worker.displaySlot}
-            </span>
-            <span>model: {worker.model ?? 'default'}</span>
-            <span>effort: {worker.effort ?? 'default'}</span>
-            <span>seat: {worker.seat}</span>
-            {worker.busy && <span>seat in use</span>}
-          </div>
-        )}
-      </div>
-    )
-  }
+  const task = state.tasks[taskId]
   const agent = currentAgentFor(state, taskId)
   const reviewing = agent?.role === 'review'
   const title = taskInfo?.title ?? task?.title ?? taskId
@@ -192,11 +165,7 @@ function RepositoryWorkersPanel({
   const state = useRepoState(selected)
   const poll = usePoll(showRepo ? `${apiBase}/api/repos/${selected}/runner` : null, 4000)
   const status = showRepo ? (pollOk(poll) ? (poll.body as RunnerStatus) : null) : selectedStatus
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
+  const now = useNow()
   if (status === null) return null
   const running = status.running
   const total = running.reduce(
@@ -211,6 +180,9 @@ function RepositoryWorkersPanel({
           }
     },
     { processes: 0, rssBytes: 0, cpuMs: 0 },
+  )
+  const reviewWorker = status.fleet?.find(
+    (candidate) => candidate.enabled && candidate.roles.includes('review'),
   )
   return (
     <section className="mb-6">
@@ -239,13 +211,11 @@ function RepositoryWorkersPanel({
               key={worker.id}
               worker={worker}
               taskId={taskId}
-              startedAt={taskId === null ? undefined : status.startedAt[taskId]}
+              startedAt={status.startedAt[taskId]}
               now={now}
-              resource={taskId === null ? undefined : status.resources[taskId]}
-              taskInfo={taskId === null ? undefined : status.tasks?.[taskId]}
-              reviewWorker={status.fleet?.find(
-                (candidate) => candidate.enabled && candidate.roles.includes('review'),
-              )}
+              resource={status.resources[taskId]}
+              taskInfo={status.tasks?.[taskId]}
+              reviewWorker={reviewWorker}
               state={state}
               selected={selected}
             />
@@ -268,9 +238,7 @@ function RepositoryWorkersPanel({
               now={now}
               resource={status.resources[taskId]}
               taskInfo={status.tasks?.[taskId]}
-              reviewWorker={status.fleet?.find(
-                (candidate) => candidate.enabled && candidate.roles.includes('review'),
-              )}
+              reviewWorker={reviewWorker}
               state={state}
               selected={selected}
             />

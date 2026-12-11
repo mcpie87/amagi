@@ -36,7 +36,7 @@ export type Verdict = (typeof VERDICTS)[number]['label']
 const LABELS: readonly string[] = VERDICTS.map((v) => v.label)
 
 /** Stands in when the agent never classified its outcome: a human must look. */
-export const FALLBACK_VERDICT: Verdict = 'needs-human'
+const FALLBACK_VERDICT: Verdict = 'needs-human'
 
 /** Tolerates markdown decoration the agent may add: `**Verdict:** \`close-task\``. */
 const VERDICT_LINE = /^[ \t>*_-]*verdict[ \t*_]*:[ \t*_`]*([a-z-]+)[ \t*_`.]*$/im

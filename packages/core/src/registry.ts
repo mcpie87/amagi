@@ -133,7 +133,7 @@ export function findRegistryEntryByPath(
 }
 
 /** Git working tree root for a path, or null when it is not inside a repo. */
-export function gitRoot(path: string): string | null {
+function gitRoot(path: string): string | null {
   if (!isRepoRoot(path)) return null
   const out = Bun.spawnSync(['git', 'rev-parse', '--show-toplevel'], {
     cwd: path,

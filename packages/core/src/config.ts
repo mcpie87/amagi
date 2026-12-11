@@ -7,7 +7,7 @@ import { FindingSeverity, findingSeverityAtOrAbove } from './events.ts'
 import { MAX_HARNESS_PROCESSES } from './limits.ts'
 import { cacheHome, expandTilde, globalConfigPath, repoConfigPath } from './paths.ts'
 
-export const TrackerKind = z.enum(['beads', 'github', 'forgejo'])
+const TrackerKind = z.enum(['beads', 'github', 'forgejo'])
 export const HarnessKind = z.enum(['claude', 'codex', 'opencode', 'omp', 'agy'])
 export const ForgeKind = z.enum(['github', 'gitlab', 'forgejo'])
 
@@ -21,6 +21,10 @@ export type ProfileConfig = z.infer<typeof ProfileConfig>
 
 const name = z.string().trim().min(1)
 
+/** Rejects duplicates by `key`, naming the field in the message. */
+const uniqueBy = <T>(arr: T[], key: (item: T) => string): boolean =>
+  new Set(arr.map(key)).size === arr.length
+
 /** One profile per role, no fallback: a busy or broken profile never silently swaps models. */
 export const ProfileGroupConfig = z.object({
   group_name: name,
@@ -30,7 +34,7 @@ export type ProfileGroupConfig = z.infer<typeof ProfileGroupConfig>
 
 export const DEFAULT_ROLES = ['Planner', 'Implementer', 'Reviewer', 'Tester']
 
-export const DifficultyConfig = z.object({
+const DifficultyConfig = z.object({
   /**
    * Master switch: when off, no LLM pass runs at task creation and no claim is
    * gated. Defaults off so the feature is opt-in.
@@ -40,7 +44,7 @@ export const DifficultyConfig = z.object({
   levels: z.array(z.string().min(1)).default(['low', 'medium', 'high']),
 })
 
-export const HarnessConfig = z.object({
+const HarnessConfig = z.object({
   kind: HarnessKind,
   /** Credential seat shared by every process using this subscription. */
   seat: z.string().min(1).optional(),
@@ -66,7 +70,7 @@ export const HarnessConfig = z.object({
   extraArgs: z.array(z.string()).default([]),
 })
 
-export const ReviewConfig = z.object({
+const ReviewConfig = z.object({
   maxRounds: z.number().int().min(1).default(3),
   threshold: FindingSeverity.default('major'),
   finalPass: z.boolean().default(false),
@@ -121,27 +125,22 @@ export const Config = z
   .object({
     profiles: z
       .array(ProfileConfig)
-      .refine(
-        (profiles) =>
-          new Set(profiles.map(({ profile_name }) => profile_name)).size === profiles.length,
-        { message: 'profile names must be unique' },
-      )
+      .refine((profiles) => uniqueBy(profiles, ({ profile_name }) => profile_name), {
+        message: 'profile names must be unique',
+      })
       .default([]),
     /** Role names workflow steps pick from; a profile group maps each to at most one profile. */
     roles: z
       .array(name)
-      .refine((roles) => new Set(roles).size === roles.length, {
+      .refine((roles) => uniqueBy(roles, (role) => role), {
         message: 'role names must be unique',
       })
       .default(DEFAULT_ROLES),
     profile_groups: z
       .array(ProfileGroupConfig)
-      .refine(
-        (groups) => new Set(groups.map(({ group_name }) => group_name)).size === groups.length,
-        {
-          message: 'profile group names must be unique',
-        },
-      )
+      .refine((groups) => uniqueBy(groups, ({ group_name }) => group_name), {
+        message: 'profile group names must be unique',
+      })
       .default([]),
     repo: z
       .object({
@@ -350,21 +349,19 @@ export type LoadedConfig = {
   sources: string[]
 }
 
-export function hasStaleMaxParallel(repoRoot: string): boolean {
-  const paths = [globalConfigPath(), repoConfigPath(repoRoot)]
-  return paths.some((path) => {
+const eitherConfigHas = (repoRoot: string, section: string, key: string): boolean =>
+  [globalConfigPath(), repoConfigPath(repoRoot)].some((path) => {
     const raw = readToml(path)
-    return isPlainObject(raw.loop) && 'maxParallel' in raw.loop
+    return isPlainObject(raw[section]) && key in (raw[section] as Json)
   })
+
+export function hasStaleMaxParallel(repoRoot: string): boolean {
+  return eitherConfigHas(repoRoot, 'loop', 'maxParallel')
 }
 
 /** Whether either config names `forge.remote`, instead of leaving loadConfig to match it to the forge. */
 export function hasPinnedForgeRemote(repoRoot: string): boolean {
-  const paths = [globalConfigPath(), repoConfigPath(repoRoot)]
-  return paths.some((path) => {
-    const raw = readToml(path)
-    return isPlainObject(raw.forge) && 'remote' in raw.forge
-  })
+  return eitherConfigHas(repoRoot, 'forge', 'remote')
 }
 
 /** Reads repository services from the repository checkout, never from a worktree. */
@@ -439,10 +436,13 @@ export function loadGlobalConfig(patch: Json = {}): Config {
 }
 
 /** Global-config twin of `writeConfig`; arrays in the patch replace wholesale, nulls delete. */
-export function writeGlobalConfig(patch: Json): void {
-  const path = globalConfigPath()
+const writeTomlAt = (path: string, patch: Json): void => {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, stringifyToml(deepMerge(readToml(path), patch)))
+}
+
+export function writeGlobalConfig(patch: Json): void {
+  writeTomlAt(globalConfigPath(), patch)
 }
 
 /**
@@ -451,7 +451,5 @@ export function writeGlobalConfig(patch: Json): void {
  * `loadConfig` re-reads it on next use, so persisted settings survive restarts.
  */
 export function writeConfig(repoRoot: string, patch: Json): void {
-  const path = repoConfigPath(repoRoot)
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, stringifyToml(deepMerge(readToml(path), patch)))
+  writeTomlAt(repoConfigPath(repoRoot), patch)
 }

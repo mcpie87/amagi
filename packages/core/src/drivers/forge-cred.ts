@@ -9,7 +9,7 @@ import { stateHome } from '../paths.ts'
 const FORGE_KINDS = ['github', 'gitlab', 'forgejo'] as const
 type ForgeKind = (typeof FORGE_KINDS)[number]
 
-const FORGE_LABELS: Record<ForgeKind, string> = {
+export const FORGE_LABELS: Record<ForgeKind, string> = {
   github: 'GitHub',
   gitlab: 'GitLab',
   forgejo: 'Forgejo',
@@ -205,17 +205,18 @@ function repoRootOf(cwd: string): string | null {
   return root
 }
 
+export const ENV_TOKEN_VARS: Record<ForgeKind, readonly string[]> = {
+  github: ['GH_TOKEN', 'GITHUB_TOKEN'],
+  gitlab: ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN'],
+  forgejo: ['FORGEJO_TOKEN', 'GITEA_SERVER_TOKEN', 'TEA_TOKEN'],
+}
+
 function envForgeToken(kind: ForgeKind): string | null {
-  switch (kind) {
-    case 'github':
-      return process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN ?? null
-    case 'gitlab':
-      return process.env.GITLAB_TOKEN ?? process.env.GITLAB_ACCESS_TOKEN ?? null
-    case 'forgejo':
-      return (
-        process.env.FORGEJO_TOKEN ?? process.env.GITEA_SERVER_TOKEN ?? process.env.TEA_TOKEN ?? null
-      )
+  for (const name of ENV_TOKEN_VARS[kind]) {
+    const value = process.env[name]
+    if (value !== undefined) return value
   }
+  return null
 }
 
 /**

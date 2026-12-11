@@ -10,14 +10,13 @@ import {
   reviewWaitingSeat,
   runHealth,
   runHealthNearLimit,
-  type TaskState,
   tasksNeedingAttention,
 } from '@amagi/core'
 import type { ReadyTask, RunnerStatus } from '@amagi/core/run-service'
 import { Box, Text, useApp, useInput } from 'ink'
 import { useEffect, useMemo, useState } from 'react'
 import { OpenPrs } from './OpenPrs.tsx'
-import { TaskDetail } from './TaskDetail.tsx'
+import { Badge, TaskDetail } from './TaskDetail.tsx'
 import { useDashboardStream } from './useDashboardStream.ts'
 import { useOverview } from './useOverview.ts'
 
@@ -300,15 +299,4 @@ function OverviewScreen({
       </Box>
     </Box>
   )
-}
-
-function Badge({ state }: { state: TaskState }) {
-  const color: Partial<Record<TaskState, string>> = {
-    awaiting_answer: 'yellow',
-    reviewing: 'magenta',
-    fixing: 'blue',
-    needs_human: 'red',
-    done: 'green',
-  }
-  return <Text color={color[state] ?? 'gray'}>{state}</Text>
 }

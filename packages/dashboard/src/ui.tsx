@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { useEffect, useState } from 'react'
 import { useDateFormatPref } from './date-format.ts'
 import { fmtDateTime } from './format.ts'
 
@@ -69,6 +70,28 @@ export function EmptyState({
       <p>{children}</p>
     </div>
   )
+}
+
+/** Current time, re-rendering every `intervalMs` (default 1s). */
+export function useNow(intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), intervalMs)
+    return () => window.clearInterval(id)
+  }, [intervalMs])
+  return now
+}
+
+/** Clipboard copy state: `[copied, copy]` where copy writes `text` and flips `copied` for 1.8s. */
+export function useCopy(text: string): [boolean, () => void] {
+  const [copied, setCopied] = useState(false)
+  const copy = () => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    })
+  }
+  return [copied, copy]
 }
 
 export function Time({ ts }: { ts: number }) {

@@ -10,138 +10,34 @@ import {
   execOk,
   makePrDriver,
   RunService,
-  type TaskState,
   type Tracker,
-  type TrackerTask,
   writeGlobalConfig,
 } from '@amagi/core'
 import { NODE_LEASE_TTL_MS, NodeRegistry } from '@amagi/core/node-registry'
 import { NODE_QUESTION_PREFIX } from '@amagi/core/questions'
 import {
-  TaskWorkflow,
   WORKFLOW_HUMAN_QUESTION_PREFIX,
   WORKFLOW_PLAN_QUESTION_PREFIX,
-  WORKFLOW_ROLE_NODES,
-  type WorkflowCustomStep,
-} from '@amagi/core/workflow'
+} from '@amagi/core/workflow-schema'
 import { createApp } from './app.ts'
-import { testWorkspaces } from './test-util.ts'
+import {
+  cases,
+  discussionWorkflow,
+  issueWorkflow,
+  nodeId,
+  profiles,
+  repo,
+  reviewerId,
+  secret,
+  stepsWorkflow,
+  task,
+  workerId,
+  workflow,
+} from './node-workflow-cases.ts'
+import { testWorkspaces, waitFor } from './test-util.ts'
 import { workflowLibraryPath, writeWorkflowLibrary } from './workflow-library.ts'
 
-const secret = 'fixture-operator-session'
-const nodeId = 'fixture-node'
-const workerId = 'fixture-worker'
-const reviewerId = 'fixture-reviewer'
-const repo = 'project'
-const task: TrackerTask = {
-  id: 'bd-1',
-  title: 'Update the fixture',
-  description: 'Update the enclosed fixture.',
-  status: 'open',
-  priority: null,
-  type: 'task',
-  url: null,
-}
-const graph = TaskWorkflow.parse({
-  plan: 'Plan an update',
-  planReview: 'Review the plan',
-  implement: 'Make the change',
-  review: 'Review the edit',
-  maxReviewRounds: 1,
-  pullRequest: 'Summarize the update',
-  profileGroup: 'fixture',
-  roles: Object.fromEntries(
-    WORKFLOW_ROLE_NODES.map((node) => [node, node === 'review' ? 'Reviewer' : 'Implementer']),
-  ),
-})
-const profiles = [workerId, reviewerId].map((profile_name) => ({
-  profile_name,
-  harness: 'codex' as const,
-  model: 'fixture-model',
-  effort: 'medium' as const,
-}))
-const workflow = { ...graph, graph: { ...graph.graph, routes: { clean: 'pullRequest' as const } } }
-const step = (
-  kind: WorkflowCustomStep['kind'],
-  title: string,
-  next?: string,
-  more: Partial<WorkflowCustomStep> = {},
-): WorkflowCustomStep => ({
-  id: crypto.randomUUID(),
-  kind,
-  title,
-  prompt: `${title} for the fixture`,
-  position: { x: 0, y: 0 },
-  ...(next === undefined ? {} : { next }),
-  ...more,
-})
-// A human step, then an agent step pinned to the reviewer's profile, before the built-in plan.
-const survey = step('agent', 'Survey', 'plan', { role: 'Implementer', profile: reviewerId })
-const confirm = step('human', 'Confirm scope', survey.id)
-const stepsWorkflow = TaskWorkflow.parse({
-  ...workflow,
-  graph: {
-    ...workflow.graph,
-    routes: { ...workflow.graph.routes, start: confirm.id },
-    steps: [confirm, survey],
-  },
-})
-// An operator discussion before the built-in plan.
-const discuss = step('agent', 'Discuss scope', 'plan', {
-  role: 'Implementer',
-  discussion: 'read-only',
-})
-const discussionWorkflow = TaskWorkflow.parse({
-  ...workflow,
-  graph: {
-    ...workflow.graph,
-    routes: { ...workflow.graph.routes, start: discuss.id },
-    steps: [discuss],
-  },
-})
-const closeIssue = step('closeIssue', 'Close issue')
-const openMergeRequest = step('openMergeRequest', 'Open merge request', closeIssue.id)
-const check = step('terminal', 'Check branch', openMergeRequest.id, { command: 'fixture-check' })
-const issueWorkflow = TaskWorkflow.parse({
-  ...graph,
-  inputs: ['BRANCH'],
-  graph: {
-    ...graph.graph,
-    routes: { start: check.id },
-    steps: [check, openMergeRequest, closeIssue],
-  },
-})
 const fixtureFile = fileURLToPath(new URL('./node-workflow-fixture.ts', import.meta.url))
-
-async function waitFor<T>(
-  description: string,
-  probe: () => T | null | undefined | Promise<T | null | undefined>,
-): Promise<T> {
-  const deadline = performance.now() + 15_000
-  while (performance.now() < deadline) {
-    const value = await probe()
-    if (value != null) return value
-    // The controller and the child process poll independently.
-    await Bun.sleep(30)
-  }
-  throw new Error(`Timed out waiting for ${description}`)
-}
-
-const cases = [
-  ['apply', 'pr_open', 'gitlab'],
-  ['apply', 'pr_open', 'github'],
-  ['apply', 'pr_open', 'forgejo'],
-  ['question', 'pr_open', 'gitlab'],
-  ['checks', 'needs_human', 'gitlab'],
-  ['reject', 'needs_human', 'gitlab'],
-  ['empty', 'no_pr', 'gitlab'],
-  ['unsafe', 'needs_human', 'gitlab'],
-  ['stop', 'cancelled', 'gitlab'],
-  ['disconnect', 'pr_open', 'gitlab'],
-  ['steps', 'pr_open', 'gitlab'],
-  ['discussion', 'pr_open', 'gitlab'],
-  ['issue', 'done', 'gitlab'],
-] as const satisfies readonly (readonly [string, TaskState, Config['forge']['kind']])[]
 
 test.each(cases)(
   'isolated node workflow: %s (%s on %s)',

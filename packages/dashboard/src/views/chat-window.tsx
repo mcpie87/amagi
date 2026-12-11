@@ -1,3 +1,4 @@
+import type { StoredEvent } from '@amagi/core/events'
 import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import logoGlyph from '../assets/logo-glyph.png'
 import { Markdown } from '../markdown.tsx'
@@ -263,5 +264,74 @@ export function ChatComposer({
         )}
       </div>
     </form>
+  )
+}
+
+export type GitRequest = Extract<StoredEvent, { type: 'git.request' }>
+
+const GIT_REQUEST_LABELS: Record<GitRequest['verb'], string> = {
+  pr: 'push the branch and open a pull request',
+  push: 'push to the pull request',
+  comment: 'post a comment',
+  close: 'close the task',
+}
+
+/** Git requests the task's agent made that the operator has not decided yet. */
+export function pendingGitRequests(events: readonly StoredEvent[]): GitRequest[] {
+  const decided = new Set(
+    events.flatMap((event) => (event.type === 'git.request.decided' ? [event.requestId] : [])),
+  )
+  return events.filter(
+    (event): event is GitRequest => event.type === 'git.request' && !decided.has(event.requestId),
+  )
+}
+
+export function GitRequestCard({
+  request,
+  disabled,
+  onDecide,
+}: {
+  request: GitRequest
+  disabled: boolean
+  onDecide: (approve: boolean) => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const decide = async (approve: boolean) => {
+    setBusy(true)
+    try {
+      await onDecide(approve)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="rounded-xl border border-amber-edge bg-amber-soft px-4 py-3">
+      <p className="text-sm text-fg-strong">
+        The agent asks amagi to <strong>{GIT_REQUEST_LABELS[request.verb]}</strong>.
+      </p>
+      {request.message !== undefined && (
+        <div className="chat-reply mt-2 rounded-lg bg-surface px-3 py-2 text-sm">
+          <Markdown text={request.message} />
+        </div>
+      )}
+      <div className="mt-3 flex gap-2">
+        <button
+          type="button"
+          disabled={disabled || busy}
+          onClick={() => void decide(true)}
+          className="rounded-lg bg-accent px-3 py-1.5 text-sm text-on-solid hover:opacity-90 disabled:opacity-50"
+        >
+          {busy ? 'Working…' : 'Approve'}
+        </button>
+        <button
+          type="button"
+          disabled={disabled || busy}
+          onClick={() => void decide(false)}
+          className="rounded-lg border border-line-strong px-3 py-1.5 text-sm text-fg-muted hover:bg-surface hover:text-fg disabled:opacity-50"
+        >
+          Decline
+        </button>
+      </div>
+    </div>
   )
 }

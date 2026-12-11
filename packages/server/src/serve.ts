@@ -4,13 +4,15 @@ import { BeadsTracker, errMsg, InteractionTimings, RequestTimings } from '@amagi
 import type { NodeRegistry } from '@amagi/core/node-registry'
 import { hostAllowed } from './access.ts'
 import { createApp } from './app.ts'
-import { startBeadsGcPoller } from './beads-gc-poller.ts'
-import { type EpicClosePoller, startEpicClosePoller } from './epic-close-poller.ts'
-import { type GatePoller, startGatePoller } from './gate-poller.ts'
 import { loopbackNodeBindings } from './node-routes.ts'
 import { type OrphanRecovery, recoverOrphanedRuns } from './orphan-recovery.ts'
-import type { Poller } from './poller.ts'
-import { type PrPoller, startPrPoller } from './pr-poller.ts'
+import {
+  type Poller,
+  startBeadsGcPoller,
+  startEpicClosePoller,
+  startGatePoller,
+  startPrPoller,
+} from './poller.ts'
 import { liveWorkflowAutomation } from './workflow-repositories.ts'
 
 export type ServeOptions = {
@@ -61,6 +63,17 @@ async function staticAsset(dir: string, pathname: string): Promise<Response> {
   return new Response('dashboard not built', { status: 404 })
 }
 
+/** Starts an optional poller when enabled, stops it when disabled, else keeps it. */
+function syncOptional<T extends { stop(): void }>(
+  current: T | null,
+  enabled: boolean,
+  start: () => T | null,
+): T | null {
+  if (enabled) return current ?? start()
+  current?.stop()
+  return null
+}
+
 /**
  * Gate and PR pollers are per repo, plus epic-close and beads GC pollers as
  * configured. A supervisor checks the registry every few seconds so a repo
@@ -84,12 +97,12 @@ function startRepoPollers(
   const pollers = new Map<
     string,
     {
-      gate: GatePoller
-      epicClose: EpicClosePoller | null
+      gate: Poller
+      epicClose: Poller | null
       beadsGc: Poller | null
     }
   >()
-  const prPollers = new Map<string, PrPoller>()
+  const prPollers = new Map<string, Poller>()
 
   function ensure(): void {
     const entries = workspaces.list()
@@ -159,17 +172,8 @@ function startRepoPollers(
         })
         continue
       }
-      if (epicCloseEnabled && existing.epicClose === null) {
-        existing.epicClose = startEpicClose()
-      } else if (!epicCloseEnabled && existing.epicClose !== null) {
-        existing.epicClose.stop()
-        existing.epicClose = null
-      }
-      if (beadsGcEnabled && existing.beadsGc === null) existing.beadsGc = startBeadsGc()
-      else if (!beadsGcEnabled && existing.beadsGc !== null) {
-        existing.beadsGc.stop()
-        existing.beadsGc = null
-      }
+      existing.epicClose = syncOptional(existing.epicClose, epicCloseEnabled, startEpicClose)
+      existing.beadsGc = syncOptional(existing.beadsGc, beadsGcEnabled, startBeadsGc)
     }
   }
 

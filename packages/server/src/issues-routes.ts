@@ -6,7 +6,13 @@ import {
 } from '@amagi/core'
 import { HUMAN_ONLY_LABEL, PROPOSED_LABEL } from '@amagi/core/beads-labels'
 import { Hono } from 'hono'
-import { beadsTracker, capabilityError, resolveWorkspace, valid } from './route-utils.ts'
+import {
+  beadsTracker,
+  capabilityError,
+  requireBeads,
+  resolveWorkspace,
+  valid,
+} from './route-utils.ts'
 import {
   EpicCloseBody,
   IssueCreateBody,
@@ -29,10 +35,7 @@ export function createIssueRoutes(
       if (ws.store.task(id)?.tracker === 'amagi') {
         return c.json({ error: `unknown issue ${id}` }, 404)
       }
-      const beads = ws.beads
-      if (beads === null) {
-        return c.json({ error: `issue detail is unavailable for ${repo}` }, 501)
-      }
+      const beads = requireBeads(ws, `issue detail is unavailable for ${repo}`)
       const issue = await beads.getIssue(id)
       if (issue === null) return c.json({ error: `unknown issue ${id}` }, 404)
       return c.json({ ...issue, dependents: await beads.dependents(id) })
@@ -40,10 +43,7 @@ export function createIssueRoutes(
     .get('/api/repos/:repo/issues/:id/children', valid('param', RepoTaskIdParam), async (c) => {
       const { repo, id } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
-      const beads = ws.beads
-      if (beads === null) {
-        return c.json({ error: `issue details are unavailable for ${repo}` }, 501)
-      }
+      const beads = requireBeads(ws, `issue details are unavailable for ${repo}`)
       return c.json(await beads.children(id))
     })
     .post(
@@ -175,10 +175,7 @@ export function createIssueRoutes(
         if (body.dependencies !== undefined) {
           const depCap = capabilityError(ws.tracker, 'dependencies')
           if (depCap !== null) return c.json({ error: depCap }, 501)
-          const beads = ws.beads
-          if (beads === null) {
-            return c.json({ error: 'cannot resolve dependency changes without issue detail' }, 501)
-          }
+          const beads = requireBeads(ws, 'cannot resolve dependency changes without issue detail')
           const current = (await beads.getIssue(id))?.dependencies.map((d) => d.id) ?? []
           input.dependencies = {
             add: body.dependencies.filter((d) => !current.includes(d)),
@@ -199,26 +196,22 @@ export function createIssueRoutes(
         const { repo } = c.req.valid('param')
         const { label } = c.req.valid('query')
         const ws = resolveWorkspace(workspaces, repo)
-        const beads = ws.beads
-        if (beads === null) {
-          return c.json({ error: `issue browser is unavailable for ${repo}` }, 501)
-        }
+        const beads = requireBeads(ws, `issue browser is unavailable for ${repo}`)
         return c.json(await (label === undefined ? beads.list() : beads.openWithLabel(label)))
       },
     )
     .get('/api/repos/:repo/beads', valid('param', RepoParam), async (c) => {
       const { repo } = c.req.valid('param')
-      const beads = resolveWorkspace(workspaces, repo).beads
-      if (beads === null) return c.json({ error: `${repo} does not track issues in beads` }, 501)
+      const beads = requireBeads(
+        resolveWorkspace(workspaces, repo),
+        `${repo} does not track issues in beads`,
+      )
       return c.json(await beads.health())
     })
     .get('/api/repos/:repo/epics/close-eligible', valid('param', RepoParam), async (c) => {
       const { repo } = c.req.valid('param')
       const ws = resolveWorkspace(workspaces, repo)
-      const beads = ws.beads
-      if (beads === null) {
-        return c.json({ error: `epic closure is unavailable for ${repo}` }, 501)
-      }
+      const beads = requireBeads(ws, `epic closure is unavailable for ${repo}`)
       return c.json(await beads.eligibleEpics())
     })
     .post(

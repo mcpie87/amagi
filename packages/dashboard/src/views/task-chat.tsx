@@ -1,18 +1,12 @@
-import { chatInFlight, chatTurns, type ProjectedTask } from '@amagi/core/view'
+import { chatInFlight, chatTurns } from '@amagi/core/task-view-activity'
+import type { ProjectedTask } from '@amagi/core/view'
 import { Link } from '@tanstack/react-router'
 import { type FormEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { apiBase } from '../api.ts'
 import { gitCommitRoute, taskRoute } from '../routes.tsx'
 import { useRepoState } from '../store.tsx'
 
-/**
- * Operator/worker chat on a parked no_pr task. Each message resumes the task's
- * recorded session in its worktree; the answer streams in through the repo
- * event stream, so this component only renders what chatTurns folds from it.
- * A settled task (e.g. marked done) keeps the conversation read-only so it is
- * not lost on completion, while the send form only shows while the task is a
- * chattable no_pr run with a session and worktree to resume.
- */
+/** Chat on a parked no_pr task; a settled task keeps the conversation read-only. */
 export function ChatPanel({ repo, taskId }: { repo: string; taskId: string }) {
   const state = useRepoState(repo)
   const [text, setText] = useState('')

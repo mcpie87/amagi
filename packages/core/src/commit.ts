@@ -1,8 +1,14 @@
 import { lintCommitMessage } from './commit-lint.ts'
 import type { TrackerTask } from './drivers/types.ts'
 import { type Exec, execOk } from './exec.ts'
-import type { PrBodyMeta } from './pr-body.ts'
 import { commitMessage, withCommitFooter } from './prompt.ts'
+
+/** Provenance of the model run that produced the commit, for its footer. */
+export type CommitMeta = {
+  harness: string
+  model: string | null
+  effort: string | null
+}
 
 /**
  * Stages and commits a worktree, returning false when it has no changes. An
@@ -14,7 +20,7 @@ export async function stageAndCommit(
   task: Pick<TrackerTask, 'id' | 'title' | 'labels'>,
   cwd: string,
   summary: string,
-  meta: PrBodyMeta,
+  meta: CommitMeta,
   authored: string | null = null,
   stage = true,
 ): Promise<{ committed: false } | { committed: true; sha: string }> {

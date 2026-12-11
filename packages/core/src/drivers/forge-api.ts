@@ -1,21 +1,13 @@
 import type { Config } from '../config.ts'
 import { exec as defaultExec, type Exec, execOk } from '../exec.ts'
-import { forgeToken, forgeUrl, parseRemote } from './forge-cred.ts'
+import { ENV_TOKEN_VARS, FORGE_LABELS, forgeToken, forgeUrl, parseRemote } from './forge-cred.ts'
 
 type ForgeKind = Config['forge']['kind']
 
-const FORGE_LABELS: Record<ForgeKind, string> = {
-  github: 'GitHub',
-  gitlab: 'GitLab',
-  forgejo: 'Forgejo',
-}
-
 /** The env var a forge's token falls back to, named in the missing-token error. */
-const TOKEN_ENV: Record<ForgeKind, string> = {
-  github: 'GH_TOKEN',
-  gitlab: 'GITLAB_TOKEN',
-  forgejo: 'FORGEJO_TOKEN',
-}
+const TOKEN_ENV: Record<ForgeKind, string> = Object.fromEntries(
+  Object.entries(ENV_TOKEN_VARS).map(([kind, vars]) => [kind, vars[0] as string]),
+) as Record<ForgeKind, string>
 
 /** A non-2xx forge API answer; `status` lets a read tolerate a 404 and nothing else. */
 export class ForgeApiError extends Error {
@@ -28,7 +20,7 @@ export class ForgeApiError extends Error {
 }
 
 /** No token resolves for the forge; the message names where to set one. */
-export class ForgeTokenMissingError extends Error {}
+class ForgeTokenMissingError extends Error {}
 
 /** Whether a forge call failed for want of a usable token: none set, or one the forge rejected. */
 export function isForgeAuthError(err: unknown): boolean {

@@ -1,7 +1,7 @@
 import { AgentRole } from '@amagi/core/events'
 import { fmtDuration, fmtTokens } from '@amagi/core/format'
 import { type SessionView, sessionsFromEvents } from '@amagi/core/sessions'
-import { type ScorecardRow, scorecard } from '@amagi/core/view'
+import { type ScorecardRow, scorecard } from '@amagi/core/task-view-activity'
 import { useMemo, useState } from 'react'
 import { type RepoInfo, useDashboard, useRepoSnapshots, useRepoState } from './store.tsx'
 import { Time } from './ui.tsx'
@@ -289,7 +289,7 @@ export function SessionsView() {
         <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
           {recent.map((s) => (
             <li
-              key={`${s.repo.key}/${s.watcherRunId ?? s.taskId ?? 'session'}/${s.startedAt}`}
+              key={`${s.repo.key}/${s.taskId ?? 'session'}/${s.startedAt}`}
               className="flex items-center gap-3 px-4 py-2.5"
             >
               <span className="shrink-0 text-xs tabular-nums text-fg-muted">
@@ -297,7 +297,7 @@ export function SessionsView() {
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-mono text-xs text-fg-muted">
-                  {s.watcherSource ?? s.taskId}
+                  {s.taskId}
                   {selected === null && ` · ${s.repo.name}`}
                 </span>
                 <span className="block truncate text-sm font-medium">

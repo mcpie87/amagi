@@ -3,6 +3,7 @@ import * as z from 'zod'
 import type { Config } from './config.ts'
 import type { BeadsIssue } from './drivers/tracker/beads.ts'
 import type { Harness, Question, Tracker, TrackerTask } from './drivers/types.ts'
+import { errMsg } from './errors.ts'
 import {
   isTerminal,
   type StoredEvent,
@@ -19,7 +20,7 @@ import {
 import type { Store } from './store/store.ts'
 
 /** The slice of the Tracker a triage worker needs; the beads tracker has all of it. */
-export type TriageTracker = Tracker & {
+type TriageTracker = Tracker & {
   list(limit?: number): Promise<BeadsIssue[]>
   children(id: string): Promise<BeadsIssue[]>
   getIssue(id: string): Promise<BeadsIssue | null>
@@ -276,14 +277,17 @@ export class Triage {
       sessionId: outcome.sessionId,
     })
     if (!outcome.ok) {
-      this.store.append(issue.id, {
-        type: 'error',
-        message: `triage agent failed: ${outcome.stderr.trim() || outcome.summary || `exit ${outcome.exitCode}`}`,
-        fatal: false,
-      })
+      this.logError(
+        issue,
+        `triage agent failed: ${outcome.stderr.trim() || outcome.summary || `exit ${outcome.exitCode}`}`,
+      )
       return null
     }
     return parseTriageDecision(outcome.summary ?? '')
+  }
+
+  private logError(issue: BeadsIssue, message: string): void {
+    this.store.append(issue.id, { type: 'error', message, fatal: false })
   }
 
   private recordDecision(issue: BeadsIssue, decision: TriageDecision, questionId?: string): void {
@@ -350,12 +354,8 @@ export class Triage {
       await this.tracker.close(issue.id, decision.reason)
       return `closed ${issue.id}: ${decision.reason}`
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      this.store.append(issue.id, {
-        type: 'error',
-        message: `triage close ${issue.id} failed: ${message}`,
-        fatal: false,
-      })
+      const message = errMsg(err)
+      this.logError(issue, `triage close ${issue.id} failed: ${message}`)
       return `close ${issue.id} failed: ${message}`
     }
   }
@@ -366,13 +366,7 @@ export class Triage {
     try {
       gateRef = (await this.tracker.openGate(issue.id, question)).id
     } catch (err) {
-      this.store.append(issue.id, {
-        type: 'error',
-        message: `triage ask ${issue.id}: gate not opened: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        fatal: false,
-      })
+      this.logError(issue, `triage ask ${issue.id}: gate not opened: ${errMsg(err)}`)
     }
     this.store.append(issue.id, {
       type: 'question.asked',
@@ -388,13 +382,7 @@ export class Triage {
     try {
       await this.tracker.comment(issue.id, `amagi triage: skipped - ${decision.reason}`)
     } catch (err) {
-      this.store.append(issue.id, {
-        type: 'error',
-        message: `triage skip comment ${issue.id} failed: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        fatal: false,
-      })
+      this.logError(issue, `triage skip comment ${issue.id} failed: ${errMsg(err)}`)
     }
     return `skipped ${issue.id}: ${decision.reason}`
   }

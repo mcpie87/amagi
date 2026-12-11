@@ -1,7 +1,6 @@
 import type { AgentEvent } from '../../events.ts'
-import { CommandError, exec } from '../../exec.ts'
 import type { AgentProcess, AgentStartOptions, AgentUsage, Harness } from '../types.ts'
-import { renderToolResult, spawnAgent } from './spawn.ts'
+import { binOf, execList, renderToolResult, resultEvent, spawnHarness } from './spawn.ts'
 
 type OmpMessage = {
   type?: string
@@ -68,13 +67,7 @@ export class OmpTranslator {
         const failed = last?.stopReason === 'error'
         this.ok = !failed
         if (typeof last?.errorMessage === 'string') this.summary = last.errorMessage
-        return [
-          {
-            kind: 'result',
-            ok: this.ok,
-            ...(this.summary === null ? {} : { summary: this.summary }),
-          },
-        ]
+        return [resultEvent(this.ok, this.summary)]
       }
       default:
         return []
@@ -82,9 +75,7 @@ export class OmpTranslator {
   }
 
   finalize(): AgentEvent[] {
-    return [
-      { kind: 'result', ok: this.ok, ...(this.summary === null ? {} : { summary: this.summary }) },
-    ]
+    return [resultEvent(this.ok, this.summary)]
   }
 }
 export function parseOmpModels(stdout: string): string[] {
@@ -103,7 +94,7 @@ export class OmpHarness implements Harness {
   private readonly seat: string | undefined
 
   constructor(opts: OmpHarnessOptions = {}) {
-    this.bin = [opts.bin ?? 'omp'].flat()
+    this.bin = binOf(opts.bin, 'omp')
     this.seat = opts.seat
   }
 
@@ -115,10 +106,7 @@ export class OmpHarness implements Harness {
   }
 
   async listModels(): Promise<string[]> {
-    const cmd = [...this.bin, 'models', '--json']
-    const result = await exec(cmd)
-    if (result.exitCode !== 0) throw new CommandError(cmd, result)
-    return parseOmpModels(result.stdout)
+    return execList(this.bin, ['models', '--json'], parseOmpModels)
   }
 
   async listEfforts(): Promise<string[]> {
@@ -139,15 +127,9 @@ export class OmpHarness implements Harness {
   }
 
   private spawn(argv: string[], opts: AgentStartOptions): AgentProcess {
-    const seat = opts.seat === null ? null : (opts.seat ?? this.seat ?? this.kind)
-    opts = { ...opts, seat }
     const translator = new OmpTranslator()
-    return spawnAgent(argv, opts, translator, {
-      seat,
+    return spawnHarness(argv, opts, this.seat, this.kind, translator, {
       finalize: () => translator.finalize(),
-      model: () => opts.model ?? null,
-      effort: opts.effort ?? null,
-      stdin: opts.prompt,
     })
   }
 }

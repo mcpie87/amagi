@@ -1,3 +1,4 @@
+import { changesSinceBase } from './base-diff.ts'
 import { isForgeAuthError } from './drivers/forge-api.ts'
 import {
   amagiLabels,
@@ -10,18 +11,17 @@ import { PROPOSED_LABEL } from './drivers/tracker/beads.ts'
 import type { Tracker, TrackerTask } from './drivers/types.ts'
 import { errMsg } from './errors.ts'
 import type { Exec } from './exec.ts'
-import { changesSinceBase, formatPrBody, withAgentSections } from './pr-body.ts'
 import { prTitle } from './prompt.ts'
 import {
   type AgentRunDeps,
   LeaseLostError,
   type TaskBudget,
   throwIfCancelled,
-} from './runner-agent.ts'
+} from './runner-agent-types.ts'
 import type { ReviewPrSummary } from './runner-review.ts'
 import type { NodeTaskWorkspace } from './task-workspace.ts'
 import { withVerdictLine } from './verdict.ts'
-import type { WorkflowCustomRoute, WorkflowCustomStep, WorkflowNode } from './workflow.ts'
+import type { WorkflowCustomRoute, WorkflowCustomStep, WorkflowNode } from './workflow-schema.ts'
 
 export type PullRequestDeps = AgentRunDeps & {
   tracker: Tracker
@@ -152,9 +152,6 @@ export async function openPullRequest(
   workspace: NodeTaskWorkspace,
   branch: string,
   budget: TaskBudget,
-  model: string | null,
-  effort: string | null,
-  fallbackSummary?: string | null,
   reviewSummary?: ReviewPrSummary | null,
   publishExec?: Exec,
 ): Promise<void> {
@@ -184,32 +181,6 @@ export async function openPullRequest(
     )
     return
   }
-  // The agent may have appended a how-to-use section to the task description
-  // while implementing; re-read it so the PR body is not built from the stale
-  // claim. Best effort: a failed re-read falls back to the claimed task.
-  let current = task
-  try {
-    current = (await deps.tracker.get(task.id)) ?? task
-  } catch {
-    current = task
-  }
-  let summary = fallbackSummary
-  const sections = withAgentSections(current.description, fallbackSummary)
-  if (sections !== null) {
-    summary = sections.summary
-    current = { ...current, description: sections.description }
-    if (deps.tracker.capabilities.edit) {
-      try {
-        await deps.tracker.updateTask(task.id, { description: sections.description })
-      } catch (err) {
-        store.append(task.id, {
-          type: 'error',
-          message: `writing the PR sections into ${task.id} failed: ${errMsg(err)}`,
-          fatal: false,
-        })
-      }
-    }
-  }
   throwIfCancelled(deps, task.id)
   const { workflow } = deps
   const opts: CreatePrOptions = {
@@ -217,28 +188,9 @@ export async function openPullRequest(
     branch,
     base: config.repo.baseBranch,
     remote: config.forge.remote,
-    title: prTitle(current),
-    body: formatPrBody(
-      current,
-      changes,
-      {
-        harness: config.harness.implement.kind,
-        // Fall back to the configured implement model/effort when the run
-        // reports none (fix/resume rounds do not carry one), mirroring the
-        // comment footer so the PR body always carries the same provenance.
-        model: model ?? config.harness.implement.model ?? null,
-        effort: effort ?? config.harness.implement.effort ?? null,
-      },
-      summary,
-      reviewSummary === undefined || reviewSummary === null
-        ? undefined
-        : {
-            followUps: reviewSummary.followUps,
-            proposalCreationSupported: reviewSummary.proposalCreationSupported,
-            history: reviewSummary.history,
-          },
-    ),
-    labels: amagiLabels(current.type),
+    title: prTitle(task),
+    body: task.description,
+    labels: amagiLabels(task.type),
   }
   const notes = await deps.workflowSummary(
     task.id,

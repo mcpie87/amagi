@@ -51,12 +51,12 @@ describe('commitMessage', () => {
 describe('agentCommitMessage', () => {
   test('reads the fenced block under the Commit message heading', () => {
     const final =
-      'Summary.\n\n### Conclusion\n\n- a.ts\n\n### Commit message\n\n```text\n[WEWAI-1] Temat\n\n- zmiana\n```\n\nVerdict: review'
+      'Summary.\n\n### Details\n\n- a.ts\n\n### Commit message\n\n```text\n[WEWAI-1] Temat\n\n- zmiana\n```\n\nVerdict: review'
     expect(agentCommitMessage(final)).toBe('[WEWAI-1] Temat\n\n- zmiana')
   })
 
   test('is null without the section or with an empty block', () => {
-    expect(agentCommitMessage('Summary.\n\n### Conclusion\n\n- a.ts')).toBeNull()
+    expect(agentCommitMessage('Summary.\n\n### Details\n\n- a.ts')).toBeNull()
     expect(agentCommitMessage('### Commit message\n\n```\n\n```')).toBeNull()
     expect(agentCommitMessage(null)).toBeNull()
   })
@@ -65,13 +65,13 @@ describe('agentCommitMessage', () => {
 describe('commitSummary', () => {
   test('keeps the opening summary, dropping the sections and the verdict line', () => {
     const final =
-      'Readers were never greeted.\nAdds `hello.txt`.\n\nVerdict: close-task\n\n### Conclusion\n\n- hello.txt: new'
+      'Readers were never greeted.\nAdds `hello.txt`.\n\nVerdict: close-task\n\n### Details\n\n- hello.txt: new'
     expect(commitSummary(final)).toBe('Readers were never greeted.\nAdds `hello.txt`.')
   })
 
   test('falls back to a placeholder when the agent reported nothing', () => {
     expect(commitSummary(null)).not.toBe('')
-    expect(commitSummary('### Conclusion\n\nx')).not.toBe('')
+    expect(commitSummary('### Details\n\nx')).not.toBe('')
   })
 })
 
@@ -130,24 +130,16 @@ describe('implementSystemPrompt', () => {
     expect(prompt).toContain('Dependency changes are allowed')
   })
 
-  test('tells the agent to document how to use new user-facing features', () => {
-    const prompt = implementSystemPrompt({ task: task('Add a flag'), worktree: '/wt', branch: 'b' })
-    expect(prompt).toContain('user-facing feature')
-    expect(prompt).toContain('### How to use')
-    expect(prompt).toContain('final message')
-  })
-
   test('tells the agent not to pipe check or lint output through head/tail', () => {
     const prompt = implementSystemPrompt({ task: task('Add a flag'), worktree: '/wt', branch: 'b' })
     expect(prompt).toContain('Never pipe check or lint output through head/tail')
     expect(prompt).toContain('Redirect to a file instead')
   })
 
-  test('keeps the agent off bd: the issue text is embedded and sections are written back', () => {
+  test('keeps the agent off bd: the issue text is embedded', () => {
     const prompt = implementSystemPrompt({ task: task('Add a flag'), worktree: '/wt', branch: 'b' })
     expect(prompt).toContain('Never edit issues with the tracker CLI (bd)')
     expect(prompt).toContain('embedded in the')
-    expect(prompt).toContain('writes the sections')
   })
 
   test('a clean tree is not a valid outcome for investigation-style tasks', () => {
@@ -156,21 +148,19 @@ describe('implementSystemPrompt', () => {
     expect(prompt).toContain('clean working tree is not a valid outcome')
   })
 
-  test('asks for a mandatory conclusion in the final message, written against the real diff', () => {
+  test('asks for a summary and verdict in the final message, with no PR-only sections', () => {
     const prompt = implementSystemPrompt({ task: task('Add a flag'), worktree: '/wt', branch: 'b' })
-    expect(prompt).toContain('### Conclusion')
     expect(prompt).toContain('Verdict: <label>')
     expect(prompt).toContain('`close-task`')
-    expect(prompt).toContain('git diff --stat <base>')
-    expect(prompt).toContain('file by file')
-    expect(prompt).toContain('Whenever the summary or Conclusion refers to more than one file')
+    expect(prompt).toContain('Whenever the summary refers to more than one file')
     expect(prompt).toContain('bullet list with one file per line')
     expect(prompt).toContain('Never join multiple file paths with commas in a sentence')
-    expect(prompt).toContain('mandatory')
-    expect(prompt).toContain('deviations from')
+    expect(prompt).toContain('mandatory verdict line')
     expect(prompt).toContain('tests you added or adjusted support it')
     expect(prompt).toContain('Leave verification out of the whole message')
     expect(prompt).not.toContain('### Verification')
+    expect(prompt).not.toContain('### Conclusion')
+    expect(prompt).not.toContain('### How to use')
   })
 })
 
@@ -187,7 +177,7 @@ test('fixChecksPrompt names the protected tooling that blocked publication', () 
 
 test('fixChecksPrompt asks for the whole-task final message again, not the fix delta', () => {
   const prompt = fixChecksPrompt([{ command: 'just check', exitCode: 1, output: 'failed' }])
-  expect(prompt).toContain('replaces your earlier one as the commit and PR summary')
+  expect(prompt).toContain('replaces your earlier one as the commit summary')
   expect(prompt).toContain('not only this fix')
 })
 

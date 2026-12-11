@@ -1,37 +1,25 @@
-import { agentLogKey, agentLogStore } from '@amagi/core/agent-log'
 import { errMsg } from '@amagi/core/errors'
 import type { ReadyTask, RunnerStatus } from '@amagi/core/run-service'
-import { type ProjectedTask, reviewBadge, type Stage } from '@amagi/core/view'
+import type { ProjectedTask, Stage } from '@amagi/core/view'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { apiBase, getTrackerList } from '../api.ts'
-import { Badge, PrStatusChip } from '../badges.tsx'
-import { fmtAgo, fmtElapsed, fmtRetryIn } from '../format.ts'
+import { useEffect, useMemo, useState } from 'react'
+import { getTrackerList } from '../api.ts'
 import { tasksRoute } from '../routes.tsx'
 import { type RepoInfo, useDashboard, useRepoSnapshots } from '../store.tsx'
-import { EmptyState } from '../ui.tsx'
-import { IssueCloseButton } from './issue-close.tsx'
+import { EmptyState, useNow } from '../ui.tsx'
 import type { Issue } from './issue-model.ts'
 import { NewTaskView } from './new-task.tsx'
 import { ProposalsInbox } from './proposals.tsx'
+import { fetchJson as getJson } from './settings-ui.tsx'
 import { type BoardCard, type BoardSource, buildBoard, type EpicChip } from './task-board.ts'
 import { TaskDetail } from './task-detail.tsx'
+import { EpicChipView, STAGE_ACCENT, TaskRow } from './task-row.tsx'
 import { WorkersPanel } from './workers.tsx'
 
 /** Re-read the visible repositories at this cadence; the current repository also streams its runs. */
 const POLL_MS = 5000
 /** Done shows this many of its most recent tasks until "show all". */
 const DONE_RECENT = 8
-
-const STAGE_ACCENT: Record<Stage, string> = {
-  Backlog: 'bg-fg-faint',
-  Ready: 'bg-neutral-ink',
-  Running: 'bg-blue-ink',
-  Review: 'bg-violet-ink',
-  'Needs you': 'bg-red-ink',
-  'PR open': 'bg-sky-ink',
-  Done: 'bg-emerald-ink',
-}
 
 /** List order: what needs a human first, finished work last. */
 const LIST_ORDER: readonly Stage[] = [
@@ -43,8 +31,6 @@ const LIST_ORDER: readonly Stage[] = [
   'Backlog',
   'Done',
 ]
-
-const REVIEW_TONE = { ok: 'text-emerald-ink', warn: 'text-amber-ink', active: 'text-violet-ink' }
 
 type TasksSearch = {
   issue?: string
@@ -76,15 +62,6 @@ type RepoLoad = {
 }
 
 type Load = { ok: true; data: RepoLoad } | { ok: false; error: string }
-
-async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(`${apiBase}${path}`)
-  if (!res.ok) {
-    const body = (await res.json().catch(() => null)) as { error?: string } | null
-    throw new Error(body?.error ?? `HTTP ${res.status}`)
-  }
-  return (await res.json()) as T
-}
 
 async function loadRepo(key: string): Promise<RepoLoad> {
   const [issues, ready, tasks, runner, eligible] = await Promise.all([
@@ -133,189 +110,6 @@ function useRepoLoads(repos: RepoInfo[] | null, refresh: number): Record<string,
   return loads
 }
 
-/** The newest non-blank line of a running task's agent log; only the selected repo streams one. */
-function LiveActivity({
-  repo,
-  taskId,
-  attempt,
-}: {
-  repo: string
-  taskId: string
-  attempt: number
-}) {
-  const key = agentLogKey(repo, taskId, attempt)
-  useSyncExternalStore(
-    (listener) => agentLogStore.subscribe(key, listener),
-    () => agentLogStore.get(key).version,
-  )
-  const buffer = agentLogStore.get(key)
-  let line: string | undefined
-  for (let i = buffer.length - 1; i >= 0 && i >= buffer.length - 20; i--) {
-    const text = buffer.at(i)?.text.trim()
-    if (text) {
-      line = text
-      break
-    }
-  }
-  if (line === undefined) return null
-  return <span className="mt-1 block truncate font-mono text-xs text-fg-faint">{line}</span>
-}
-
-function TaskRow({
-  card,
-  now,
-  active,
-  live,
-  onOpen,
-}: {
-  card: BoardCard
-  now: number
-  active: boolean
-  live: boolean
-  onOpen: () => void
-}) {
-  const { id, title, priority, task, stage, repo, runner } = card
-  const review = task === null ? null : reviewBadge(task)
-  const worker = [runner?.workerName, runner?.seat]
-    .filter((part): part is string => Boolean(part))
-    .join(' · ')
-  const note =
-    stage === 'Needs you' && task?.statusReason
-      ? {
-          text: task.statusReason.startsWith('review ended unresolved (')
-            ? `Review stopped${task.statusReason.includes('(tokens)') ? ': token budget exhausted' : ''}; unresolved findings need review`
-            : task.statusReason,
-          tone: 'text-red-ink',
-        }
-      : task?.state === 'retrying'
-        ? {
-            text:
-              task.retryAt !== null ? `retries in ${fmtRetryIn(task.retryAt)}` : 'retry pending',
-            tone: 'text-orange-ink',
-          }
-        : stage === 'Ready' && card.claimSkip !== undefined
-          ? { text: `${card.claimSkip.state}: ${card.claimSkip.reason}`, tone: 'text-fg-muted' }
-          : review !== null
-            ? { text: review.text, tone: REVIEW_TONE[review.tone] }
-            : worker !== ''
-              ? { text: worker, tone: 'text-fg-muted' }
-              : null
-  return (
-    <li
-      className={`border-l-2 ${
-        active ? 'border-accent bg-raised' : 'border-transparent hover:bg-raised/60'
-      }`}
-    >
-      <button
-        type="button"
-        aria-current={active ? 'true' : undefined}
-        onClick={onOpen}
-        className="block w-full px-3 py-2.5 text-left"
-      >
-        <span className="flex items-baseline gap-2">
-          <span
-            aria-hidden
-            className={`size-2 shrink-0 self-center rounded-full ${STAGE_ACCENT[stage]}`}
-          />
-          <span
-            className={`min-w-0 flex-1 truncate ${active ? 'font-semibold text-fg-strong' : 'font-medium'}`}
-          >
-            {title}
-          </span>
-          {task !== null && (
-            <span className="shrink-0 text-xs tabular-nums text-fg-faint">
-              {stage === 'Running' ? fmtElapsed(now - task.createdAt) : fmtAgo(task.updatedAt)}
-            </span>
-          )}
-        </span>
-        <span className="mt-0.5 flex items-center gap-2 pl-4 text-xs text-fg-faint">
-          <span className="max-w-[40%] truncate text-fg-muted">{repo.name}</span>
-          {task?.tracker !== 'amagi' && <span className="shrink-0">{id}</span>}
-          {priority !== null && <span className="shrink-0">P{priority}</span>}
-          {card.epicTitle !== null && <span className="min-w-0 truncate">{card.epicTitle}</span>}
-          {task !== null && (
-            <span className="ml-auto shrink-0">
-              <Badge state={task.state} />
-            </span>
-          )}
-        </span>
-        {note !== null && (
-          <span className={`mt-0.5 block truncate pl-4 text-xs ${note.tone}`}>{note.text}</span>
-        )}
-        {live && stage === 'Running' && task !== null && (
-          <span className="block pl-4">
-            <LiveActivity repo={repo.key} taskId={id} attempt={task.attempt} />
-          </span>
-        )}
-      </button>
-      {task !== null && task.prUrl !== null && (
-        <div className="flex flex-wrap items-center gap-2 pb-2 pl-7 pr-3 text-xs">
-          <a
-            href={task.prUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="text-sky-ink hover:underline"
-          >
-            PR{task.prNumber === null ? '' : ` #${task.prNumber}`}
-          </a>
-          {task.checks !== null && task.checksOk !== null && (
-            <span className={task.checksOk ? 'text-emerald-ink' : 'text-red-ink'}>
-              {task.checksOk
-                ? task.checks.length === 0
-                  ? 'worktree safe'
-                  : 'checks passed'
-                : 'verification failed'}
-            </span>
-          )}
-          {task.prMergeStatus !== null && task.prMergeStatus !== 'unknown' && (
-            <PrStatusChip status={task.prMergeStatus} />
-          )}
-        </div>
-      )}
-    </li>
-  )
-}
-
-function EpicChipView({
-  epic,
-  active,
-  onPick,
-  onClosed,
-}: {
-  epic: EpicChip
-  active: boolean
-  onPick: () => void
-  onClosed: () => void
-}) {
-  return (
-    <div
-      className={`flex items-center gap-2 rounded-full border px-3 py-1 text-sm ${
-        active ? 'border-accent bg-raised' : 'border-line-strong bg-surface'
-      }`}
-    >
-      <button
-        type="button"
-        aria-pressed={active}
-        onClick={onPick}
-        className="flex min-w-0 items-center gap-2 hover:text-sky-ink"
-      >
-        <span className="max-w-[18rem] truncate font-medium">{epic.title}</span>
-        <span className="shrink-0 text-xs tabular-nums text-fg-faint">
-          {epic.closed}/{epic.total}
-        </span>
-      </button>
-      {epic.eligible && (
-        <IssueCloseButton
-          repo={epic.repo.key}
-          issue={{ id: epic.id, title: epic.title }}
-          action="done"
-          onClosed={onClosed}
-        />
-      )}
-    </div>
-  )
-}
-
 export function TasksView() {
   const { tab } = useSearch({ from: tasksRoute.id })
   return tab === undefined ? <TaskList /> : <NewTaskView />
@@ -345,11 +139,7 @@ function TaskList() {
   const [query, setQuery] = useState('')
   const [showAllDone, setShowAllDone] = useState(false)
   const [stageFilter, setStageFilter] = useState<'All' | Stage>('All')
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
+  const now = useNow()
   const refreshAll = () => setRefresh((value) => value + 1)
 
   const { cards, epics, errors } = useMemo(() => {

@@ -1,3 +1,4 @@
+import type { StoredEvent } from '@amagi/core/events'
 import { fmtDuration, fmtTokens } from '@amagi/core/format'
 import type { DashboardState } from '@amagi/core/view'
 import { Link } from '@tanstack/react-router'
@@ -15,274 +16,78 @@ type ActivityItem = {
   tone: 'normal' | 'red' | 'amber' | 'green'
 }
 
+type FeedEntry = [text: string, icon: IconName, tone?: ActivityItem['tone']]
+type FeedHandlers = {
+  [K in StoredEvent['type']]?: (event: Extract<StoredEvent, { type: K }>) => FeedEntry
+}
+
 /** Fold the event log into a human-readable feed; agent.stream lines are skipped as noise. */
+const FEED: FeedHandlers = {
+  'task.claimed': (e) => [`claimed "${e.title}"`, 'runs'],
+  'claim.rejected': (e) => [`claim rejected: ${e.reason}`, 'close', 'red'],
+  'task.state': (e) => [`${e.from ?? '?'} \u2192 ${e.to}`, 'arrow'],
+  'task.reclaimed': () => ['reclaimed', 'refresh'],
+  'worktree.created': (e) => [`worktree created (${e.branch ?? 'detached'})`, 'branch'],
+  'setup.finished': (e) => [
+    `setup ${e.exitCode === 0 ? 'finished' : `failed (exit ${e.exitCode})`} in ${fmtDuration(e.durationMs)}`,
+    'clock',
+    e.exitCode === 0 ? 'normal' : 'red',
+  ],
+  'worktree.removed': () => ['worktree removed', 'branch'],
+  'chat.message': (e) => [`chat: ${e.text}`, 'agent'],
+  'agent.started': (e) => [
+    `agent started (${e.profile ? `${e.profile}, ` : ''}${e.harness}${e.model ? `, ${e.model}` : ''}, ${e.role})`,
+    'agent',
+  ],
+  'agent.exited': (e) => [
+    `agent exited (code ${e.exitCode})`,
+    'clock',
+    e.exitCode === 0 ? 'green' : 'red',
+  ],
+  'workflow.intervention': (e) => [`${e.phase} ${e.action} by the operator`, 'agent'],
+  'checks.finished': (e) => [
+    `checks ${e.ok ? 'passed' : 'failed'} (${e.results.length})`,
+    'check',
+    e.ok ? 'green' : 'red',
+  ],
+  'commit.created': (e) => [`commit ${e.sha.slice(0, 7)}`, 'branch'],
+  'pr.created': (e) => [`PR #${e.number} opened`, 'external', 'green'],
+  'pr.closed': (e) => [e.reason, 'close', 'amber'],
+  'git.blocked': (e) => [`git write blocked: git ${e.argv.join(' ')}`, 'close', 'red'],
+  'git.bypassed': (e) => [`git write past the shim: ${e.entries.join('; ')}`, 'close', 'red'],
+  'question.asked': (e) => [`asked: ${e.question}`, 'inbox', 'amber'],
+  'question.answered': (e) => [`answered (${e.via}): ${e.answer}`, 'inbox', 'green'],
+  'question.timedout': () => ['question timed out', 'clock', 'red'],
+  'question.parked': () => ['question parked', 'inbox', 'amber'],
+  'retry.scheduled': (e) => [
+    `retry #${e.attempt} in ${(e.delayMs / 1000).toFixed(0)}s`,
+    'refresh',
+    'amber',
+  ],
+  'retry.filed_as_error': (e) => [`error filed as task ${e.errorTaskId}`, 'refresh', 'amber'],
+  'run.restarted': (e) => [
+    `context restart #${e.restart} (peak ${fmtTokens(e.contextTokens)})`,
+    'refresh',
+    'amber',
+  ],
+  'notify.sent': (e) => [`notified via ${e.channel}: ${e.title}`, 'activity'],
+  error: (e) => [`error: ${e.message}`, 'close', 'red'],
+}
+
 function activityItems(state: DashboardState): ActivityItem[] {
   const items: ActivityItem[] = []
   for (const event of state.events) {
-    switch (event.type) {
-      case 'task.claimed':
-        items.push({
-          key: `c${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `claimed "${event.title}"`,
-          icon: 'runs',
-          tone: 'normal',
-        })
-        break
-      case 'claim.rejected':
-        items.push({
-          key: `r${event.seq}`,
-          ts: event.ts,
-          taskId: null,
-          text: `claim rejected: ${event.reason}`,
-          icon: 'close',
-          tone: 'red',
-        })
-        break
-      case 'task.state':
-        items.push({
-          key: `s${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `${event.from ?? '?'} → ${event.to}`,
-          icon: 'arrow',
-          tone: 'normal',
-        })
-        break
-      case 'task.reclaimed':
-        items.push({
-          key: `tr${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: 'reclaimed',
-          icon: 'refresh',
-          tone: 'normal',
-        })
-        break
-      case 'worktree.created':
-        items.push({
-          key: `w${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `worktree created (${event.branch ?? 'detached'})`,
-          icon: 'branch',
-          tone: 'normal',
-        })
-        break
-      case 'setup.finished':
-        items.push({
-          key: `su${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `setup ${event.exitCode === 0 ? 'finished' : `failed (exit ${event.exitCode})`} in ${fmtDuration(event.durationMs)}`,
-          icon: 'clock',
-          tone: event.exitCode === 0 ? 'normal' : 'red',
-        })
-        break
-      case 'worktree.removed':
-        items.push({
-          key: `wr${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: 'worktree removed',
-          icon: 'branch',
-          tone: 'normal',
-        })
-        break
-      case 'chat.message':
-        items.push({
-          key: `m${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `chat: ${event.text}`,
-          icon: 'agent',
-          tone: 'normal',
-        })
-        break
-      case 'agent.started':
-        items.push({
-          key: `a${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `agent started (${event.profile ? `${event.profile}, ` : ''}${event.harness}${event.model ? `, ${event.model}` : ''}, ${event.role})`,
-          icon: 'agent',
-          tone: 'normal',
-        })
-        break
-      case 'agent.exited':
-        items.push({
-          key: `x${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `agent exited (code ${event.exitCode})`,
-          icon: 'clock',
-          tone: event.exitCode === 0 ? 'green' : 'red',
-        })
-        break
-      case 'workflow.intervention':
-        items.push({
-          key: `wi${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `${event.phase} ${event.action} by the operator`,
-          icon: 'agent',
-          tone: 'normal',
-        })
-        break
-      case 'checks.finished':
-        items.push({
-          key: `k${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `checks ${event.ok ? 'passed' : 'failed'} (${event.results.length})`,
-          icon: 'check',
-          tone: event.ok ? 'green' : 'red',
-        })
-        break
-      case 'commit.created':
-        items.push({
-          key: `cm${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `commit ${event.sha.slice(0, 7)}`,
-          icon: 'branch',
-          tone: 'normal',
-        })
-        break
-      case 'pr.created':
-        items.push({
-          key: `p${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `PR #${event.number} opened`,
-          icon: 'external',
-          tone: 'green',
-        })
-        break
-      case 'pr.closed':
-        items.push({
-          key: `pc${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: event.reason,
-          icon: 'close',
-          tone: 'amber',
-        })
-        break
-      case 'git.blocked':
-        items.push({
-          key: `gb${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `git write blocked: git ${event.argv.join(' ')}`,
-          icon: 'close',
-          tone: 'red',
-        })
-        break
-      case 'git.bypassed':
-        items.push({
-          key: `gx${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `git write past the shim: ${event.entries.join('; ')}`,
-          icon: 'close',
-          tone: 'red',
-        })
-        break
-      case 'question.asked':
-        items.push({
-          key: `q${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `asked: ${event.question}`,
-          icon: 'inbox',
-          tone: 'amber',
-        })
-        break
-      case 'question.answered':
-        items.push({
-          key: `qa${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `answered (${event.via}): ${event.answer}`,
-          icon: 'inbox',
-          tone: 'green',
-        })
-        break
-      case 'question.timedout':
-        items.push({
-          key: `qt${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: 'question timed out',
-          icon: 'clock',
-          tone: 'red',
-        })
-        break
-      case 'question.parked':
-        items.push({
-          key: `qp${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: 'question parked',
-          icon: 'inbox',
-          tone: 'amber',
-        })
-        break
-      case 'retry.scheduled':
-        items.push({
-          key: `y${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `retry #${event.attempt} in ${(event.delayMs / 1000).toFixed(0)}s`,
-          icon: 'refresh',
-          tone: 'amber',
-        })
-        break
-      case 'retry.filed_as_error':
-        items.push({
-          key: `y${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `error filed as task ${event.errorTaskId}`,
-          icon: 'refresh',
-          tone: 'amber',
-        })
-        break
-      case 'run.restarted':
-        items.push({
-          key: `rr${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `context restart #${event.restart} (peak ${fmtTokens(event.contextTokens)})`,
-          icon: 'refresh',
-          tone: 'amber',
-        })
-        break
-      case 'notify.sent':
-        items.push({
-          key: `n${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `notified via ${event.channel}: ${event.title}`,
-          icon: 'activity',
-          tone: 'normal',
-        })
-        break
-      case 'error':
-        items.push({
-          key: `e${event.seq}`,
-          ts: event.ts,
-          taskId: event.taskId,
-          text: `error: ${event.message}`,
-          icon: 'close',
-          tone: 'red',
-        })
-        break
-      case 'agent.stream':
-        break
-    }
+    const describe = FEED[event.type] as ((e: StoredEvent) => FeedEntry) | undefined
+    if (describe === undefined) continue
+    const [text, icon, tone = 'normal'] = describe(event)
+    items.push({
+      key: `e${event.seq}`,
+      ts: event.ts,
+      taskId: 'taskId' in event ? event.taskId : null,
+      text,
+      icon,
+      tone,
+    })
   }
   return items.reverse().slice(0, 200)
 }

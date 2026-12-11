@@ -1,10 +1,11 @@
 import { PROPOSED_LABEL } from '@amagi/core/beads-labels'
 import { errMsg } from '@amagi/core/errors'
 import { useEffect, useState } from 'react'
-import { apiBase, getTrackerList } from '../api.ts'
+import { getTrackerList } from '../api.ts'
 import { Markdown } from '../markdown.tsx'
 import type { RepoInfo } from '../store.tsx'
 import type { Issue } from './issue-model.ts'
+import { sendJson } from './settings-ui.tsx'
 
 type Proposal = Issue & { repo: RepoInfo }
 
@@ -55,15 +56,11 @@ export function ProposalsInbox({
   }, [repos, refresh])
 
   const act = async (proposal: Proposal, operation: 'accept' | 'dismiss', payload: unknown) => {
-    const response = await fetch(
-      `${apiBase}/api/repos/${proposal.repo.key}/issues/${proposal.id}${operation === 'dismiss' ? '/close' : ''}`,
-      {
-        method: operation === 'dismiss' ? 'POST' : 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      },
+    await sendJson(
+      operation === 'dismiss' ? 'POST' : 'PATCH',
+      `/api/repos/${proposal.repo.key}/issues/${proposal.id}${operation === 'dismiss' ? '/close' : ''}`,
+      payload,
     )
-    if (!response.ok) throw new Error((await response.json()).error ?? `HTTP ${response.status}`)
     onChanged()
   }
 

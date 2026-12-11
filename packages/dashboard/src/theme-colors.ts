@@ -38,61 +38,22 @@ export type ThemeDefinition = {
   source?: string
 }
 
+const palette = (values: string): ThemeColors =>
+  Object.fromEntries(
+    THEME_COLOR_ROLES.map(({ key }, index) => [key, values.split(/\s+/)[index]]),
+  ) as ThemeColors
+
 export const DEFAULT_THEME_COLORS: Record<ThemeVariant, ThemeColors> = {
-  dark: {
-    app: '#282828',
-    sidebar: '#1d2021',
-    sunken: '#1d2021',
-    surface: '#282828',
-    raised: '#3c3836',
-    'raised-strong': '#504945',
-    line: '#3c3836',
-    'line-strong': '#504945',
-    'fg-strong': '#fbf1c7',
-    fg: '#ebdbb2',
-    'fg-muted': '#d5c4a1',
-    'fg-faint': '#bdae93',
-    'fg-dim': '#928374',
-    'on-solid': '#282828',
-    accent: '#fabd2f',
-    'neutral-ink': '#d5c4a1',
-    'sky-ink': '#8ec07c',
-    'blue-ink': '#83a598',
-    'amber-ink': '#fabd2f',
-    'violet-ink': '#d3869b',
-    'cyan-ink': '#8ec07c',
-    'orange-ink': '#fe8019',
-    'emerald-ink': '#b8bb26',
-    'red-ink': '#fb4934',
-    'teal-ink': '#8ec07c',
-  },
-  light: {
-    app: '#fdf6e3',
-    sidebar: '#eee8d5',
-    sunken: '#eee8d5',
-    surface: '#fdf6e3',
-    raised: '#eee8d5',
-    'raised-strong': '#d6cfba',
-    line: '#eee8d5',
-    'line-strong': '#d6cfba',
-    'fg-strong': '#073642',
-    fg: '#586e75',
-    'fg-muted': '#657b83',
-    'fg-faint': '#839496',
-    'fg-dim': '#93a1a1',
-    'on-solid': '#fdf6e3',
-    accent: '#268bd2',
-    'neutral-ink': '#586e75',
-    'sky-ink': '#2aa198',
-    'blue-ink': '#268bd2',
-    'amber-ink': '#b58900',
-    'violet-ink': '#6c71c4',
-    'cyan-ink': '#2aa198',
-    'orange-ink': '#cb4b16',
-    'emerald-ink': '#859900',
-    'red-ink': '#dc322f',
-    'teal-ink': '#2aa198',
-  },
+  dark: palette(`#282828 #1d2021 #1d2021 #282828 #3c3836
+#504945 #3c3836 #504945 #fbf1c7 #ebdbb2
+#d5c4a1 #bdae93 #928374 #282828 #fabd2f
+#d5c4a1 #8ec07c #83a598 #fabd2f #d3869b
+#8ec07c #fe8019 #b8bb26 #fb4934 #8ec07c`),
+  light: palette(`#fdf6e3 #eee8d5 #eee8d5 #fdf6e3 #eee8d5
+#d6cfba #eee8d5 #d6cfba #073642 #586e75
+#657b83 #839496 #93a1a1 #fdf6e3 #268bd2
+#586e75 #2aa198 #268bd2 #b58900 #6c71c4
+#2aa198 #cb4b16 #859900 #dc322f #2aa198`),
 }
 
 export const NEUTRAL_THEME: ThemeDefinition = {
@@ -100,65 +61,20 @@ export const NEUTRAL_THEME: ThemeDefinition = {
   name: 'Neutral dark',
   variants: {
     light: DEFAULT_THEME_COLORS.light,
-    dark: {
-      app: '#18181b',
-      sidebar: '#111113',
-      sunken: '#111113',
-      surface: '#202024',
-      raised: '#2c2c31',
-      'raised-strong': '#3b3b42',
-      line: '#323238',
-      'line-strong': '#484850',
-      'fg-strong': '#fafafa',
-      fg: '#e4e4e7',
-      'fg-muted': '#b8b8c0',
-      'fg-faint': '#a1a1aa',
-      'fg-dim': '#858590',
-      'on-solid': '#18181b',
-      accent: '#8ab4f8',
-      'neutral-ink': '#b8b8c0',
-      'sky-ink': '#7dd3fc',
-      'blue-ink': '#8ab4f8',
-      'amber-ink': '#fbbf24',
-      'violet-ink': '#c4a5fd',
-      'cyan-ink': '#67e8f9',
-      'orange-ink': '#fb923c',
-      'emerald-ink': '#6ee7a0',
-      'red-ink': '#f87171',
-      'teal-ink': '#5eead4',
-    },
+    dark: palette(`#18181b #111113 #111113 #202024 #2c2c31
+#3b3b42 #323238 #484850 #fafafa #e4e4e7
+#b8b8c0 #a1a1aa #858590 #18181b #8ab4f8
+#b8b8c0 #7dd3fc #8ab4f8 #fbbf24 #c4a5fd
+#67e8f9 #fb923c #6ee7a0 #f87171 #5eead4`),
   },
 }
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i
-const BASE16_KEYS = [
-  'base00',
-  'base01',
-  'base02',
-  'base03',
-  'base04',
-  'base05',
-  'base06',
-  'base07',
-  'base08',
-  'base09',
-  'base0A',
-  'base0B',
-  'base0C',
-  'base0D',
-  'base0E',
-  'base0F',
-] as const
-const BASE24_KEYS = [
-  'base10',
-  'base11',
-  'base12',
-  'base13',
-  'base14',
-  'base15',
-  'base16',
-  'base17',
-] as const
+const BASE16_KEYS = Array.from(
+  { length: 16 },
+  (_, i) => `base${i.toString(16).toUpperCase().padStart(2, '0')}`,
+)
+const BASE24_KEYS = Array.from({ length: 8 }, (_, i) => `base1${i}`)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -239,8 +155,7 @@ function paletteFromYaml(text: string): {
   if (missing.length > 0) throw new Error(`missing Base16 colors: ${missing.join(', ')}`)
 
   const requestedVariant = metadata.variant?.toLowerCase()
-  const background = palette.base00
-  if (background === undefined) throw new Error('missing Base16 colors: base00')
+  const background = palette.base00 as string
   const variant =
     requestedVariant === 'light' || requestedVariant === 'dark'
       ? requestedVariant
@@ -310,11 +225,9 @@ export function parseThemeImport(text: string, id: string, source?: string): The
   }
 
   const { name, variant, palette } = paletteFromYaml(trimmed)
-  const other: ThemeVariant = variant === 'dark' ? 'light' : 'dark'
   const variants: Record<ThemeVariant, ThemeColors> = {
     ...DEFAULT_THEME_COLORS,
     [variant]: roleColors(palette, variant),
-    [other]: DEFAULT_THEME_COLORS[other],
   }
   return { id, name, variants, ...(source === undefined ? {} : { source }) }
 }

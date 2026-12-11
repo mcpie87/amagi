@@ -3,32 +3,48 @@ import { TaskWorkflow } from '@amagi/core/workflow'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { copyWorkflowSteps } from './workflow-copy.ts'
-import { readWorkflow, WorkflowGraphEditor, workflowCounts } from './workflow-fields.tsx'
+import { WorkflowGraphEditor } from './workflow-fields.tsx'
+import { readWorkflow, type WorkflowDraft, workflowCounts } from './workflow-model.ts'
 import { newTaskWorkflow } from './workflow-templates.ts'
 
+const ID_A = '00000000-0000-4000-8000-000000000001'
+const ID_B = '00000000-0000-4000-8000-000000000002'
+const ID_C = '00000000-0000-4000-8000-000000000003'
+const ID_D = '00000000-0000-4000-8000-000000000004'
+
+type DraftStep = NonNullable<WorkflowDraft['graph']['steps']>[number]
+
+function editorStep(patch: Partial<DraftStep>): DraftStep {
+  return { id: ID_A, title: 'Step', prompt: '', position: { x: 0, y: 0 }, ...patch } as DraftStep
+}
+
+function savedWorkflow(draft: WorkflowDraft) {
+  const result = readWorkflow(draft)
+  if (!result.workflow) throw new Error(result.error)
+  return result.workflow
+}
+
+const renderEditor = (workflow: WorkflowDraft) =>
+  renderToStaticMarkup(createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }))
+
 test('a saved custom graph shows only Start and authored steps, flagged until complete', () => {
-  const result = readWorkflow({
+  const parsed = savedWorkflow({
     ...newTaskWorkflow,
     graph: {
       positions: newTaskWorkflow.graph.positions,
       customOnly: true,
       routes: {},
       steps: [
-        {
-          id: '00000000-0000-4000-8000-000000000001',
+        editorStep({
           title: 'Verify greeting',
           kind: 'agent',
           prompt: 'Check the greeting format.',
-          position: { x: 0, y: 0 },
-        },
+        }),
       ],
     },
   })
-  if (!result.workflow) throw new Error(result.error)
-  const workflow = TaskWorkflow.parse(JSON.parse(JSON.stringify(result.workflow)))
-  const saved = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
-  )
+  const workflow = TaskWorkflow.parse(JSON.parse(JSON.stringify(parsed)))
+  const saved = renderEditor(workflow)
   expect(saved).toContain('aria-label="Start (Needs a profile group)"')
   expect(saved).toContain('aria-label="Verify greeting (Needs a role)"')
   expect(saved).toContain('Workflow inspector')
@@ -43,9 +59,7 @@ test('a start-only workflow shows its output port without a connection label', (
     ...newTaskWorkflow,
     graph: { ...newTaskWorkflow.graph, routes: {}, customOnly: true },
   })
-  const saved = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
-  )
+  const saved = renderEditor(workflow)
 
   expect(saved).toMatch(/aria-label="Start"[^>]*h-\[60px\]/)
   expect(saved).toContain('top-[30px]')
@@ -56,35 +70,27 @@ test('a start-only workflow shows its output port without a connection label', (
 })
 
 test('a saved task runner workflow still shows its pipeline', () => {
-  const saved = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow: newTaskWorkflow, onChange: () => {} }),
-  )
+  const saved = renderEditor(newTaskWorkflow)
   expect(saved).toContain('aria-label="Worktree safety"')
 })
 
 test('counts disconnected nodes but takes max steps only along paths from Start', () => {
-  const terminal = '00000000-0000-4000-8000-000000000001'
-  const human = '00000000-0000-4000-8000-000000000002'
-  const agent = '00000000-0000-4000-8000-000000000003'
-  const disconnected = '00000000-0000-4000-8000-000000000004'
-  const base = { prompt: '', position: { x: 0, y: 0 } }
   const graph = {
     positions: newTaskWorkflow.graph.positions,
     customOnly: true,
-    routes: { start: terminal },
+    routes: { start: ID_A },
     steps: [
-      {
-        ...base,
-        id: terminal,
+      editorStep({
+        id: ID_A,
         title: 'Run',
         kind: 'terminal',
         command: 'true',
-        next: agent,
-        failed: human,
-      },
-      { ...base, id: human, title: 'Retry?', kind: 'human', next: agent },
-      { ...base, id: agent, title: 'Summarize', kind: 'agent' },
-      { ...base, id: disconnected, title: 'Unwired', kind: 'agent' },
+        next: ID_C,
+        failed: ID_B,
+      }),
+      editorStep({ id: ID_B, title: 'Retry?', kind: 'human', next: ID_C }),
+      editorStep({ id: ID_C, title: 'Summarize', kind: 'agent' }),
+      editorStep({ id: ID_D, title: 'Unwired', kind: 'agent' }),
     ],
   }
   const workflow = TaskWorkflow.parse({ ...newTaskWorkflow, graph })
@@ -121,12 +127,7 @@ test('a disconnected required route cannot silently run its default destination'
 })
 
 test('workflow steps preserve their selected kind and require terminal commands', () => {
-  const step = {
-    id: '00000000-0000-4000-8000-000000000001',
-    title: 'Run checks',
-    prompt: 'Check the work.',
-    position: { x: 0, y: 0 },
-  }
+  const step = editorStep({ title: 'Run checks', prompt: 'Check the work.' })
   const agent = TaskWorkflow.parse({
     ...newTaskWorkflow,
     graph: { ...newTaskWorkflow.graph, steps: [step] },
@@ -150,25 +151,21 @@ test('workflow steps preserve their selected kind and require terminal commands'
 })
 
 test('a blank field from a previous step type does not block saving', () => {
-  const step = {
-    id: '00000000-0000-4000-8000-000000000001',
-    title: 'Verify greeting',
-    position: { x: 0, y: 0 },
-  }
+  const step = editorStep({ title: 'Verify greeting' })
   const result = readWorkflow({
     ...newTaskWorkflow,
     graph: {
       ...newTaskWorkflow.graph,
       steps: [
         { ...step, kind: 'terminal', command: 'printf ok', prompt: '' },
-        {
-          ...step,
-          id: '00000000-0000-4000-8000-000000000002',
+        editorStep({
+          id: ID_B,
+          title: 'Verify greeting',
           kind: 'human',
           command: '',
           prompt: 'Check the greeting format.',
-        },
-        { ...step, id: '00000000-0000-4000-8000-000000000003', kind: 'agent', prompt: '' },
+        }),
+        editorStep({ id: ID_C, title: 'Verify greeting', kind: 'agent' }),
       ],
     },
   })
@@ -186,74 +183,65 @@ test('named connections survive saving and appear on the step', () => {
     graph: {
       ...newTaskWorkflow.graph,
       steps: [
-        {
-          id: '00000000-0000-4000-8000-000000000001',
+        editorStep({
           kind: 'agent',
           title: 'Verify greeting',
           prompt: 'Check the greeting format.',
-          position: { x: 0, y: 0 },
           next: 'plan',
           connectionNames: {
             next: 'Greeting verified',
             failed: 'Needs attention',
-            '00000000-0000-4000-8000-000000000002': 'Ready for review',
+            [ID_B]: 'Ready for review',
           },
-        },
+        }),
       ],
     },
   })
   expect(result.error).toBeUndefined()
   if (!result.workflow) throw new Error(result.error)
   expect(result.workflow.graph.steps?.[0]?.next).toBe('plan')
-  const html = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow: result.workflow, onChange: () => {} }),
-  )
+  const html = renderEditor(result.workflow)
   expect(html).toContain('aria-label="Greeting verified"')
   expect(html).toContain('aria-label="Needs attention"')
   expect(html).toContain('>Ready for review</span>')
 })
 
 test('a renamed Discussion remains an Agent with a visible mode after reload', () => {
-  const id = '00000000-0000-4000-8000-000000000001'
-  const next = '00000000-0000-4000-8000-000000000002'
-  const step = {
-    id,
+  const step = editorStep({
+    id: ID_A,
     kind: 'agent',
     title: 'Review the options',
     prompt: 'Discuss the design.',
     role: 'Implementer',
     discussion: 'workspace-write',
-    next,
-    failed: next,
+    next: ID_B,
+    failed: ID_B,
     position: { x: 250, y: 0 },
-  } as const
-  const successor = {
-    id: next,
+  })
+  const successor = editorStep({
+    id: ID_B,
     kind: 'agent',
     title: 'Use the summary',
     prompt: 'Use the agreed decisions.',
     role: 'Implementer',
     position: { x: 500, y: 0 },
-  } as const
-  const result = readWorkflow({
+  })
+  const parsed = savedWorkflow({
     ...newTaskWorkflow,
     graph: {
       ...newTaskWorkflow.graph,
       customOnly: true,
-      routes: { start: id },
+      routes: { start: ID_A },
       steps: [step, successor],
     },
   })
-  if (!result.workflow) throw new Error(result.error)
-  const workflow = TaskWorkflow.parse(JSON.parse(JSON.stringify(result.workflow)))
+  const workflow = TaskWorkflow.parse(JSON.parse(JSON.stringify(parsed)))
   expect(workflow.graph.steps?.[0]).toMatchObject({
     kind: 'agent',
     discussion: 'workspace-write',
-    next,
+    next: ID_B,
   })
-  const html = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
-  )
+  const html = renderEditor(workflow)
   expect(html).toContain('aria-label="Review the options (Discussion)"')
   expect(html).toContain('>Discussion</span>')
   expect(html).toContain('>Agent</span>')
@@ -274,30 +262,25 @@ test('a renamed Discussion remains an Agent with a visible mode after reload', (
 })
 
 test('issue workflows keep Start inputs and hide runner-only nodes', () => {
-  const id = '00000000-0000-4000-8000-000000000001'
   const result = readWorkflow({
     ...newTaskWorkflow,
     inputs: [' BRANCH  ', '', 'XYZ'],
     graph: {
       ...newTaskWorkflow.graph,
-      routes: { start: id },
+      routes: { start: ID_A },
       steps: [
-        {
-          id,
+        editorStep({
           kind: 'openMergeRequest',
           title: 'Propose changes',
-          prompt: '',
           position: { x: 200, y: 58 },
-        },
+        }),
       ],
     },
   })
   expect(result.error).toBeUndefined()
   if (!result.workflow) throw new Error(result.error)
   expect(result.workflow.inputs).toEqual(['BRANCH', 'XYZ'])
-  const html = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow: result.workflow, onChange: () => {} }),
-  )
+  const html = renderEditor(result.workflow)
   expect(html).toContain('Add steps to build your workflow.')
   expect(html).toContain(':not(:first-child)')
   expect(html).toContain('aria-label="Propose changes"')
@@ -308,13 +291,12 @@ test('a copied workflow keeps internal branches and resumes the destination on s
   const begin = 'd64632be-d40f-4f69-be91-7dbd6ada2946'
   const pass = '036dfac2-5d52-4ea6-825a-7b6fdb1dcbb3'
   const recover = 'ef9aad89-2e5e-46df-99ee-38d54fdcde58'
-  const terminal = {
+  const terminal = editorStep({
     kind: 'terminal',
     title: 'Run check',
     prompt: 'Run check',
     command: 'true',
-    position: { x: 0, y: 0 },
-  }
+  })
   const block = TaskWorkflow.parse({
     ...newTaskWorkflow,
     graph: {
@@ -350,14 +332,13 @@ test('resized step and built-in node widths survive saving and shift outgoing wi
       widths: { start: 200 },
       routes: { start: step },
       steps: [
-        {
+        editorStep({
           id: step,
           kind: 'agent',
           title: 'Start Podman container',
-          prompt: '',
           position: { x: 300, y: 58 },
           width: 260,
-        },
+        }),
       ],
     },
   })
@@ -367,9 +348,7 @@ test('resized step and built-in node widths survive saving and shift outgoing wi
   expect(workflow.graph.widths).toEqual({ start: 200 })
   expect(workflow.graph.steps?.[0]?.width).toBe(260)
 
-  const html = renderToStaticMarkup(
-    createElement(WorkflowGraphEditor, { workflow, onChange: () => {} }),
-  )
+  const html = renderEditor(workflow)
   expect(html).toContain('width:200px')
   expect(html).toContain('width:260px')
   expect(html).toContain('aria-label="Resize Start Podman container"')

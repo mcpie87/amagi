@@ -13,56 +13,27 @@ import { configHome, expandTilde, stateHome } from './paths.ts'
 import { findRegistryEntryByPath } from './registry.ts'
 import { stopServices } from './services.ts'
 
-const MAX_SLUG_WORDS = 5
-
 /**
  * Polish titles are common here and NFKD leaves stroked letters alone, so the
  * few that have no combining form are mapped before the generic pass.
  */
-const TRANSLITERATE: Record<string, string> = {
-  ł: 'l',
-  Ł: 'l',
-  đ: 'd',
-  Đ: 'd',
-  ø: 'o',
-  Ø: 'o',
-  ß: 'ss',
-}
+const TRANSLITERATE: Record<string, string> = Object.fromEntries(
+  'ł:l Ł:l đ:d Đ:d ø:o Ø:o ß:ss'.split(' ').map((pair) => pair.split(':') as [string, string]),
+)
 
-export function slugify(title: string, maxWords = MAX_SLUG_WORDS): string {
+export function slugify(title: string): string {
   const folded = [...title].map((c) => TRANSLITERATE[c] ?? c).join('')
   const ascii = folded.normalize('NFKD').replace(/[̀-ͯ]/g, '')
-  const words = ascii
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, maxWords)
+  const words =
+    ascii
+      .toLowerCase()
+      .match(/[a-z0-9]+/g)
+      ?.slice(0, 5) ?? []
   return words.length > 0 ? words.join('-') : 'task'
 }
 
 export function branchName(taskId: string, title: string): string {
   return `amagi/${taskId}-${slugify(title)}`
-}
-
-/**
- * Recovers a task id from a branch built by `branchName`. The id/slug split
- * is ambiguous from the string alone (task ids can contain hyphens), so this
- * matches `branch` against `knownIds` instead of guessing at the first
- * hyphen, preferring the longest id when more than one is a valid prefix.
- */
-export function taskIdFromBranch(branch: string, knownIds: readonly string[]): string | null {
-  const prefix = 'amagi/'
-  if (!branch.startsWith(prefix)) return null
-  const rest = branch.slice(prefix.length)
-  let best: string | null = null
-  for (const id of knownIds) {
-    if (id === '') continue
-    if (rest !== id && !rest.startsWith(`${id}-`)) continue
-    if (best === null || id.length > best.length) best = id
-  }
-  return best
 }
 
 /** The task id in an amagi-authored branch `amagi/<id>-<slug>`, or null when the branch is not amagi's. */
@@ -79,7 +50,7 @@ export type WorktreeSpec = {
   branch: string
 }
 
-export type CreateWorktreeOptions = {
+type CreateWorktreeOptions = {
   repoRoot: string
   repoName: string
   taskId: string
@@ -102,8 +73,6 @@ export type SetupReport = {
   output: string
 }
 
-const SETUP_OUTPUT_TAIL = 4000
-
 /** Names of the git personas the operator keeps under ~/.config/git/personas; never their contents. */
 export function gitPersonas(): string[] {
   const dir = join(configHome(), 'git', 'personas')
@@ -114,20 +83,18 @@ export function gitPersonas(): string[] {
     .sort()
 }
 
-/** Absolute path of the persona gitconfig, or null when it does not exist. */
-export function personaGitconfig(name: string): string | null {
-  const file = join(configHome(), 'git', 'personas', `${name}.gitconfig`)
-  return existsSync(file) ? file : null
-}
-
 /**
  * Applies a persona to a worktree via include.path in the worktree-scoped
  * config, so commits in this worktree (and any PR opened from it) carry the
  * persona's user identity without touching the shared repo config.
  */
-export async function applyPersona(run: Exec, cwd: string, persona: string): Promise<void> {
-  const file = personaGitconfig(persona)
-  if (file === null) throw new Error(`persona not found: ${persona}`)
+async function applyPersona(run: Exec, cwd: string, persona: string): Promise<void> {
+  const file = join(configHome(), 'git', 'personas', `${persona}.gitconfig`)
+  if (!existsSync(file)) throw new Error(`persona not found: ${persona}`)
+  await includeGitconfig(run, cwd, file)
+}
+
+async function includeGitconfig(run: Exec, cwd: string, file: string): Promise<void> {
   await execOk(run, ['git', 'config', 'extensions.worktreeConfig', 'true'], { cwd })
   await execOk(run, ['git', 'config', '--worktree', '--replace-all', 'include.path', file], { cwd })
 }
@@ -139,7 +106,8 @@ export async function applyRepoIdentity(
   repoRoot: string,
   persona?: string | null,
 ): Promise<void> {
-  const identity = findRegistryEntryByPath(repoRoot)?.gitIdentity ?? null
+  const entry = findRegistryEntryByPath(repoRoot)
+  const identity = entry?.gitIdentity ?? null
   if (identity === null) {
     if (persona) await applyPersona(run, cwd, persona)
     return
@@ -152,11 +120,10 @@ export async function applyRepoIdentity(
   } else {
     const dir = join(stateHome(), 'amagi', 'gitconfigs')
     mkdirSync(dir, { recursive: true })
-    file = join(dir, `${findRegistryEntryByPath(repoRoot)?.key ?? 'repo'}.gitconfig`)
+    file = join(dir, `${entry?.key ?? 'repo'}.gitconfig`)
     writeFileSync(file, identity.value, { mode: 0o600 })
   }
-  await execOk(run, ['git', 'config', 'extensions.worktreeConfig', 'true'], { cwd })
-  await execOk(run, ['git', 'config', '--worktree', '--replace-all', 'include.path', file], { cwd })
+  await includeGitconfig(run, cwd, file)
 }
 
 /**
@@ -219,7 +186,7 @@ export async function createWorktree(opts: CreateWorktreeOptions): Promise<Workt
         command: opts.setupCmd,
         exitCode: result.exitCode,
         durationMs: Date.now() - started,
-        output: `${isolated.servicesLog}${result.stdout}${result.stderr}`.slice(-SETUP_OUTPUT_TAIL),
+        output: `${isolated.servicesLog}${result.stdout}${result.stderr}`.slice(-4000),
       })
       if (result.exitCode !== 0) throw new CommandError(cmd, result)
     }

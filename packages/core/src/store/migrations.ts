@@ -56,57 +56,20 @@ export const MIGRATIONS: readonly Migration[] = [
       create index questions_open_idx on questions (task_id, resolved_at);
     `,
   },
-  {
-    name: '002_task_token',
-    sql: `
-      alter table tasks add column task_token text;
-    `,
-  },
+  { name: '002_task_token', sql: `alter table tasks add column task_token text;` },
   {
     name: '003_retry_count',
-    sql: `
-      alter table tasks add column retry_count integer not null default 0;
-    `,
+    sql: `alter table tasks add column retry_count integer not null default 0;`,
   },
   {
     name: '004_last_commit_checks',
-    sql: `
-      alter table tasks add column last_commit_sha text;
-      alter table tasks add column last_commit_subject text;
-      alter table tasks add column checks text;
-      alter table tasks add column checks_ok integer;
-    `,
+    sql: `alter table tasks add column last_commit_sha text; alter table tasks add column last_commit_subject text; alter table tasks add column checks text; alter table tasks add column checks_ok integer;`,
   },
-  {
-    name: '005_status_reason',
-    sql: `
-      alter table tasks add column status_reason text;
-    `,
-  },
-  {
-    name: '006_last_heartbeat_at',
-    sql: `
-      alter table tasks add column last_heartbeat_at integer;
-    `,
-  },
-  {
-    name: '007_retry_at',
-    sql: `
-      alter table tasks add column retry_at integer;
-    `,
-  },
-  {
-    name: '007_pr_merge_status',
-    sql: `
-      alter table tasks add column pr_merge_status text;
-    `,
-  },
-  {
-    name: '008_attempt',
-    sql: `
-      alter table tasks add column attempt integer not null default 1;
-    `,
-  },
+  { name: '005_status_reason', sql: `alter table tasks add column status_reason text;` },
+  { name: '006_last_heartbeat_at', sql: `alter table tasks add column last_heartbeat_at integer;` },
+  { name: '007_retry_at', sql: `alter table tasks add column retry_at integer;` },
+  { name: '007_pr_merge_status', sql: `alter table tasks add column pr_merge_status text;` },
+  { name: '008_attempt', sql: `alter table tasks add column attempt integer not null default 1;` },
   {
     name: '009_event_timestamp_index',
     sql: `create index events_ts_idx on events (ts, seq);`,
@@ -126,27 +89,12 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   {
     name: '011_review_outcome',
-    sql: `
-      alter table tasks add column review_unresolved integer not null default 0;
-      alter table tasks add column review_skipped text;
-    `,
+    sql: `alter table tasks add column review_unresolved integer not null default 0; alter table tasks add column review_skipped text;`,
   },
   {
     name: '012_chat_conversations',
-    sql: `
-      create table chat_conversations (
-        id         text primary key,
-        body       text not null,
-        updated_at integer not null
-      );
-    `,
+    sql: `create table chat_conversations ( id text primary key, body text not null, updated_at integer not null );`,
   },
-  {
-    name: '013_task_demo',
-    sql: 'alter table tasks add column demo text;',
-  },
-  {
-    name: '014_task_execution_node',
-    sql: 'alter table tasks add column execution_node text;',
-  },
+  { name: '013_task_demo', sql: 'alter table tasks add column demo text;' },
+  { name: '014_task_execution_node', sql: 'alter table tasks add column execution_node text;' },
 ]

@@ -1,8 +1,8 @@
 import * as z from 'zod'
-import { WorkflowStepKind } from './workflow.ts'
+import { WorkflowStepKind } from './workflow-schema.ts'
 
 /** Whether an open PR can merge, normalized across forges (GitHub and Forgejo report different vocabularies). */
-export const MERGE_STATUSES = ['mergeable', 'conflicted', 'unknown'] as const
+const MERGE_STATUSES = ['mergeable', 'conflicted', 'unknown'] as const
 export const MergeStatus = z.enum(MERGE_STATUSES)
 export type MergeStatus = z.infer<typeof MergeStatus>
 
@@ -65,7 +65,7 @@ export function canReset(state: TaskState, hasWorktree: boolean): boolean {
 
 /**
  * Whether the operator may drive a task from the chat page in `state` (null
- * when the task never ran): any task no worker or watcher is running, short of
+ * when the task never ran): any task no worker is running, short of
  * a closed one. A chat on an unrun, parked or conflicted task holds it in
  * `chatting`; one on an open PR leaves it there.
  */
@@ -101,19 +101,17 @@ const FORWARD: Partial<Record<TaskState, readonly TaskState[]>> = {
   retrying: ['implementing', 'reviewing', 'fixing'],
   committed: ['pr_open'],
   pr_open: ['pr_flagged', 'pr_merge_conflict', 'pr_conflict_fixing'],
-  // A flagged PR is parked for the operator, not terminal: the watcher owns
-  // the label and clears it back to pr_open when the PR stops being pointless.
+  // A flagged PR is parked for the operator, not terminal.
   pr_flagged: ['pr_open', 'pr_merge_conflict'],
   pr_merge_conflict: ['pr_conflict_fixing', 'pr_open', 'chatting'],
   pr_conflict_fixing: ['pr_merge_conflict', 'pr_open'],
-  // The operator's chat holds the task until an approved push puts the PR back
-  // under the watchers.
+  // The operator's chat holds the task until an approved push returns it to pr_open.
   chatting: ['pr_open'],
 }
 
 export function canTransition(from: TaskState, to: TaskState): boolean {
   if (from === to) return false
-  // A PR watcher can reclassify legacy conflict parks once it sees the open PR.
+  // A legacy conflict park can be reclassified once its open PR is seen.
   if (from === 'needs_human' && to === 'pr_merge_conflict') return true
   // A parked or stopped task is retired by the operator's close action: a
   // stopped run parks as cancelled (worktree preserved), and instant close
@@ -143,7 +141,7 @@ export function findingSeverityAtOrAbove(
 ): boolean {
   return FINDING_SEVERITIES.indexOf(severity) <= FINDING_SEVERITIES.indexOf(threshold)
 }
-export const FindingScope = z.enum(['in-scope', 'follow-up'])
+const FindingScope = z.enum(['in-scope', 'follow-up'])
 export const SuggestedPriority = z.union([z.number().int().positive(), z.string().min(1)])
 export const Finding = z.object({
   id: z.string().min(1),
@@ -228,342 +226,236 @@ export const ExecutionNode = z.object({
 })
 export type ExecutionNode = z.infer<typeof ExecutionNode>
 
-export const NodeGitVerb = z.enum(['merge-base', 'commit'])
-export type NodeGitVerb = z.infer<typeof NodeGitVerb>
+const NodeGitVerb = z.enum(['merge-base', 'commit'])
+
+const str = z.string()
+const int = z.number().int()
 
 export const EventBody = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('task.created'),
-    title: z.string(),
+    title: str,
     executionNode: ExecutionNode.optional(),
   }),
   z.object({
     type: z.literal('task.claimed'),
-    title: z.string(),
-    tracker: z.string(),
-    description: z.string().optional(),
+    title: str,
+    tracker: str,
+    description: str.optional(),
     priority: z.number().nullable().optional(),
-    taskType: z.string().nullable().optional(),
-    url: z.string().nullable().optional(),
-    difficulty: z.string().nullable().optional(),
-    /** The task runs on an enrolled execution node instead of this host. */
+    taskType: str.nullable().optional(),
+    url: str.nullable().optional(),
+    difficulty: str.nullable().optional(),
     executionNode: ExecutionNode.optional(),
   }),
   z.object({
     type: z.literal('claim.rejected'),
-    title: z.string(),
-    difficulty: z.string().nullable().optional(),
-    reason: z.string(),
+    title: str,
+    difficulty: str.nullable().optional(),
+    reason: str,
   }),
   z.object({
     type: z.literal('task.state'),
     from: TaskState.nullable(),
     to: TaskState,
-    reason: z.string().optional(),
+    reason: str.optional(),
   }),
-  z.object({ type: z.literal('task.reclaimed'), reason: z.string().optional() }),
-  /** Operator reset: the task starts a fresh attempt; earlier events stay as history. */
-  z.object({ type: z.literal('task.reset'), reason: z.string().optional() }),
-  z.object({
-    type: z.literal('worktree.created'),
-    path: z.string(),
-    branch: z.string().nullable(),
-  }),
-  z.object({ type: z.literal('worktree.removed'), path: z.string() }),
-  /** The repo's setupCmd began in a fresh worktree; the task stays claimed until it ends. */
-  z.object({ type: z.literal('setup.started'), command: z.string() }),
-  /** `output` is the tail of stdout and stderr, kept so a slow or failed setup can be diagnosed. */
+  z.object({ type: z.literal('task.reclaimed'), reason: str.optional() }),
+  z.object({ type: z.literal('task.reset'), reason: str.optional() }),
+  z.object({ type: z.literal('worktree.created'), path: str, branch: str.nullable() }),
+  z.object({ type: z.literal('worktree.removed'), path: str }),
+  z.object({ type: z.literal('setup.started'), command: str }),
   z.object({
     type: z.literal('setup.finished'),
-    command: z.string(),
-    exitCode: z.number().int(),
-    durationMs: z.number().int().nonnegative(),
-    output: z.string(),
+    command: str,
+    exitCode: int,
+    durationMs: int.nonnegative(),
+    output: str,
   }),
-  z.object({
-    type: z.literal('chat.message'),
-    /** The operator's message to the worker; a chat run's answer streams as agent.stream. */
-    text: z.string(),
-  }),
+  z.object({ type: z.literal('chat.message'), text: str }),
   z
     .object({
       type: z.literal('agent.started'),
       role: AgentRole,
-      harness: z.string(),
-      seat: z.string().optional(),
-      /** The model the harness resolved at spawn, if it reports one. */
-      model: z.string().nullable(),
-      /** The reasoning effort the harness resolved at spawn, if known. */
-      effort: z.string().nullable(),
-      /** Name of the fleet worker whose runner spawned the agent; unset for ad-hoc runs. */
-      worker: z.string().optional(),
-      /** Execution profile the agent ran on; unset when it ran on the repository harness. */
-      profile: z.string().optional(),
-      cwd: z.string().optional(),
-      workspace: z.object({ nodeId: z.string(), id: z.string() }).optional(),
+      harness: str,
+      seat: str.optional(),
+      model: str.nullable(),
+      effort: str.nullable(),
+      worker: str.optional(),
+      profile: str.optional(),
+      cwd: str.optional(),
+      workspace: z.object({ nodeId: str, id: str }).optional(),
       resumed: z.boolean(),
-      /** The harness process a task runner spawned, so a restarted server can tell its agent still runs. */
-      pid: z.number().int().optional(),
-      /** Unique watcher invocation key; task runs leave this unset. */
-      watcherRunId: z.string().optional(),
-      /** Human-readable origin for a watcher session. */
-      watcherSource: z.string().optional(),
+      pid: int.optional(),
     })
     .refine(({ cwd, workspace, pid }) =>
       workspace === undefined ? cwd !== undefined : cwd === undefined && pid === undefined,
     ),
-  z.object({
-    type: z.literal('agent.stream'),
-    role: AgentRole,
-    event: AgentEvent,
-    watcherRunId: z.string().optional(),
-    watcherSource: z.string().optional(),
-  }),
+  z.object({ type: z.literal('agent.stream'), role: AgentRole, event: AgentEvent }),
   z.object({
     type: z.literal('agent.exited'),
     role: AgentRole,
-    exitCode: z.number().int(),
-    sessionId: z.string().nullable(),
-    watcherRunId: z.string().optional(),
-    watcherSource: z.string().optional(),
+    exitCode: int,
+    sessionId: str.nullable(),
   }),
   z.object({
     type: z.literal('workflow.started'),
-    name: z.string().nullable(),
-    steps: z
-      .array(z.object({ id: z.string(), title: z.string(), kind: WorkflowStepKind.optional() }))
-      .optional(),
+    name: str.nullable(),
+    steps: z.array(z.object({ id: str, title: str, kind: WorkflowStepKind.optional() })).optional(),
   }),
   z.object({
     type: z.literal('workflow.step.started'),
-    runSeq: z.number().int(),
-    nodeId: z.string(),
-    title: z.string(),
+    runSeq: int,
+    nodeId: str,
+    title: str,
     kind: WorkflowStepKind.optional(),
   }),
+  // `output` is what the step added to later steps' context, so a resumed run can replay it.
   z.object({
     type: z.literal('workflow.step.finished'),
-    stepSeq: z.number().int(),
-    outcome: z.string(),
-    message: z.string().optional(),
-    /** What the step added to later steps' context, so a resumed run can replay it. */
-    output: z.string().optional(),
+    stepSeq: int,
+    outcome: str,
+    message: str.optional(),
+    output: str.optional(),
   }),
   z.object({
     type: z.literal('workflow.finished'),
-    runSeq: z.number().int(),
+    runSeq: int,
     status: z.enum(['completed', 'parked', 'failed', 'cancelled', 'interrupted']),
   }),
   z.object({
     type: z.literal('workflow.intervention'),
-    phase: z.string(),
+    phase: str,
     action: z.enum(['paused', 'resumed']),
   }),
   z.object({
     type: z.literal('workflow.discussion.message'),
-    stepSeq: z.number().int(),
+    stepSeq: int,
     author: z.enum(['agent', 'operator', 'summary']),
-    text: z.string(),
+    text: str,
   }),
-  /**
-   * The harness reported the run's session id. Appended as soon as it is known,
-   * not only on exit, so a run interrupted mid-flight can still be resumed.
-   */
-  z.object({
-    type: z.literal('agent.session'),
-    role: AgentRole,
-    sessionId: z.string(),
-  }),
-  /**
-   * The run's running peak input context as context events stream in. Appended each time the peak grows; the last one of a run
-   * is its peak context.
-   */
-  z.object({ type: z.literal('run.context'), contextTokens: z.number().int() }),
-  /**
-   * The effective run-health ceilings for the active harness, appended once per
-   * claim so clients can render context/cost/elapsed against them before any
-   * guard trips. A maxRunMs or maxCostUsd of 0 means that budget is unbounded.
-   */
+  // Appended as soon as the harness reports it, so an interrupted run can still be resumed.
+  z.object({ type: z.literal('agent.session'), role: AgentRole, sessionId: str }),
+  z.object({ type: z.literal('run.context'), contextTokens: int }),
+  // Effective ceilings appended once per claim; maxRunMs/maxCostUsd of 0 means unbounded.
   z.object({
     type: z.literal('run.limits'),
-    contextWarnTokens: z.number().int(),
-    contextMaxTokens: z.number().int(),
-    maxRunMs: z.number().int(),
+    contextWarnTokens: int,
+    contextMaxTokens: int,
+    maxRunMs: int,
     maxCostUsd: z.number(),
   }),
-  /** Logged once when the run's peak context crosses the soft limit. */
-  z.object({
-    type: z.literal('context.warn'),
-    contextTokens: z.number().int(),
-    limit: z.number().int(),
-  }),
-  /** Logged once when the run's peak context crosses the hard limit, right before the agent is killed. */
-  z.object({
-    type: z.literal('context.exceeded'),
-    contextTokens: z.number().int(),
-    limit: z.number().int(),
-  }),
-  /**
-   * A run that crossed the hard context limit was restarted with a fresh
-   * session in the same worktree; `summary` is the handoff of what the killed
-   * session did, handed to the new one as context. `restart` is 1-based.
-   */
+  z.object({ type: z.literal('context.warn'), contextTokens: int, limit: int }),
+  z.object({ type: z.literal('context.exceeded'), contextTokens: int, limit: int }),
   z.object({
     type: z.literal('run.restarted'),
-    phase: z.string(),
-    restart: z.number().int().positive(),
-    contextTokens: z.number().int(),
-    summary: z.string(),
+    phase: str,
+    restart: int.positive(),
+    contextTokens: int,
+    summary: str,
   }),
-  /**
-   * Whole lines of stdout and stderr from a project check while it runs,
-   * batched; the first one of each command is its `$ command` header.
-   * checks.finished still carries each command's tail.
-   */
-  z.object({ type: z.literal('checks.output'), text: z.string() }),
+  z.object({ type: z.literal('checks.output'), text: str }),
   z.object({ type: z.literal('checks.finished'), ok: z.boolean(), results: z.array(CheckResult) }),
   z.object({
     type: z.literal('review.started'),
-    round: z.number().int().positive(),
+    round: int.positive(),
     finalPass: z.boolean(),
-    reviewerSession: z.string().nullable(),
+    reviewerSession: str.nullable(),
   }),
   z.object({
     type: z.literal('review.finished'),
-    round: z.number().int().positive(),
+    round: int.positive(),
     findings: z.array(Finding),
-    blockingIds: z.array(z.string().min(1)),
-    snapshot: z.string().min(1),
+    blockingIds: z.array(str.min(1)),
+    snapshot: str.min(1),
   }),
   z.object({
     type: z.literal('review.failed'),
-    round: z.number().int().positive(),
-    reason: z.string().min(1),
-    snapshot: z.string().min(1),
+    round: int.positive(),
+    reason: str.min(1),
+    snapshot: str.min(1),
   }),
   z.object({
     type: z.literal('review.fixed'),
-    round: z.number().int().positive(),
+    round: int.positive(),
     replies: z.array(FindingReply),
   }),
   z.object({
     type: z.literal('review.stopped'),
     reason: ReviewStopReason,
-    unresolvedIds: z.array(z.string().min(1)),
+    unresolvedIds: z.array(str.min(1)),
     findings: z.array(Finding).optional(),
   }),
-  /** The run reached the review gate with no reviewer configured, so it went to commit unreviewed. */
-  z.object({ type: z.literal('review.skipped'), reason: z.string().min(1) }),
+  z.object({ type: z.literal('review.skipped'), reason: str.min(1) }),
   z.object({
     type: z.literal('review.proposal-filed'),
-    findingId: z.string().min(1),
-    issueId: z.string().min(1),
-    title: z.string().min(1),
-    url: z.string().nullable(),
+    findingId: str.min(1),
+    issueId: str.min(1),
+    title: str.min(1),
+    url: str.nullable(),
   }),
-  z.object({ type: z.literal('commit.created'), sha: z.string(), subject: z.string() }),
-  z.object({ type: z.literal('pr.created'), url: z.string(), number: z.number().int() }),
-  z.object({ type: z.literal('pr.closed'), reason: z.string() }),
+  z.object({ type: z.literal('commit.created'), sha: str, subject: str }),
+  z.object({ type: z.literal('pr.created'), url: str, number: int }),
+  z.object({ type: z.literal('pr.closed'), reason: str }),
   z.object({ type: z.literal('pr.status'), mergeStatus: MergeStatus }),
-  /**
-   * The git shim rejected an agent's write attempt inside the protected repo.
-   * `argv` is the rejected call without the leading `git` (e.g. `["commit",
-   * "-m", "x"]`).
-   */
-  z.object({ type: z.literal('git.blocked'), argv: z.array(z.string()) }),
-  /**
-   * The worktree's HEAD moved during an agent run without the runner doing it:
-   * the agent reached the real git past the shim (an absolute path, a
-   * rewritten PATH). `entries` are the new HEAD reflog lines, newest first, as
-   * `<sha> <reflog subject>` (e.g. `"abc123 reset: moving to HEAD"` for a stash).
-   */
-  z.object({ type: z.literal('git.bypassed'), entries: z.array(z.string()) }),
-  /**
-   * A chat agent asked for an outward-facing git write (push, PR, comment,
-   * close). It waits for the operator, who approves or declines it in the chat.
-   */
+  z.object({ type: z.literal('git.blocked'), argv: z.array(str) }),
+  // New HEAD reflog lines, newest first, when an agent moved HEAD past the shim.
+  z.object({ type: z.literal('git.bypassed'), entries: z.array(str) }),
   z.object({
     type: z.literal('git.request'),
-    requestId: z.string(),
+    requestId: str,
     verb: z.enum(['pr', 'push', 'comment', 'close']),
-    /** The comment body or close reason the agent supplied. */
-    message: z.string().optional(),
+    message: str.optional(),
   }),
   z.object({
     type: z.literal('git.request.decided'),
-    requestId: z.string(),
+    requestId: str,
     approved: z.boolean(),
-    /** What the orchestrator did, or why it failed, as told back to the agent. */
-    result: z.string(),
+    result: str,
   }),
-  /**
-   * A node agent's typed Git request. The agent stays read-only to Git: only these
-   * verbs exist and the controller performs the workspace-local effect. Distinct
-   * from the outward `git.request` verbs (push/pr/comment/close), which a node never holds.
-   */
+  // Node agents stay read-only to git; only these verbs exist (unlike outward git.request).
   z.object({
     type: z.literal('node.git.request'),
-    requestId: z.string(),
+    requestId: str,
     verb: NodeGitVerb,
-    message: z.string().optional(),
+    message: str.optional(),
   }),
-  z.object({
-    type: z.literal('node.git.finished'),
-    requestId: z.string(),
-    ok: z.boolean(),
-    /** What the executor did, or why it could not, as told back to the agent. */
-    result: z.string(),
-  }),
+  z.object({ type: z.literal('node.git.finished'), requestId: str, ok: z.boolean(), result: str }),
   z.object({
     type: z.literal('question.asked'),
-    questionId: z.string(),
-    question: z.string(),
-    options: z.array(z.string()),
-    gateRef: z.string().nullable(),
+    questionId: str,
+    question: str,
+    options: z.array(str),
+    gateRef: str.nullable(),
   }),
   z.object({
     type: z.literal('question.answered'),
-    questionId: z.string(),
-    answer: z.string(),
+    questionId: str,
+    answer: str,
     via: z.enum(['web', 'cli', 'gate']),
   }),
-  z.object({ type: z.literal('question.timedout'), questionId: z.string() }),
-  z.object({ type: z.literal('question.parked'), questionId: z.string() }),
+  z.object({ type: z.literal('question.timedout'), questionId: str }),
+  z.object({ type: z.literal('question.parked'), questionId: str }),
   z.object({
     type: z.literal('retry.scheduled'),
-    /** 1-based retry attempt about to run. */
-    attempt: z.number().int().positive(),
-    delayMs: z.number().int().nonnegative(),
-    reason: z.string(),
-    detail: z.string(),
+    attempt: int.positive(),
+    delayMs: int.nonnegative(),
+    reason: str,
+    detail: str,
   }),
-  z.object({
-    type: z.literal('retry.filed_as_error'),
-    /** The tracker task created to carry the error message. */
-    errorTaskId: z.string(),
-    /** The recorded error the error task carries. */
-    reason: z.string(),
-  }),
-  z.object({ type: z.literal('notify.sent'), channel: z.string(), title: z.string() }),
-  z.object({
-    type: z.literal('notify.failed'),
-    channel: z.string(),
-    title: z.string(),
-    detail: z.string(),
-  }),
-  z.object({ type: z.literal('notify.idle'), title: z.string(), body: z.string() }),
+  z.object({ type: z.literal('retry.filed_as_error'), errorTaskId: str, reason: str }),
+  z.object({ type: z.literal('notify.sent'), channel: str, title: str }),
+  z.object({ type: z.literal('notify.failed'), channel: str, title: str, detail: str }),
+  z.object({ type: z.literal('notify.idle'), title: str, body: str }),
   z.object({
     type: z.literal('triage.decision'),
     action: TriageAction,
-    reason: z.string(),
-    /** Titles of the subtasks a decompose decision created. */
-    subtasks: z.array(z.string()).optional(),
-    /** The question text when the action was ask. */
-    question: z.string().optional(),
-    /** The question id when the action was ask, so an answer can be matched back. */
-    questionId: z.string().optional(),
+    reason: str,
+    subtasks: z.array(str).optional(),
+    question: str.optional(),
+    questionId: str.optional(),
   }),
-  z.object({ type: z.literal('error'), message: z.string(), fatal: z.boolean() }),
+  z.object({ type: z.literal('error'), message: str, fatal: z.boolean() }),
 ])
 export type EventBody = z.infer<typeof EventBody>
 export type EventType = EventBody['type']

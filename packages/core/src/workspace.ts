@@ -212,7 +212,7 @@ export class Workspaces {
 
 /**
  * Forge driver that follows `config.forge.kind` on every call, so switching
- * the forge in the repository settings reaches the pollers, watchers and
+ * the forge in the repository settings reaches the pollers and
  * runners already holding the workspace's driver.
  */
 function liveForge(config: Config): PrDriver {
@@ -233,15 +233,8 @@ function liveForge(config: Config): PrDriver {
     getPrLabels: (cwd, number) => current().getPrLabels(cwd, number),
     listOpenPrs: (cwd) => current().listOpenPrs(cwd),
     getMergeStatus: (cwd, number) => current().getMergeStatus(cwd, number),
-    getPrDiff: (cwd, number) => current().getPrDiff(cwd, number),
-    getPrChanges: (cwd, number) => current().getPrChanges(cwd, number),
-    listComments: (cwd, number) => current().listComments(cwd, number),
     postComment: (cwd, number, body) => current().postComment(cwd, number, body),
-    getPrBody: (cwd, number) => current().getPrBody(cwd, number),
-    updatePr: (cwd, number, update) => current().updatePr(cwd, number, update),
     closePr: (cwd, number, reason) => current().closePr(cwd, number, reason),
-    addLabel: (cwd, number, label) => current().addLabel(cwd, number, label),
-    removeLabel: (cwd, number, label) => current().removeLabel(cwd, number, label),
     deleteBranch: (cwd, remote, branch) => current().deleteBranch(cwd, remote, branch),
   }
 }

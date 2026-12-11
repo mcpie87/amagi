@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { apiBase } from '../api.ts'
 import type { Issue } from './issue-model.ts'
+import { input, field as label, send } from './settings-ui.tsx'
 
 /** Preset close reasons offered for an issue; '__other' falls back to free text. */
 const CLOSE_REASONS = [
@@ -35,27 +35,17 @@ export function IssueCloseButton({
     if (finalReason === '') return
     setBusy(true)
     setError(null)
-    try {
-      const res = await fetch(`${apiBase}/api/repos/${repo}/issues/${issue.id}/close`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ reason: finalReason }),
-      })
-      if (!res.ok) setError((await res.json())?.error ?? `HTTP ${res.status}`)
-      else {
-        onClosed()
-        setOpen(false)
-      }
-    } catch {
-      setError('could not reach the amagi server')
-    } finally {
-      setBusy(false)
+    const err = await send('POST', `/api/repos/${repo}/issues/${issue.id}/close`, {
+      reason: finalReason,
+    })
+    setBusy(false)
+    if (err !== null) setError(err)
+    else {
+      onClosed()
+      setOpen(false)
     }
   }
 
-  const input =
-    'w-full rounded border border-line-strong bg-sunken px-3 py-1 text-sm text-fg-strong'
-  const label = 'mb-1 block text-sm text-fg-muted'
   const waiting = (issue.dependents ?? []).filter((dependent) => dependent.status !== 'closed')
   const buttonText =
     action === 'done'

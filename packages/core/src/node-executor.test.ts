@@ -20,8 +20,9 @@ import { exec, execOk } from './exec.ts'
 import { createCommitBundle } from './node-checkout.ts'
 import type { NodeConfig } from './node-config.ts'
 import { makeNodeExecutor } from './node-executor.ts'
+import type { Runtime } from './node-executor-host.ts'
+import type { NodeInteraction, WorkspaceCommand } from './node-protocol.ts'
 import type { NodeLease } from './node-registry.ts'
-import type { NodeInteraction, WorkspaceCommand } from './node-workspace-wire.ts'
 import type { SetupReport } from './worktree.ts'
 
 let root: string
@@ -32,6 +33,7 @@ let lease: NodeLease
 let cwd: string
 let stops: string[]
 let calls: string[]
+let seenOps: Array<Record<string, unknown>>
 let emitted: (AgentEvent | SetupReport | NodeInteraction)[]
 let testExecutor: ReturnType<typeof makeNodeExecutor>
 
@@ -44,13 +46,18 @@ const succeeded: AgentOutcome = {
   stderr: '',
 }
 
-const sandbox = async (_config: NodeConfig, active: NodeLease, path: string) => {
+const sandbox: Runtime['sandbox'] = async (_config, active, path) => {
   cwd = path
   return {
-    name: active.workspaceId,
     label: active.workspaceId,
-    run: async (command: string) => {
+    run: async (command, opts) => {
       calls.push(command)
+      const { env, image, readOnly } = opts ?? {}
+      seenOps.push({
+        command,
+        ...(env === undefined ? {} : { env }),
+        ...(image === undefined ? {} : { image, readOnly }),
+      })
       return { exitCode: command === 'fails' ? 1 : 0, stdout: command, stderr: '' }
     },
     stop: async () => {
@@ -149,6 +156,7 @@ beforeEach(async () => {
   cwd = ''
   stops = []
   calls = []
+  seenOps = []
   emitted = []
   testExecutor = makeNodeExecutor(config, runtime)
 })
@@ -293,9 +301,8 @@ test('pins sessions to role and attempt and kills only the matching process befo
       if (++starts === 1) return runtime.startAgent()
       expect(args[3]).toBe('native-session')
       return {
+        ...(await runtime.startAgent()),
         pid: 456,
-        model: null,
-        effort: null,
         done: finished.promise,
         async *events() {
           started.resolve()
@@ -444,79 +451,24 @@ test('prepares a workspace from a controller Git bundle when no local mirror exi
   expect(hello.repos).toEqual(['project'])
   expect(hello.repoBases).toBeUndefined()
 
-  await executor.command(
-    lease,
-    crypto.randomUUID(),
-    { kind: 'prepare', branch: 'amagi/T-bundle', setupCommand: 'approved setup' },
-    async (event) => {
-      emitted.push(event)
-    },
-    new AbortController().signal,
-  )
+  testExecutor = executor
+  await run({ kind: 'prepare', branch: 'amagi/T-bundle', setupCommand: 'approved setup' })
   expect(readFileSync(join(cwd, 'pin.txt'), 'utf8')).toBe('pinned\n')
   expect(existsSync(join(cwd, 'untracked-secret.txt'))).toBe(false)
-  await expect(
-    executor.command(
-      lease,
-      crypto.randomUUID(),
-      { kind: 'git', verb: 'merge-base' },
-      async () => {},
-      new AbortController().signal,
-    ),
-  ).resolves.toBe(base)
+  await expect(run({ kind: 'git', verb: 'merge-base' })).resolves.toBe(base)
   await executor.stop(lease)
 })
 
 test('runs a workflow terminal command inside the node sandbox with env', async () => {
-  const seen: Array<{
-    command: string
-    env?: Record<string, string>
-    image?: string
-    readOnly?: boolean
-  }> = []
-  const executor = makeNodeExecutor(config, {
-    ...runtime,
-    sandbox: async (_cfg, current, workspaceDir) => {
-      cwd = workspaceDir
-      return {
-        name: current.workspaceId,
-        label: current.workspaceId,
-        async run(command, opts) {
-          const { env, image, readOnly } = opts ?? {}
-          seen.push({
-            command,
-            ...(env === undefined ? {} : { env }),
-            ...(image === undefined ? {} : { image, readOnly }),
-          })
-          return { exitCode: 0, stdout: 'hello from node\n', stderr: '' }
-        },
-        async stop() {},
-      }
-    },
+  await run({ kind: 'prepare', branch: 'amagi/T-term', setupCommand: 'approved setup' })
+  const result = await run({ kind: 'terminal', command: 'echo "$TOPIC"', env: { TOPIC: 'demo' } })
+  expect(result).toEqual({ exitCode: 0, output: 'echo "$TOPIC"' })
+  expect(seenOps).toContainEqual({ command: 'echo "$TOPIC"', env: { TOPIC: 'demo' } })
+  await run({ kind: 'terminal', command: 'lint', image: 'localhost/step-tools:1' })
+  expect(seenOps).toContainEqual({
+    command: 'lint',
+    image: 'localhost/step-tools:1',
+    readOnly: true,
   })
-  await executor.command(
-    lease,
-    crypto.randomUUID(),
-    { kind: 'prepare', branch: 'amagi/T-term', setupCommand: 'approved setup' },
-    async () => {},
-    new AbortController().signal,
-  )
-  const result = await executor.command(
-    lease,
-    crypto.randomUUID(),
-    { kind: 'terminal', command: 'echo "$TOPIC"', env: { TOPIC: 'demo' } },
-    async () => {},
-    new AbortController().signal,
-  )
-  expect(result).toEqual({ exitCode: 0, output: 'hello from node\n' })
-  expect(seen).toContainEqual({ command: 'echo "$TOPIC"', env: { TOPIC: 'demo' } })
-  await executor.command(
-    lease,
-    crypto.randomUUID(),
-    { kind: 'terminal', command: 'lint', image: 'localhost/step-tools:1' },
-    async () => {},
-    new AbortController().signal,
-  )
-  expect(seen).toContainEqual({ command: 'lint', image: 'localhost/step-tools:1', readOnly: true })
-  await executor.stop(lease)
+  await testExecutor.stop(lease)
 })

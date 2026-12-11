@@ -1,11 +1,12 @@
 import { Link, useParams, useSearch } from '@tanstack/react-router'
 import hljs from 'highlight.js/lib/core'
-import { useEffect, useState } from 'react'
-import { apiBase } from '../api.ts'
+import { useState } from 'react'
 import { fmtDateTime } from '../format.ts'
-import { useLanguage } from '../markdown.tsx'
+import { languageLoaders } from '../highlight-languages.ts'
+import { escapeHtml, useLanguage } from '../markdown.tsx'
 import { gitCommitRoute, gitRoute } from '../routes.tsx'
 import { type RepoInfo, useDashboard } from '../store.tsx'
+import { useJson } from './settings-ui.tsx'
 
 type CommitSummary = { hash: string; title: string; timestamp: number }
 type CommitDetail = CommitSummary & { author: string; message: string; patch: string }
@@ -14,34 +15,6 @@ type DiffRow = {
   oldLine: number | null
   newLine: number | null
   text: string
-}
-
-function useGitData<T>(path: string | null) {
-  const [data, setData] = useState<T | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  useEffect(() => {
-    if (path === null) return
-    let active = true
-    setData(null)
-    setError(null)
-    fetch(`${apiBase}${path}`)
-      .then(async (res) => {
-        const body = await res.json()
-        if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`)
-        return body as T
-      })
-      .then((body) => {
-        if (active) setData(body)
-      })
-      .catch((err: unknown) => {
-        if (active)
-          setError(err instanceof Error ? err.message : 'could not reach the amagi server')
-      })
-    return () => {
-      active = false
-    }
-  }, [path])
-  return { data, error }
 }
 
 function GitPageFrame({ children }: { children: React.ReactNode }) {
@@ -73,19 +46,17 @@ export function GitHistoryView() {
 }
 
 function RepositoryHistory({ repo, showRepo }: { repo: RepoInfo; showRepo: boolean }) {
-  const { data, error } = useGitData<{ commits: CommitSummary[] }>(
+  const { data, error } = useJson<{ commits: CommitSummary[] }>(
     `/api/repos/${encodeURIComponent(repo.key)}/git/log`,
   )
   return (
     <section className="mb-6">
       {showRepo && <h2 className="mb-2 text-base font-semibold">{repo.name}</h2>}
-      {error !== null ? <p className="text-sm text-red-ink">{error}</p> : null}
-      {data === null && error === null ? (
-        <p className="text-sm text-fg-muted">Loading history…</p>
-      ) : null}
-      {data !== null && data.commits.length === 0 ? (
+      {error !== null && <p className="text-sm text-red-ink">{error}</p>}
+      {data === null && error === null && <p className="text-sm text-fg-muted">Loading history…</p>}
+      {data !== null && data.commits.length === 0 && (
         <p className="text-sm text-fg-muted">No commits found.</p>
-      ) : null}
+      )}
       <ol className="divide-y divide-line rounded-lg border border-line bg-surface">
         {data?.commits.map((commit) => (
           <li key={commit.hash} className="flex flex-wrap items-baseline gap-x-4 gap-y-1 px-4 py-3">
@@ -125,30 +96,24 @@ function splitFiles(patch: string) {
       let oldLine = Number(headers[index]?.[1] ?? 1)
       let newLine = Number(headers[index]?.[2] ?? 1)
       return hunk.split('\n').flatMap<DiffRow>((line) => {
-        if (line.startsWith('\\ No newline')) return []
-        if (line.startsWith('+')) {
-          added += 1
-          return [
-            { kind: 'added' as const, oldLine: null, newLine: newLine++, text: line.slice(1) },
-          ]
-        }
-        if (line.startsWith('-')) {
-          deleted += 1
-          return [
-            { kind: 'deleted' as const, oldLine: oldLine++, newLine: null, text: line.slice(1) },
-          ]
-        }
-        if (line.startsWith(' ')) {
-          return [
-            {
-              kind: 'context' as const,
-              oldLine: oldLine++,
-              newLine: newLine++,
-              text: line.slice(1),
-            },
-          ]
-        }
-        return []
+        const kind = line.startsWith('+')
+          ? 'added'
+          : line.startsWith('-')
+            ? 'deleted'
+            : line.startsWith(' ')
+              ? 'context'
+              : null
+        if (kind === null) return []
+        if (kind === 'added') added += 1
+        if (kind === 'deleted') deleted += 1
+        return [
+          {
+            kind,
+            oldLine: kind === 'added' ? null : oldLine++,
+            newLine: kind === 'deleted' ? null : newLine++,
+            text: line.slice(1),
+          },
+        ]
       })
     })
     const sideBySideHunks = parsedHunks.map((rows) => {
@@ -178,34 +143,14 @@ function splitFiles(patch: string) {
 
 function languageForPath(path: string) {
   const extension = path.split('.').at(-1)?.toLowerCase()
-  const languages: Record<string, string> = {
-    bash: 'bash',
-    sh: 'bash',
-    css: 'css',
-    go: 'go',
-    js: 'javascript',
-    jsx: 'javascript',
-    json: 'json',
-    md: 'markdown',
-    markdown: 'markdown',
-    py: 'python',
-    rs: 'rust',
-    ts: 'typescript',
-    tsx: 'typescript',
-    html: 'xml',
-    svg: 'xml',
-    xml: 'xml',
-  }
-  return extension === undefined ? undefined : languages[extension]
+  return extension !== undefined && Object.hasOwn(languageLoaders, extension)
+    ? extension
+    : undefined
 }
 
 function highlightedLine(text: string, language: string | undefined) {
   if (language === undefined || !hljs.getLanguage(language)) return { __html: escapeHtml(text) }
   return { __html: hljs.highlight(text, { language }).value }
-}
-
-function escapeHtml(text: string) {
-  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 }
 
 function DiffLine({
@@ -240,18 +185,11 @@ function DiffLine({
   )
 }
 
-function diffTotals(files: ReturnType<typeof splitFiles>) {
-  return {
-    added: files.reduce((total, file) => total + file.added, 0),
-    deleted: files.reduce((total, file) => total + file.deleted, 0),
-  }
-}
-
 export function CommitDetailView() {
   const { hash } = useParams({ from: gitCommitRoute.id })
   const { selected } = useDashboard()
   const { repo = selected } = useSearch({ from: gitCommitRoute.id })
-  const { data, error } = useGitData<CommitDetail>(
+  const { data, error } = useJson<CommitDetail>(
     repo === null
       ? null
       : `/api/repos/${encodeURIComponent(repo)}/git/commits/${encodeURIComponent(hash)}`,
@@ -259,7 +197,10 @@ export function CommitDetailView() {
   const files = data === null ? [] : splitFiles(data.patch)
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(new Set())
   const [layout, setLayout] = useState<'stacked' | 'side-by-side'>('stacked')
-  const totals = diffTotals(files)
+  const totals = {
+    added: files.reduce((total, file) => total + file.added, 0),
+    deleted: files.reduce((total, file) => total + file.deleted, 0),
+  }
   const allCollapsed = files.length > 0 && files.every((file) => collapsedFiles.has(file.path))
   const toggleFile = (path: string) =>
     setCollapsedFiles((current) => {
@@ -369,28 +310,22 @@ export function CommitDetailView() {
                               key={`${file.path}-${hunkIndex}`}
                               className="mb-2 grid min-w-max grid-cols-2 last:mb-0"
                             >
-                              <div className="border-r border-line">
-                                {hunk.map((pair, index) => (
-                                  <DiffLine
-                                    // biome-ignore lint/suspicious/noArrayIndexKey: a parsed diff never reorders; its position is its identity.
-                                    key={`left-${index}`}
-                                    row={pair.left}
-                                    side="left"
-                                    language={file.language}
-                                  />
-                                ))}
-                              </div>
-                              <div>
-                                {hunk.map((pair, index) => (
-                                  <DiffLine
-                                    // biome-ignore lint/suspicious/noArrayIndexKey: a parsed diff never reorders; its position is its identity.
-                                    key={`right-${index}`}
-                                    row={pair.right}
-                                    side="right"
-                                    language={file.language}
-                                  />
-                                ))}
-                              </div>
+                              {(['left', 'right'] as const).map((side) => (
+                                <div
+                                  key={side}
+                                  className={side === 'left' ? 'border-r border-line' : undefined}
+                                >
+                                  {hunk.map((pair, index) => (
+                                    <DiffLine
+                                      // biome-ignore lint/suspicious/noArrayIndexKey: a parsed diff never reorders; its position is its identity.
+                                      key={`${side}-${index}`}
+                                      row={side === 'left' ? pair.left : pair.right}
+                                      side={side}
+                                      language={file.language}
+                                    />
+                                  ))}
+                                </div>
+                              ))}
                             </div>
                           ))}
                     </div>

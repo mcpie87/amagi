@@ -19,7 +19,7 @@ import {
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import * as z from 'zod'
-import { resolveWorkspace, valid } from './route-utils.ts'
+import { resolveWorkspace, taskChatKey, valid } from './route-utils.ts'
 import {
   ChatConversationBody,
   ChatPageBody,
@@ -61,7 +61,9 @@ export type ChatRouteDeps = {
   liveTaskChats: Map<string, () => Promise<void>>
 }
 
-export const taskChatKey = (ws: Workspace, taskId: string): string => `${ws.key}/task/${taskId}`
+function harnessChanged(previous: ChatConversation | null, harness: string): boolean {
+  return previous !== null && previous.messages.length > 0 && previous.harness !== harness
+}
 
 function transcript(history: { role: 'user' | 'assistant'; content: string }[], message: string) {
   if (history.length === 0) return message
@@ -73,20 +75,16 @@ function chatTitle(message: string): string {
   return title.length > 48 ? `${title.slice(0, 48)}…` : title || 'New chat'
 }
 
+const dedupeStrings = (values: (string | undefined)[]): string[] => [
+  ...new Set(values.filter((value): value is string => value !== undefined)),
+]
+
 function chatModels(config: ChatHarnessConfig, listed: string[]): string[] {
-  return [
-    ...new Set([...listed, config.model].filter((model): model is string => model !== undefined)),
-  ]
+  return dedupeStrings([...listed, config.model])
 }
 
 function chatEfforts(config: ChatHarnessConfig): string[] {
-  return [
-    ...new Set(
-      [...(HARDCODED_EFFORTS[config.kind] ?? []), config.effort].filter(
-        (effort): effort is string => effort !== undefined,
-      ),
-    ),
-  ]
+  return dedupeStrings([...(HARDCODED_EFFORTS[config.kind] ?? []), config.effort])
 }
 
 export function createChatRoutes({
@@ -148,11 +146,7 @@ export function createChatRoutes({
         if (busy.has(key)) return c.json({ error: 'this conversation is already responding' }, 409)
         const store = resolveWorkspace(workspaces, repo).store
         const previous = store.chatConversation(id)
-        if (
-          previous !== null &&
-          previous.messages.length > 0 &&
-          previous.harness !== body.harness
-        ) {
+        if (harnessChanged(previous, body.harness)) {
           return c.json({ error: 'the harness cannot change after a conversation starts' }, 409)
         }
         const conversation = store.createChatConversation({
@@ -180,11 +174,7 @@ export function createChatRoutes({
         const key = `${repo}/${body.conversationId}`
         if (busy.has(key)) return c.json({ error: 'this conversation is already responding' }, 409)
         const previous = ws.store.chatConversation(body.conversationId)
-        if (
-          previous !== null &&
-          previous.messages.length > 0 &&
-          previous.harness !== body.harness
-        ) {
+        if (harnessChanged(previous, body.harness)) {
           return c.json({ error: 'the harness cannot change after a conversation starts' }, 409)
         }
         const plan = previous?.plan

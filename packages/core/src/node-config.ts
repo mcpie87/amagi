@@ -23,20 +23,13 @@ const localPath = z
   .string()
   .min(1)
   .refine((value) => !value.includes('\0'))
+const command = localPath
 const image = z
   .string()
   .max(512)
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*(?![\s\S])/)
-const command = z
-  .string()
-  .min(1)
-  .refine((value) => !value.includes('\0'))
-const DEFAULT_STATE_DIR = 'state'
-export const DEFAULT_TOOLS_IMAGE = 'localhost/amagi-project-tools:1'
-export const defaultProfileImage = (kind: 'codex' | 'claude'): string => `localhost/amagi-${kind}:1`
 const DEFAULT_LIMITS = { cpu: 2, memory_mib: 2048, pids: 256 }
 
-const profileKind = z.enum(['claude', 'codex', 'opencode', 'omp', 'agy'])
 const profile = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.enum(['codex', 'claude']),
@@ -75,8 +68,8 @@ const nodeYaml = z.strictObject({
   slots: z.number().int().min(1).max(128).default(1),
   /** Parked workspaces kept on disk; at this count the node takes no new tasks. */
   max_parked: z.number().int().min(0).max(1024).default(4),
-  state_dir: localPath.default(DEFAULT_STATE_DIR),
-  image: image.default(DEFAULT_TOOLS_IMAGE),
+  state_dir: localPath.default('state'),
+  image: image.default('localhost/amagi-project-tools:1'),
   repos: z.record(repoKey, localPath).default({}),
   workers: z.record(workerKey, localName).default({}),
   profiles: z.record(localName, profileEntry).default({}),
@@ -144,25 +137,28 @@ export function loadNodeConfig(path: string): NodeConfig {
   if (!parsed.success) throw new Error('Invalid node configuration fields')
   const config = parsed.data
   const relative = (file: string) => resolve(dirname(path), file)
+  const nativeProfile = (
+    kind: 'codex' | 'claude',
+    image?: string,
+    loginDir?: string,
+  ): NativeNodeProfile => ({
+    kind,
+    image: image ?? `localhost/amagi-${kind}:1`,
+    loginDir: relative(loginDir ?? `login-${kind}`),
+  })
   const repos = Object.entries(config.repos)
   const runtimeProfiles: NodeConfig['profiles'] = {}
   const workers: Record<string, string> = { ...config.workers }
 
   for (const [key, entry] of Object.entries(config.profiles)) {
-    if (Array.isArray(entry)) continue
-    runtimeProfiles[key] =
-      entry.kind === 'codex' || entry.kind === 'claude'
-        ? {
-            kind: entry.kind,
-            image: entry.image ?? defaultProfileImage(entry.kind),
-            loginDir: relative(entry.login_dir ?? `login-${entry.kind}`),
-          }
-        : { kind: entry.kind }
-  }
-
-  for (const [key, entry] of Object.entries(config.profiles)) {
-    if (!Array.isArray(entry)) continue
-    const parsedKind = profileKind.safeParse(key)
+    if (!Array.isArray(entry)) {
+      runtimeProfiles[key] =
+        entry.kind === 'codex' || entry.kind === 'claude'
+          ? nativeProfile(entry.kind, entry.image, entry.login_dir)
+          : { kind: entry.kind }
+      continue
+    }
+    const parsedKind = z.enum(['claude', 'codex', 'opencode', 'omp', 'agy']).safeParse(key)
     if (!parsedKind.success) throw new Error('Invalid node configuration fields')
     const kind = parsedKind.data
     const defaultName = `native-${kind}`
@@ -173,13 +169,7 @@ export function loadNodeConfig(path: string): NodeConfig {
       const target = item.profile ?? defaultName
       if (item.profile === undefined && !Object.hasOwn(runtimeProfiles, target)) {
         runtimeProfiles[target] =
-          kind === 'codex' || kind === 'claude'
-            ? {
-                kind,
-                image: defaultProfileImage(kind),
-                loginDir: relative(`login-${kind}`),
-              }
-            : { kind }
+          kind === 'codex' || kind === 'claude' ? nativeProfile(kind) : { kind }
       }
       workers[item.name] = target
     }

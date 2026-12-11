@@ -1,22 +1,22 @@
 import { describe, expect, test } from 'bun:test'
 import { type StoredEvent, TASK_STATES, type TaskState } from './events.ts'
 import {
-  activeTasks,
   chatInFlight,
   chatTurns,
+  runHealth,
+  runHealthNearLimit,
+  scorecard,
+} from './task-view-activity.ts'
+import { reviewBadge, reviewHistoryFor, reviewWaitingSeat } from './task-view-review.ts'
+import {
+  activeTasks,
   currentAgentFor,
   currentUsageFor,
   initialDashboardState,
   openQuestionsFor,
   reduceBatch,
   reduceState,
-  reviewBadge,
-  reviewHistoryFor,
-  reviewWaitingSeat,
-  runHealth,
-  runHealthNearLimit,
   type Stage,
-  scorecard,
   stateAtAttempt,
   taskEvents,
   taskStage,
@@ -838,37 +838,37 @@ describe('run health', () => {
     expect(runHealthNearLimit(health)).toBe(true)
   })
 
-  test('flags a run nearing the soft context limit', () => {
-    const events = [
-      ...healthEvents(),
-      ev(9, 'am-1', 1500, { type: 'run.context', contextTokens: 150_000 }),
-    ].reduce(reduceState, initialDashboardState())
-    expect(runHealthNearLimit(runHealth(events, 'am-1', 1600))).toBe(true)
-  })
-
-  test('flags a run past 80% of the time budget', () => {
-    const events = [
-      ...healthEvents(),
-      ev(9, 'am-1', 1500, { type: 'run.context', contextTokens: 10 }),
-    ].reduce(reduceState, initialDashboardState())
-    // 1000ms claimed at t=1000; 3_600_000ms budget; 80% at 2_890_000ms in.
-    const now = 1000 + 3_600_000 * 0.8
-    expect(runHealthNearLimit(runHealth(events, 'am-1', now))).toBe(true)
-  })
-
-  test('flags a run past 80% of the cost budget', () => {
-    const events = [
-      ...healthEvents(),
-      ev(9, 'am-1', 1500, { type: 'run.context', contextTokens: 10 }),
-      ev(10, 'am-1', 1600, {
-        type: 'agent.stream',
-        role: 'implement',
-        event: { kind: 'usage', inputTokens: 1, outputTokens: 1, costUsd: 4.2 },
-      }),
-    ].reduce(reduceState, initialDashboardState())
-    // 1.5 + 4.2 = 5.7 >= 80% of the $5 budget.
-    expect(runHealthNearLimit(runHealth(events, 'am-1', 1700))).toBe(true)
-  })
+  for (const { name, extra, now } of [
+    {
+      name: 'nearing the soft context limit',
+      extra: [ev(9, 'am-1', 1500, { type: 'run.context', contextTokens: 150_000 })],
+      now: 1600,
+    },
+    {
+      name: 'past 80% of the time budget',
+      // 1000ms claimed at t=1000; 3_600_000ms budget; 80% at 2_890_000ms in.
+      extra: [ev(9, 'am-1', 1500, { type: 'run.context', contextTokens: 10 })],
+      now: 1000 + 3_600_000 * 0.8,
+    },
+    {
+      name: 'past 80% of the cost budget',
+      // 1.5 + 4.2 = 5.7 >= 80% of the $5 budget.
+      extra: [
+        ev(9, 'am-1', 1500, { type: 'run.context', contextTokens: 10 }),
+        ev(10, 'am-1', 1600, {
+          type: 'agent.stream',
+          role: 'implement',
+          event: { kind: 'usage', inputTokens: 1, outputTokens: 1, costUsd: 4.2 },
+        }),
+      ],
+      now: 1700,
+    },
+  ]) {
+    test(`flags a run ${name}`, () => {
+      const events = [...healthEvents(), ...extra].reduce(reduceState, initialDashboardState())
+      expect(runHealthNearLimit(runHealth(events, 'am-1', now))).toBe(true)
+    })
+  }
 })
 
 describe('scorecard', () => {
